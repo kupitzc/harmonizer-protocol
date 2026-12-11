@@ -35,11 +35,11 @@ Layer 1 · EXISTING OPEN FOUNDATIONS (Wrapped, Never Forked)
 
 ---
 
-## What Is In Milestone 0 (`v0.1-rfc` R02)
+## What Is In Milestone 0 & Milestone 1 (`v0.1-rfc` + Read-Only `hzm check`)
 
 - [`SPEC.md`](SPEC.md) — Normative RFC specification (`v0.1-rfc`, RFC 2119 / RFC 8174).
 - [`SECURITY.md`](SECURITY.md) — Explicit threat model, honest OS-process trust boundary, and hard non-goals.
-- [`schemas/`](schemas/) — Seven Draft 2020-12 JSON Schemas (never fetched over the network at runtime):
+- [`schemas/`](schemas/) — Seven Draft 2020-12 JSON Schemas (loaded locally — zero network fetches at runtime):
   1. `workspace-manifest.v1.schema.json`
   2. `skill-package.v1.schema.json`
   3. `entitlement-receipt.v1.schema.json`
@@ -47,22 +47,27 @@ Layer 1 · EXISTING OPEN FOUNDATIONS (Wrapped, Never Forked)
   5. `human-identity-boundary.v1.schema.json`
   6. `knowledge-graph.v2.schema.json`
   7. `cognition-profile.v1.schema.json`
+- [`src/harmonizer_protocol/`](src/harmonizer_protocol/) — Reference Python 3.11+ validator, read-only filesystem inspector, and **`hzm check`** CLI (never writes files, never executes manifest commands, never spawns subprocesses).
 - [`examples/`](examples/) — Clean-room valid examples, real Ed25519 signed test vectors, and targeted adversarial invalid fixtures for **every** schema.
-- [`tests/test_schemas.py`](tests/test_schemas.py) — Draft 2020-12 metaschema, format-asserting validation, duplicate-key rejection, real Ed25519 signature verification, and full `SPEC.md §7` semantic-invariant suite.
+- [`tests/`](tests/) — Draft 2020-12 metaschema, format-asserting validation, duplicate-key & non-finite number rejection, real Ed25519 verification, `SPEC.md §7` semantic invariants, and end-to-end `hzm check` CLI disk tests.
 
 ---
 
 ## Verify Locally
 
 ```bash
+uv sync
+uv run hzm check examples/valid/workspace-manifest.json --skip-disk
 uv run pytest -v
-uv run ruff check tests
+uv run ruff check src tests
 ```
+
+> **`hzm check` is strictly read-only:** it never modifies files, never executes `projects[].verify_cmd` or `mcp_servers[].command`, and never spawns external subprocesses.
 
 ---
 
 ## Roadmap
 
-- **Milestone 0 (Current):** Open RFC specification, honest threat model, 7 Draft 2020-12 JSON Schemas, real Ed25519 signed vectors, and independent Gate 0 audit.
-- **Milestone 1:** Reference Python 3.11+ CLI — starting read-only with `hzm check` (conformance & privacy firewall auditor), then `hzm rectify`, `sign`/`verify`/`receipt`, and local `zone`.
-- **Milestone 2 (v0.2+):** Hardware-present signing (WebAuthn/FIDO2 passkey tap or YubiKey) for cryptographic human clearance, optional offline delegation chains, and OpenID4VP verifier plugins once issuer formats stabilize.
+- **Milestone 0 (Cleared for `hzm check`):** Open RFC specification, honest threat model, 7 Draft 2020-12 JSON Schemas, real Ed25519 signed vectors, and independent Gate 0 audit (R01–R04).
+- **Milestone 1 (In Progress — Read-Only `hzm check`):** Reference Python 3.11+ read-only `hzm check` CLI (schema, bidirectional firewall, real `.git` quarantine, symlink escape, signed package SHA-256 parity, offline receipts, and strictest-wins `model_exposure`). `hzm rectify`, signing, and cloud sync remain unshipped until separately audited and approved.
+- **Milestone 2 (`v0.2+`):** `hzm rectify` with out-of-band command approval store, hardware-present signing (WebAuthn/FIDO2 passkey tap or YubiKey) for cryptographic human clearance, and companion **Harmonizer Cockpit** distribution.

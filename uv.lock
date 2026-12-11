@@ -219,23 +219,27 @@ wheels = [
 
 [[package]]
 name = "harmonizer-protocol"
-version = "0.1.0a4"
-source = { virtual = "." }
+version = "0.1.0a5"
+source = { editable = "." }
+dependencies = [
+    { name = "cryptography" },
+    { name = "jsonschema", extra = ["format-nongpl"] },
+]
 
 [package.dev-dependencies]
 dev = [
-    { name = "cryptography" },
-    { name = "jsonschema", extra = ["format-nongpl"] },
     { name = "pytest" },
     { name = "ruff" },
 ]
 
 [package.metadata]
+requires-dist = [
+    { name = "cryptography", specifier = ">=44.0.0" },
+    { name = "jsonschema", extras = ["format-nongpl"], specifier = ">=4.23.0" },
+]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "cryptography", specifier = ">=44.0.0" },
-    { name = "jsonschema", extras = ["format-nongpl"], specifier = ">=4.23.0" },
     { name = "pytest", specifier = ">=8.3.0" },
     { name = "ruff", specifier = ">=0.8.0" },
 ]

@@ -1,7 +1,11 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
 [project]
 name = "harmonizer-protocol"
-version = "0.1.0a4"
-description = "Open specification, Draft 2020-12 JSON Schemas, real Ed25519 test vectors, and conformance test suite for the Harmonizer Protocol."
+version = "0.1.0a5"
+description = "Open specification, Draft 2020-12 JSON Schemas, real Ed25519 test vectors, and read-only hzm check conformance CLI for the Harmonizer Protocol."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -17,15 +21,25 @@ keywords = [
     "json-schema",
     "open-standard",
 ]
-dependencies = []
+dependencies = [
+    "cryptography>=44.0.0",
+    "jsonschema[format-nongpl]>=4.23.0",
+]
+
+[project.scripts]
+hzm = "harmonizer_protocol.cli:main"
 
 [dependency-groups]
 dev = [
-    "cryptography>=44.0.0",
-    "jsonschema[format-nongpl]>=4.23.0",
     "pytest>=8.3.0",
     "ruff>=0.8.0",
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/harmonizer_protocol"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"schemas" = "harmonizer_protocol/schemas"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
