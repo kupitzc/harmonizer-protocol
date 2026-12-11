@@ -3,7 +3,7 @@
 Harmonizer Protocol is an open, vendor-neutral specification licensed under **Apache-2.0**. Contributions, adversarial audits, schema edge cases, and interoperability adapters are welcome.
 
 ## Guiding Rules
-1. **Wrap, don't fork:** Before proposing a new format, verify whether AAIF `SKILL.md`, MCP / OAuth 2.1, Git, WebAuthn, OIDC, OpenID4VP, Ed25519, or `rclone` already covers the primitive.
+1. **Wrap, don't fork:** Before proposing a new format, verify whether `agentskills.io` `SKILL.md`, MCP / OAuth 2.1, Git, OIDC, Ed25519 / `did:key`, or `rclone` already covers the primitive.
 2. **Spec before code:** Normative changes begin as a minimal edit to `SPEC.md`, `SECURITY.md`, and the corresponding `schemas/*.schema.json` file, paired with at least one valid example and one adversarial invalid test fixture.
 3. **Zero personal or proprietary leakage:** Keep all examples, fixtures, and tests strictly generic and clean-room. Never include real credentials, personal local paths, or proprietary third-party skill bodies.
 4. **Run the verification suite before opening a PR:**

@@ -10,6 +10,7 @@
     "visibility",
     "auth_methods",
     "isolation_policy",
+    "seats",
     "provider_bindings",
     "profile_boundaries",
     "updated_utc"
@@ -83,6 +84,23 @@
         "require_human_clearance_for_public_or_commercial_release": { "type": "boolean", "const": true }
       },
       "additionalProperties": false
+    },
+    "seats": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Registered agent seats declaring whether each seat executes strictly locally or transmits prompts to a hosted cloud model.",
+      "items": {
+        "type": "object",
+        "required": ["id", "hosting"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+          "hosting": {
+            "type": "string",
+            "enum": ["local", "hosted"]
+          }
+        },
+        "additionalProperties": false
+      }
     },
     "provider_bindings": {
       "type": "array",

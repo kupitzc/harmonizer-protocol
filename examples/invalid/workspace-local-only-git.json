@@ -3,6 +3,15 @@
   "workspace_id": "ops-lab-alpha",
   "owner_did": "did:key:z6MkkPNuvN4yCBY7B9VvGyttGjbwJ8AgSzmaebfH5AtXPFNt",
   "updated_utc": "2026-12-11T00:15:00Z",
+  "trusted_publishers": [
+    {
+      "publisher_did": "did:key:z6Mkez9MhVBsJ1A42Lx86PQBMzzvVPjSopyA9TSN3WoQjMNe",
+      "publisher_name": "Ada Example",
+      "allowed_packages": [
+        "audit-pack"
+      ]
+    }
+  ],
   "trusted_issuers": [
     {
       "issuer_did": "did:key:z6MkuwUcTyStVeXaEns6Znwu86zn3JmLV45idEpfQsqYm5hx",
@@ -20,8 +29,7 @@
       "git_repo": true,
       "remote_url": "git@github.com:example-org/open-core.git",
       "license": "Apache-2.0",
-      "verify_cmd": "uv run pytest -v",
-      "verify_cmd_approved_sha256": "9c6399ce20bcc9d9880e99c6e6e69c6263bad5ec0e0610e17021337a13e71c52"
+      "verify_cmd": "uv run pytest -v"
     },
     {
       "id": "private-analytics",
@@ -30,8 +38,7 @@
       "git_repo": true,
       "remote_url": "https://github.com/example-org/private-analytics.git",
       "license": "Proprietary",
-      "verify_cmd": null,
-      "verify_cmd_approved_sha256": null
+      "verify_cmd": null
     },
     {
       "id": "local-vault",
@@ -40,8 +47,7 @@
       "git_repo": true,
       "remote_url": null,
       "license": null,
-      "verify_cmd": null,
-      "verify_cmd_approved_sha256": null
+      "verify_cmd": null
     }
   ],
   "skill_sources": [
@@ -85,7 +91,7 @@
     {
       "id": "claude-workspace",
       "runtime": "claude-code",
-      "path": ".claude/skills",
+      "path": "projects/private-analytics/.claude/skills",
       "audience": "private",
       "sync_mode": "mirror_copy",
       "include_sources": [
@@ -126,7 +132,6 @@
       "endpoint_url": "https://mcp.github.example/v1/mcp",
       "resource_uri": "https://mcp.github.example/v1",
       "command": null,
-      "command_approved_sha256": null,
       "required_scopes": [
         "repo:read"
       ],
@@ -147,7 +152,6 @@
         "--db",
         "data/local.db"
       ],
-      "command_approved_sha256": "dec0e077cac213272c0a4239a94e45ebd328290cbb7b33f4b8d70f147606fb1f",
       "required_scopes": [],
       "credential_slot": null,
       "allowed_runtimes": [

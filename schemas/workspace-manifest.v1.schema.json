@@ -30,6 +30,32 @@
       "type": "string",
       "format": "date-time"
     },
+    "trusted_publishers": {
+      "type": "array",
+      "default": [],
+      "description": "Local offline pin list authorizing specific Ed25519 publisher DIDs to sign specific package_ids.",
+      "items": {
+        "type": "object",
+        "required": ["publisher_did", "publisher_name", "allowed_packages"],
+        "properties": {
+          "publisher_did": {
+            "type": "string",
+            "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{40,52}$"
+          },
+          "publisher_name": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "allowed_packages": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
     "trusted_issuers": {
       "type": "array",
       "default": [],
@@ -67,7 +93,7 @@
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
           },
-          "path": { "$ref": "#/$defs/relative_path" },
+          "path": { "$ref": "#/$defs/project_path" },
           "visibility": { "$ref": "#/$defs/visibility" },
           "git_repo": { "type": "boolean" },
           "remote_url": {
@@ -80,11 +106,9 @@
             ]
           },
           "license": { "type": ["string", "null"] },
-          "verify_cmd": { "type": ["string", "null"] },
-          "verify_cmd_approved_sha256": {
+          "verify_cmd": {
             "type": ["string", "null"],
-            "pattern": "^[0-9a-f]{64}$",
-            "description": "SHA-256 of verify_cmd explicitly approved by the human before automated execution."
+            "description": "Never executed by hzm check; execution requires an out-of-band human approval record stored outside the workspace."
           }
         },
         "additionalProperties": false,
@@ -138,10 +162,28 @@
             "oneOf": [
               { "type": "null" },
               { "$ref": "#/$defs/relative_path" }
-            ]
+            ],
+            "description": "Required for commercial signed_package sources; may be null for free/open signed packages."
           }
         },
-        "additionalProperties": false
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "source_type": { "const": "signed_package" },
+                "visibility": { "const": "commercial" }
+              },
+              "required": ["source_type", "visibility"]
+            },
+            "then": {
+              "required": ["entitlement_receipt_path"],
+              "properties": {
+                "entitlement_receipt_path": { "$ref": "#/$defs/relative_path" }
+              }
+            }
+          }
+        ]
       }
     },
     "agent_targets": {
@@ -210,11 +252,8 @@
           },
           "command": {
             "type": ["array", "null"],
-            "items": { "type": "string", "minLength": 1 }
-          },
-          "command_approved_sha256": {
-            "type": ["string", "null"],
-            "pattern": "^[0-9a-f]{64}$"
+            "items": { "type": "string", "minLength": 1 },
+            "description": "Never executed by hzm check; execution requires an out-of-band human approval record stored outside the workspace."
           },
           "required_scopes": {
             "type": "array",
@@ -307,6 +346,12 @@
     "visibility": {
       "type": "string",
       "enum": ["local-only", "private", "commercial", "public"]
+    },
+    "project_path": {
+      "anyOf": [
+        { "const": "." },
+        { "$ref": "#/$defs/relative_path" }
+      ]
     },
     "relative_path": {
       "type": "string",

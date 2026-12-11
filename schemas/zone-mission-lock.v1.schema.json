@@ -216,6 +216,33 @@
         "required": ["status"]
       },
       "then": {
+        "required": ["result_commit", "review_contract"],
+        "properties": {
+          "result_commit": { "type": "string", "minLength": 4 },
+          "review_contract": {
+            "type": "object",
+            "required": ["record"],
+            "properties": {
+              "record": {
+                "type": "object",
+                "properties": {
+                  "disposition": { "const": "READY_FOR_HUMAN" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": { "const": "closed" },
+          "operating_mode": { "enum": ["audit_prep", "campaign_multi_agent"] }
+        },
+        "required": ["status", "operating_mode"]
+      },
+      "then": {
         "required": ["review_contract"],
         "properties": {
           "review_contract": {
@@ -236,10 +263,44 @@
     {
       "if": {
         "properties": {
-          "operating_mode": { "const": "campaign_multi_agent" },
-          "owner_role": { "enum": ["builder", "third_man"] }
+          "review_contract": {
+            "type": "object",
+            "properties": {
+              "human_final_clearance": {
+                "type": "object",
+                "properties": { "approved_by_human": { "const": true } },
+                "required": ["approved_by_human"]
+              }
+            },
+            "required": ["human_final_clearance"]
+          }
         },
-        "required": ["operating_mode", "owner_role"]
+        "required": ["review_contract"]
+      },
+      "then": {
+        "properties": {
+          "review_contract": {
+            "type": "object",
+            "required": ["record"],
+            "properties": {
+              "record": {
+                "type": "object",
+                "properties": {
+                  "disposition": { "const": "READY_FOR_HUMAN" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operating_mode": { "const": "campaign_multi_agent" },
+          "owned_files": { "minItems": 1 }
+        },
+        "required": ["operating_mode", "owned_files"]
       },
       "then": {
         "required": ["git_worktree"],

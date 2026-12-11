@@ -26,6 +26,20 @@
     "allow_consumer_web_session_proxying": false,
     "require_human_clearance_for_public_or_commercial_release": true
   },
+  "seats": [
+    {
+      "id": "local-builder",
+      "hosting": "local"
+    },
+    {
+      "id": "builder-a",
+      "hosting": "hosted"
+    },
+    {
+      "id": "auditor-b",
+      "hosting": "hosted"
+    }
+  ],
   "provider_bindings": [
     {
       "id": "github-git",
