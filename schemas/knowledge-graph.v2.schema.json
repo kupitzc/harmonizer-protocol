@@ -1,50 +1,55 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://harmonizer-protocol.org/schemas/knowledge-graph.v1.schema.json",
-  "title": "Harmonizer Human Knowledge Graph (v1)",
-  "description": "Open, portable schema for a human's confirmed domain proficiency tiers, cross-tier dependency edges, taken-on-trust machinery ledger, and explanation preferences. Defaults to local-only/private visibility under Harmonizer Protocol.",
+  "$id": "https://github.com/kupitzc/harmonizer-protocol/schemas/knowledge-graph.v2.schema.json",
+  "title": "Harmonizer Open Human Knowledge Graph (v2)",
+  "description": "Open, portable schema for a human's confirmed domain proficiency tiers, cross-tier dependency edges, taken-on-trust machinery ledger, explicit confirmation gates, and model-exposure consent.",
   "type": "object",
   "required": [
     "schema_version",
+    "profile_status",
+    "visibility",
+    "model_exposure",
     "updated_date",
     "nodes",
+    "edges",
     "taken_on_trust",
-    "communication_profile",
-    "edges"
+    "communication_profile"
   ],
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "knowledge_mapper.graph.v1"
+      "const": "harmonizer.knowledge_graph.v2"
+    },
+    "profile_status": {
+      "type": "string",
+      "enum": ["draft", "confirmed"]
     },
     "visibility": {
       "type": "string",
-      "enum": ["local-only", "private"],
-      "default": "local-only",
-      "description": "Personal knowledge graphs MUST NOT be classified public or commercial."
+      "enum": ["local-only", "private"]
+    },
+    "model_exposure": {
+      "type": "string",
+      "enum": ["local_model_only", "hosted_model_allowed"]
     },
     "owner_label": {
-      "type": "string",
-      "description": "Local display name or handle (keep private; omit if sharing anonymized graph)."
+      "type": ["string", "null"],
+      "maxLength": 80
     },
     "updated_date": {
       "type": "string",
       "format": "date"
     },
     "short_summary": {
-      "type": "string",
-      "description": "2-3 sentence operational summary of how an AI assistant should calibrate to this human."
+      "type": ["string", "null"]
     },
     "nodes": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "label", "tier", "source"],
+        "required": ["id", "label", "tier", "source", "confirmation"],
         "properties": {
-          "id": {
-            "type": "string",
-            "pattern": "^[a-z0-9_-]+$"
-          },
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
           "label": { "type": "string", "minLength": 1 },
           "tier": {
             "type": "string",
@@ -68,17 +73,11 @@
             "type": ["string", "null"],
             "pattern": "^[0-9]{4}(-(0[1-9]|1[0-2]))?$"
           },
-          "ai_guidance": { "type": "string" },
-          "notes": { "type": "string" },
-          "evidence_receipt": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "\\S"
-          },
-          "evidence_date": {
-            "type": "string",
-            "format": "date"
-          }
+          "ai_guidance": { "type": ["string", "null"] },
+          "notes": { "type": ["string", "null"] },
+          "evidence_receipt": { "type": ["string", "null"] },
+          "evidence_date": { "type": ["string", "null"], "format": "date" },
+          "confirmation": { "$ref": "#/$defs/confirmation" }
         },
         "additionalProperties": false,
         "allOf": [
@@ -87,9 +86,7 @@
               "properties": { "tier": { "const": "strong_rusty" } },
               "required": ["tier"]
             },
-            "then": {
-              "required": ["cutoff_date"]
-            }
+            "then": { "required": ["cutoff_date"] }
           },
           {
             "if": {
@@ -113,13 +110,13 @@
         "type": "object",
         "required": ["from_id", "to_id", "relation"],
         "properties": {
-          "from_id": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
-          "to_id": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+          "from_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+          "to_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
           "relation": {
             "type": "string",
             "enum": ["depends_on", "assumed_by", "relates_to", "bridge_anchor_for"]
           },
-          "risk_note": { "type": "string" }
+          "risk_note": { "type": ["string", "null"] }
         },
         "additionalProperties": false
       }
@@ -134,10 +131,11 @@
           "plain_function",
           "question_to_ask",
           "status",
-          "graduation_check"
+          "graduation_check",
+          "confirmation"
         ],
         "properties": {
-          "id": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
           "component": { "type": "string", "minLength": 1 },
           "domain_id": { "type": ["string", "null"] },
           "plain_function": { "type": "string", "minLength": 1 },
@@ -147,11 +145,9 @@
             "type": "string",
             "enum": ["unverified", "partially_checked", "verified"]
           },
-          "verified_date": {
-            "type": ["string", "null"],
-            "format": "date"
-          },
-          "verification_receipt": { "type": ["string", "null"] }
+          "verified_date": { "type": ["string", "null"], "format": "date" },
+          "verification_receipt": { "type": ["string", "null"] },
+          "confirmation": { "$ref": "#/$defs/confirmation" }
         },
         "additionalProperties": false,
         "allOf": [
@@ -183,5 +179,33 @@
       "additionalProperties": false
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "confirmation": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["pending", "confirmed", "corrected", "rejected"]
+        },
+        "confirmed_date": { "type": ["string", "null"], "format": "date" }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": { "status": { "enum": ["confirmed", "corrected"] } },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["confirmed_date"],
+            "properties": {
+              "confirmed_date": { "type": "string", "format": "date" }
+            }
+          }
+        }
+      ]
+    }
+  }
 }

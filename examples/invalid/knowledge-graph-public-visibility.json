@@ -1,0 +1,83 @@
+{
+  "schema_version": "harmonizer.knowledge_graph.v2",
+  "profile_status": "confirmed",
+  "visibility": "public",
+  "model_exposure": "local_model_only",
+  "updated_date": "2026-12-11",
+  "short_summary": "Strong in Go and Postgres; rusty in queueing theory since 2019; relies on Redis streams without verifying backpressure; edge in TLS internals.",
+  "nodes": [
+    {
+      "id": "go_postgres",
+      "label": "Go and Postgres",
+      "tier": "strong",
+      "source": "artifact_verified",
+      "evidence_receipt": "reviewed service cmd/dispatch/main.go commit a1b2c3d",
+      "evidence_date": "2026-12-10",
+      "ai_guidance": "Skip basics; go straight to edge cases.",
+      "confirmation": {
+        "status": "confirmed",
+        "confirmed_date": "2026-12-11"
+      }
+    },
+    {
+      "id": "queueing_theory",
+      "label": "Queueing Theory",
+      "tier": "strong_rusty",
+      "source": "self_reported",
+      "cutoff_date": "2019",
+      "ai_guidance": "Give a short refresher when tail latency matters.",
+      "confirmation": {
+        "status": "confirmed",
+        "confirmed_date": "2026-12-11"
+      }
+    },
+    {
+      "id": "tls_internals",
+      "label": "TLS Internals",
+      "tier": "edge",
+      "source": "self_reported",
+      "ai_guidance": "Explain from zero and flag security review.",
+      "confirmation": {
+        "status": "confirmed",
+        "confirmed_date": "2026-12-11"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from_id": "go_postgres",
+      "to_id": "tls_internals",
+      "relation": "depends_on",
+      "risk_note": "Service mTLS relies on TLS configuration outside home turf."
+    }
+  ],
+  "taken_on_trust": [
+    {
+      "id": "redis_streams",
+      "component": "Redis Streams",
+      "domain_id": "queueing_theory",
+      "plain_function": "Append-only log queue coordinating dispatch workers.",
+      "question_to_ask": "What happens to unacknowledged entries if a worker crashes mid-batch?",
+      "graduation_check": "Simulate worker kill mid-batch and verify dead-letter recovery.",
+      "status": "unverified",
+      "verified_date": null,
+      "verification_receipt": null,
+      "confirmation": {
+        "status": "confirmed",
+        "confirmed_date": "2026-12-11"
+      }
+    }
+  ],
+  "communication_profile": {
+    "explanation_style": [
+      "short mechanism first, tradeoff second"
+    ],
+    "modal_preferences": [
+      "tables",
+      "compact bullet lists"
+    ],
+    "avoid": [
+      "long tutorials"
+    ]
+  }
+}

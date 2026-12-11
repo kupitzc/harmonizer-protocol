@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://harmonizer-protocol.org/schemas/skill-package.v1.schema.json",
+  "$id": "https://github.com/kupitzc/harmonizer-protocol/schemas/skill-package.v1.schema.json",
   "title": "Harmonizer Signed Skill Package Manifest (v1)",
-  "description": "Cryptographic provenance, integrity hashes, and machine-readable licensing wrapper around one or more AAIF SKILL.md skill directories.",
+  "description": "Cryptographic provenance, SHA-256 file integrity hashes (covering all package files except harmonizer-package.json), and machine-readable licensing wrapper around agentskills.io SKILL.md skill directories.",
   "type": "object",
   "required": [
     "schema_version",
@@ -21,7 +21,7 @@
     },
     "package_id": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+      "pattern": "^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$"
     },
     "version": {
       "type": "string",
@@ -43,7 +43,7 @@
           "contact": { "type": ["string", "null"] },
           "did": {
             "type": ["string", "null"],
-            "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+            "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{40,52}$"
           }
         },
         "additionalProperties": false
@@ -58,18 +58,19 @@
         "properties": {
           "name": {
             "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            "pattern": "^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$",
+            "description": "agentskills.io compliant name; must match the parent directory basename of skill_md_path."
           },
           "skill_md_path": {
             "type": "string",
-            "pattern": "^skills/[a-z0-9][a-z0-9_-]{0,63}/SKILL\\.md$"
+            "pattern": "^(?:[^/\\x00-\\x1f\\x7f:\\\\]+/)*[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}/SKILL\\.md$"
           },
           "bundled_scripts": {
             "type": "array",
             "uniqueItems": true,
             "items": {
               "type": "string",
-              "pattern": "^skills/[a-z0-9][a-z0-9_-]{0,63}/scripts/[^/\\\\\\x00]+$"
+              "pattern": "^(?:[^/\\x00-\\x1f\\x7f:\\\\]+/)*scripts(?:/[^/\\x00-\\x1f\\x7f:\\\\]+)+$"
             }
           }
         },
@@ -82,7 +83,7 @@
       "properties": {
         "spdx_id": {
           "type": "string",
-          "pattern": "^([A-Za-z0-9.-]+|LicenseRef-[A-Za-z0-9.-]+)$"
+          "pattern": "^[A-Za-z0-9.+-]+(?: (?:OR|AND|WITH) [A-Za-z0-9.+-]+)*$"
         },
         "license_tier": {
           "type": "string",
@@ -110,7 +111,8 @@
           },
           "then": {
             "properties": {
-              "visibility": { "enum": ["commercial", "private"] }
+              "visibility": { "enum": ["commercial", "private"] },
+              "redistribution": { "enum": ["none", "internal_team"] }
             }
           }
         }
@@ -120,7 +122,7 @@
       "type": "object",
       "minProperties": 1,
       "propertyNames": {
-        "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+        "pattern": "^[^/\\x00-\\x1f\\x7f:\\\\]+(?:/[^/\\x00-\\x1f\\x7f:\\\\]+)*$"
       },
       "additionalProperties": {
         "type": "string",
@@ -129,11 +131,15 @@
     },
     "provenance": {
       "type": "object",
-      "required": ["publisher_did", "canonicalization", "algorithm", "signed_utc", "signature"],
+      "required": ["publisher_did", "domain_prefix", "canonicalization", "algorithm", "signed_utc", "signature"],
       "properties": {
         "publisher_did": {
           "type": "string",
-          "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+          "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{40,52}$"
+        },
+        "domain_prefix": {
+          "type": "string",
+          "const": "harmonizer-protocol:skill-package:v1\n"
         },
         "canonicalization": {
           "type": "string",
@@ -150,7 +156,7 @@
         "signature": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{86}={0,2}$",
-          "description": "Base64url-encoded 64-byte Ed25519 signature over RFC 8785 JCS of manifest excluding provenance.signature."
+          "description": "Base64url-encoded 64-byte Ed25519 signature over domain_prefix + RFC 8785 JCS of manifest excluding provenance.signature."
         }
       },
       "additionalProperties": false

@@ -1,26 +1,26 @@
 {
   "schema_version": "harmonizer.entitlement.v1",
-  "receipt_id": "rcpt_20261210_0001",
+  "receipt_id": "rcpt_20261211_0001",
   "issuer": {
     "name": "Example Skill Storefront",
-    "did": "did:web:store.example.org",
+    "did": "did:key:z6MkuwUcTyStVeXaEns6Znwu86zn3JmLV45idEpfQsqYm5hx",
     "storefront_url": "https://store.example.org"
   },
-  "holder_did": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+  "holder_did": "did:key:z6MkkPNuvN4yCBY7B9VvGyttGjbwJ8AgSzmaebfH5AtXPFNt",
   "grant": {
-    "package_id": "scientific-audit-pack",
+    "package_id": "audit-pack",
     "version_range": "^1.0.0",
     "license_tier": "personal_commercial",
     "seat_limit": 1,
     "redistribution": "none",
-    "issued_utc": "2026-12-10T23:55:00Z",
+    "issued_utc": "2026-12-11T00:15:00Z",
     "expires_utc": null,
     "purchase_ref": "ord_9f3c2a1b"
   },
-  "delegation_chain": [],
   "proof": {
+    "domain_prefix": "harmonizer-protocol:entitlement-receipt:v1\n",
     "canonicalization": "rfc8785-jcs",
     "algorithm": "Ed25519",
-    "signature": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+    "signature": "Wt7Ce09M7QmP8cStPBMfdxy_01xj1_4EB21G0c_iz2xh2Dni9-mVB_i8rEaUZMyJat1KqmBsZc2KRhalr3IsBQ=="
   }
 }

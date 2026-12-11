@@ -1,12 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://harmonizer-protocol.org/schemas/cognition-profile.v1.schema.json",
+  "$id": "https://github.com/kupitzc/harmonizer-protocol/schemas/cognition-profile.v1.schema.json",
   "title": "Harmonizer Human Cognition Profile (v1)",
-  "description": "Open, portable schema for an evidence-backed, human-confirmed profile of how a person generates ideas, questions claims, checks work, revises, and decides to stop. Never grants action permissions or overrides current human intent. Defaults strictly to local-only/private visibility.",
+  "description": "Open, portable schema for an evidence-backed, human-confirmed profile of how a person generates ideas, questions claims, verifies work, revises, and stops. Never grants action permissions or overrides current human intent.",
   "type": "object",
   "required": [
     "schema_version",
+    "profile_status",
     "visibility",
+    "model_exposure",
     "updated_date",
     "sources",
     "patterns"
@@ -16,10 +18,17 @@
       "type": "string",
       "const": "harmonizer.cognition_profile.v1"
     },
+    "profile_status": {
+      "type": "string",
+      "enum": ["draft", "confirmed"]
+    },
     "visibility": {
       "type": "string",
-      "enum": ["local-only", "private"],
-      "description": "Personal cognition profiles MUST NOT be classified public or commercial."
+      "enum": ["local-only", "private"]
+    },
+    "model_exposure": {
+      "type": "string",
+      "enum": ["local_model_only", "hosted_model_allowed"]
     },
     "owner_label": {
       "type": ["string", "null"],
@@ -42,11 +51,7 @@
         "properties": {
           "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
           "label": { "type": "string", "minLength": 1 },
-          "locator": {
-            "type": "string",
-            "minLength": 1,
-            "description": "Portable locator (repo-relative path, commit SHA, or citation). Avoid absolute personal machine paths."
-          },
+          "locator": { "type": "string", "minLength": 1 },
           "approximate_date": {
             "type": ["string", "null"],
             "pattern": "^[0-9]{4}(-(0[1-9]|1[0-2])(-(0[1-9]|[12][0-9]|3[01]))?)?$"
@@ -115,14 +120,8 @@
                 "type": "string",
                 "enum": ["pending", "confirmed", "corrected", "rejected"]
               },
-              "confirmed_date": {
-                "type": ["string", "null"],
-                "format": "date"
-              },
-              "approved_wording": {
-                "type": ["string", "null"],
-                "minLength": 1
-              }
+              "confirmed_date": { "type": ["string", "null"], "format": "date" },
+              "approved_wording": { "type": ["string", "null"], "minLength": 1 }
             },
             "additionalProperties": false,
             "allOf": [
@@ -148,7 +147,6 @@
       "type": "array",
       "default": [],
       "uniqueItems": true,
-      "description": "Project family IDs explicitly held out from profile building for unseen prediction checks.",
       "items": { "type": "string", "minLength": 1 }
     }
   },

@@ -1,7 +1,7 @@
 [project]
 name = "harmonizer-protocol"
-version = "0.1.0a1"
-description = "Open specification, Draft 2020-12 JSON Schemas, and validation suite for the Harmonizer Protocol (cross-platform AI agent rectification, privacy/IP firewalls, portable skill provenance & entitlements, Passkey/OIDC identity boundaries, and The Zone coordination)."
+version = "0.1.0a2"
+description = "Open specification, Draft 2020-12 JSON Schemas, real Ed25519 test vectors, and conformance test suite for the Harmonizer Protocol."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -21,6 +21,7 @@ dependencies = []
 
 [dependency-groups]
 dev = [
+    "cryptography>=44.0.0",
     "jsonschema[format-nongpl]>=4.23.0",
     "pytest>=8.3.0",
     "ruff>=0.8.0",

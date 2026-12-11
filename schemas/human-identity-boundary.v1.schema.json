@@ -1,15 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://harmonizer-protocol.org/schemas/human-identity-boundary.v1.schema.json",
-  "title": "Harmonizer Human Identity & Credential Isolation Boundary (v1)",
-  "description": "Non-secret manifest binding a human lead's root key, standard Passkey/OIDC authenticators, optional OpenID4VP credential slots, personal profile boundaries, and scoped provider handles. MUST NEVER contain private keys, passwords, tokens, or browser cookies.",
+  "$id": "https://github.com/kupitzc/harmonizer-protocol/schemas/human-identity-boundary.v1.schema.json",
+  "title": "Harmonizer Human Identity & Credential Boundary (v1)",
+  "description": "Non-secret local-only manifest binding a human lead's root Ed25519 did:key, local/OIDC authentication references, honest host isolation mode, scoped provider slots, and profile exposure boundaries.",
   "type": "object",
   "required": [
     "schema_version",
     "human_did",
     "visibility",
     "auth_methods",
-    "agent_isolation_policy",
+    "isolation_policy",
     "provider_bindings",
     "profile_boundaries",
     "updated_utc"
@@ -21,12 +21,11 @@
     },
     "human_did": {
       "type": "string",
-      "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+      "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{40,52}$"
     },
     "visibility": {
       "type": "string",
-      "const": "local-only",
-      "description": "Human identity boundary manifests remain strictly local-only."
+      "const": "local-only"
     },
     "display_handle": {
       "type": ["string", "null"],
@@ -42,19 +41,12 @@
           "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
           "kind": {
             "type": "string",
-            "enum": ["webauthn_passkey", "os_keyring", "oidc_provider"]
+            "enum": ["os_keyring", "oidc_provider", "hardware_token_ref"]
           },
-          "rp_id": { "type": ["string", "null"] },
-          "credential_id_hash": {
-            "type": ["string", "null"],
-            "pattern": "^[0-9a-f]{64}$"
-          },
-          "issuer_url": {
-            "type": ["string", "null"],
-            "format": "uri"
-          },
+          "issuer_url": { "type": ["string", "null"], "format": "uri" },
           "client_id": { "type": ["string", "null"] },
-          "keyring_service": { "type": ["string", "null"] }
+          "keyring_service": { "type": ["string", "null"] },
+          "hardware_label": { "type": ["string", "null"] }
         },
         "additionalProperties": false,
         "allOf": [
@@ -74,38 +66,19 @@
         ]
       }
     },
-    "verifiable_credentials": {
-      "type": "array",
-      "default": [],
-      "description": "Optional OpenID4VP / SD-JWT VC adapter slots for selective-disclosure attribute proofs.",
-      "items": {
-        "type": "object",
-        "required": ["id", "protocol", "format", "purpose"],
-        "properties": {
-          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
-          "protocol": { "type": "string", "enum": ["openid4vp"] },
-          "format": { "type": "string", "enum": ["dc+sd-jwt", "mso_mdoc"] },
-          "purpose": { "type": "string", "minLength": 1 },
-          "trusted_issuer_dids": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^did:(key|web):[A-Za-z0-9._:%-]{8,256}$"
-            }
-          }
-        },
-        "additionalProperties": false
-      }
-    },
-    "agent_isolation_policy": {
+    "isolation_policy": {
       "type": "object",
       "required": [
-        "agents_may_read_master_keys",
+        "host_isolation_mode",
         "allow_consumer_web_session_proxying",
         "require_human_clearance_for_public_or_commercial_release"
       ],
       "properties": {
-        "agents_may_read_master_keys": { "type": "boolean", "const": false },
+        "host_isolation_mode": {
+          "type": "string",
+          "enum": ["single_user_cooperative", "os_user_sandbox", "container_sandbox", "hardware_key_required"],
+          "description": "Honest declaration of process isolation. single_user_cooperative means local agents running as the same OS user are not cryptographically air-gapped."
+        },
         "allow_consumer_web_session_proxying": { "type": "boolean", "const": false },
         "require_human_clearance_for_public_or_commercial_release": { "type": "boolean", "const": true }
       },
@@ -115,7 +88,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "category", "auth_mechanism", "credential_slot"],
+        "required": ["id", "category", "provider_name", "auth_mechanism", "credential_slot"],
         "properties": {
           "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
           "category": {
@@ -158,15 +131,20 @@
   "$defs": {
     "profile_ref": {
       "type": "object",
-      "required": ["path", "visibility", "allow_export_to_public"],
+      "required": ["path", "visibility", "model_exposure", "allow_export_to_public"],
       "properties": {
         "path": {
           "type": ["string", "null"],
-          "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+          "pattern": "^[^/\\x00-\\x1f\\x7f:\\\\]+(?:/[^/\\x00-\\x1f\\x7f:\\\\]+)*$"
         },
         "visibility": {
           "type": "string",
           "enum": ["local-only", "private"]
+        },
+        "model_exposure": {
+          "type": "string",
+          "enum": ["local_model_only", "hosted_model_allowed"],
+          "description": "Explicit human consent for whether authorized cloud-hosted models may ingest this local profile."
         },
         "allow_export_to_public": {
           "type": "boolean",

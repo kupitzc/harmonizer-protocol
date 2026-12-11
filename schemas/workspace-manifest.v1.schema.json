@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://harmonizer-protocol.org/schemas/workspace-manifest.v1.schema.json",
+  "$id": "https://github.com/kupitzc/harmonizer-protocol/schemas/workspace-manifest.v1.schema.json",
   "title": "Harmonizer Workspace Manifest (v1)",
-  "description": "Single declarative source of truth for repositories, visibility tiers, canonical skill layers, agent sync targets, MCP servers, and The Zone configuration.",
+  "description": "Single declarative source of truth for repositories, visibility tiers, canonical skill layers, agent targets, trusted receipt issuers, MCP servers, and The Zone configuration.",
   "type": "object",
   "required": [
     "schema_version",
@@ -24,11 +24,37 @@
     },
     "owner_did": {
       "type": ["string", "null"],
-      "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+      "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{40,52}$"
     },
     "updated_utc": {
       "type": "string",
       "format": "date-time"
+    },
+    "trusted_issuers": {
+      "type": "array",
+      "default": [],
+      "description": "Local offline pin list authorizing specific Ed25519 issuer DIDs to license specific package_ids.",
+      "items": {
+        "type": "object",
+        "required": ["issuer_did", "issuer_name", "allowed_packages"],
+        "properties": {
+          "issuer_did": {
+            "type": "string",
+            "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{40,52}$"
+          },
+          "issuer_name": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "allowed_packages": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
     },
     "projects": {
       "type": "array",
@@ -45,11 +71,21 @@
           "visibility": { "$ref": "#/$defs/visibility" },
           "git_repo": { "type": "boolean" },
           "remote_url": {
-            "type": ["string", "null"],
-            "format": "uri"
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "string",
+                "pattern": "^(?:https://[^\\s@#]+|ssh://[^\\s#]+|[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+(?:\\.git)?)$"
+              }
+            ]
           },
           "license": { "type": ["string", "null"] },
-          "verify_cmd": { "type": ["string", "null"] }
+          "verify_cmd": { "type": ["string", "null"] },
+          "verify_cmd_approved_sha256": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 of verify_cmd explicitly approved by the human before automated execution."
+          }
         },
         "additionalProperties": false,
         "allOf": [
@@ -95,7 +131,7 @@
             "uniqueItems": true,
             "items": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              "pattern": "^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$"
             }
           },
           "entitlement_receipt_path": {
@@ -112,7 +148,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "runtime", "path", "max_visibility", "sync_mode"],
+        "required": ["id", "runtime", "path", "audience", "sync_mode", "include_sources"],
         "properties": {
           "id": {
             "type": "string",
@@ -122,8 +158,11 @@
             "type": "string",
             "enum": ["claude-code", "antigravity", "codex", "cursor", "gemini-cli", "custom"]
           },
-          "path": { "$ref": "#/$defs/portable_path" },
-          "max_visibility": { "$ref": "#/$defs/visibility" },
+          "path": { "$ref": "#/$defs/target_path" },
+          "audience": {
+            "$ref": "#/$defs/visibility",
+            "description": "Declared target audience tier. Enclosing projects may raise (never lower) effective audience."
+          },
           "sync_mode": {
             "type": "string",
             "enum": ["mirror_copy", "symlink"]
@@ -159,14 +198,23 @@
             "type": "string",
             "enum": ["stdio", "streamable_http"]
           },
-          "resource_uri": {
+          "endpoint_url": {
             "type": ["string", "null"],
             "format": "uri",
-            "description": "RFC 8707 OAuth 2.1 resource indicator for HTTP MCP servers."
+            "description": "HTTP endpoint URL for streamable_http MCP servers."
+          },
+          "resource_uri": {
+            "type": ["string", "null"],
+            "pattern": "^https?://[^\\s#]+$",
+            "description": "RFC 8707 OAuth 2.1 resource indicator (fragments prohibited by MCP)."
           },
           "command": {
             "type": ["array", "null"],
             "items": { "type": "string", "minLength": 1 }
+          },
+          "command_approved_sha256": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9a-f]{64}$"
           },
           "required_scopes": {
             "type": "array",
@@ -176,7 +224,7 @@
           "credential_slot": {
             "type": ["string", "null"],
             "pattern": "^[a-z0-9][a-z0-9_.:-]{1,63}$",
-            "description": "Opaque reference to a local broker/keyring slot. Never an inline secret."
+            "description": "Opaque reference to a local broker/keyring slot (or null for env-inherited stdio)."
           },
           "allowed_runtimes": {
             "type": "array",
@@ -195,9 +243,10 @@
               "required": ["transport"]
             },
             "then": {
-              "required": ["resource_uri"],
+              "required": ["endpoint_url", "resource_uri"],
               "properties": {
-                "resource_uri": { "type": "string", "format": "uri" }
+                "endpoint_url": { "type": "string", "format": "uri" },
+                "resource_uri": { "type": "string", "pattern": "^https?://[^\\s#]+$" }
               }
             }
           },
@@ -218,7 +267,7 @@
     },
     "zone": {
       "type": "object",
-      "required": ["local_root", "storage_adapter", "max_cloud_visibility"],
+      "required": ["local_root", "storage_adapter", "cloud_audience", "onboarding_include_sources"],
       "properties": {
         "local_root": { "$ref": "#/$defs/relative_path" },
         "storage_adapter": {
@@ -229,10 +278,10 @@
           "type": ["string", "null"],
           "minLength": 1
         },
-        "max_cloud_visibility": {
+        "cloud_audience": {
           "type": "string",
           "enum": ["private", "commercial", "public"],
-          "description": "local-only artifacts are strictly prohibited from cloud mirrors."
+          "description": "Effective audience of cloud Zone mirror. local-only artifacts are strictly prohibited from cloud mirrors."
         },
         "onboarding_pack_path": {
           "oneOf": [
@@ -240,9 +289,10 @@
             { "$ref": "#/$defs/relative_path" }
           ]
         },
-        "onboarding_exclude_sources": {
+        "onboarding_include_sources": {
           "type": "array",
           "uniqueItems": true,
+          "description": "Explicit allow-list of skill_source IDs included in the onboarding pack.",
           "items": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
@@ -261,12 +311,12 @@
     "relative_path": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+      "pattern": "^[^/\\x00-\\x1f\\x7f:\\\\]+(?:/[^/\\x00-\\x1f\\x7f:\\\\]+)*$"
     },
-    "portable_path": {
+    "target_path": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^(?:\\$\\{HOME\\}/)?(?!/)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+      "pattern": "^(?:\\$\\{HOME\\}/\\.(?:claude|agents|codex|cursor|gemini)/skills(?:/[^/\\x00-\\x1f\\x7f:\\\\]+)*|[^/\\x00-\\x1f\\x7f:\\\\$%]+(?:/[^/\\x00-\\x1f\\x7f:\\\\]+)*)$"
     }
   }
 }

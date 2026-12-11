@@ -1,0 +1,42 @@
+{
+  "schema_version": "harmonizer.skill_package.v1",
+  "package_id": "audit-pack",
+  "version": "1.0.1",
+  "summary": "Signed skill package test vector with real Ed25519 signature.",
+  "authors": [
+    {
+      "name": "Ada Example",
+      "contact": "ada@example.org",
+      "did": "did:key:z6Mkez9MhVBsJ1A42Lx86PQBMzzvVPjSopyA9TSN3WoQjMNe"
+    }
+  ],
+  "skills": [
+    {
+      "name": "scientific-audit",
+      "skill_md_path": "scientific-audit/SKILL.md",
+      "bundled_scripts": [
+        "scientific-audit/scripts/sub/check_review.py"
+      ]
+    }
+  ],
+  "license": {
+    "spdx_id": "LicenseRef-Proprietary",
+    "license_tier": "commercial",
+    "redistribution": "none",
+    "visibility": "commercial",
+    "terms_url": "https://store.example.org/terms/audit-pack"
+  },
+  "file_sha256": {
+    "LICENSE": "285ddf3b6cc8c909d982edcb85aca5daf0ceb7ec73e3c1f0734add86c9d98706",
+    "scientific-audit/SKILL.md": "e7fab177ad1269b2c81fa3faf12744ef18e811819b623ab905ea84db2269bbb9",
+    "scientific-audit/scripts/sub/check_review.py": "cc42155088fca5730758db72b2a5bca33112a941dfaa2d43098ec422ce4ea213"
+  },
+  "provenance": {
+    "publisher_did": "did:key:z6Mkez9MhVBsJ1A42Lx86PQBMzzvVPjSopyA9TSN3WoQjMNe",
+    "domain_prefix": "harmonizer-protocol:skill-package:v1\n",
+    "canonicalization": "rfc8785-jcs",
+    "algorithm": "Ed25519",
+    "signed_utc": "2026-12-11T00:15:00Z",
+    "signature": "tFl9xLk1bYrAyMBZe84doTQrHyVqb1x4I23y_zD0IkPIkK7PBkIEmDuW8RT1Lyudhgo1BURlwanJqubDHFfoCQ=="
+  }
+}

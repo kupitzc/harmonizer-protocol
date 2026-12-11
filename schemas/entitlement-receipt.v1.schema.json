@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://harmonizer-protocol.org/schemas/entitlement-receipt.v1.schema.json",
-  "title": "Harmonizer Portable Entitlement Receipt (v1)",
-  "description": "Storefront-agnostic, offline-verifiable cryptographic license receipt proving holder rights to a skill package without phone-home DRM.",
+  "$id": "https://github.com/kupitzc/harmonizer-protocol/schemas/entitlement-receipt.v1.schema.json",
+  "title": "Harmonizer Portable Offline Entitlement Receipt (v1)",
+  "description": "Storefront-agnostic, offline-verifiable Ed25519 license receipt checked against local trusted_issuers. Offline seat limits are honor-system compliance metadata, not DRM.",
   "type": "object",
   "required": [
     "schema_version",
@@ -28,7 +28,8 @@
         "name": { "type": "string", "minLength": 1, "maxLength": 120 },
         "did": {
           "type": "string",
-          "pattern": "^did:(key|web):[A-Za-z0-9._:%-]{8,256}$"
+          "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{40,52}$",
+          "description": "Ed25519 did:key pinned in workspace trusted_issuers for zero-network verification."
         },
         "storefront_url": {
           "type": ["string", "null"],
@@ -39,7 +40,7 @@
     },
     "holder_did": {
       "type": "string",
-      "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+      "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{40,52}$"
     },
     "grant": {
       "type": "object",
@@ -55,7 +56,7 @@
       "properties": {
         "package_id": {
           "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+          "pattern": "^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$"
         },
         "version_range": {
           "type": "string",
@@ -73,7 +74,7 @@
         },
         "redistribution": {
           "type": "string",
-          "enum": ["none", "internal_team_only"]
+          "enum": ["none", "internal_team"]
         },
         "issued_utc": {
           "type": "string",
@@ -91,42 +92,14 @@
       },
       "additionalProperties": false
     },
-    "delegation_chain": {
-      "type": "array",
-      "default": [],
-      "description": "Optional UCAN-style attenuated sub-delegations from an org holder_did down to member device/user did:keys.",
-      "items": {
-        "type": "object",
-        "required": ["delegator_did", "delegatee_did", "seat_count", "expires_utc", "signature"],
-        "properties": {
-          "delegator_did": {
-            "type": "string",
-            "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
-          },
-          "delegatee_did": {
-            "type": "string",
-            "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
-          },
-          "seat_count": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "expires_utc": {
-            "type": ["string", "null"],
-            "format": "date-time"
-          },
-          "signature": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{86}={0,2}$"
-          }
-        },
-        "additionalProperties": false
-      }
-    },
     "proof": {
       "type": "object",
-      "required": ["canonicalization", "algorithm", "signature"],
+      "required": ["domain_prefix", "canonicalization", "algorithm", "signature"],
       "properties": {
+        "domain_prefix": {
+          "type": "string",
+          "const": "harmonizer-protocol:entitlement-receipt:v1\n"
+        },
         "canonicalization": {
           "type": "string",
           "const": "rfc8785-jcs"
@@ -137,7 +110,8 @@
         },
         "signature": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{86}={0,2}$"
+          "pattern": "^[A-Za-z0-9_-]{86}={0,2}$",
+          "description": "Base64url-encoded 64-byte Ed25519 signature over domain_prefix + RFC 8785 JCS of receipt excluding proof.signature."
         }
       },
       "additionalProperties": false

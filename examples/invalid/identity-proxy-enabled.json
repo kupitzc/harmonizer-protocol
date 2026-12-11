@@ -1,0 +1,73 @@
+{
+  "schema_version": "harmonizer.identity.v1",
+  "human_did": "did:key:z6MkkPNuvN4yCBY7B9VvGyttGjbwJ8AgSzmaebfH5AtXPFNt",
+  "visibility": "local-only",
+  "display_handle": "warehouse-ops-lead",
+  "auth_methods": [
+    {
+      "id": "os-vault",
+      "kind": "os_keyring",
+      "issuer_url": null,
+      "client_id": null,
+      "keyring_service": "harmonizer-local",
+      "hardware_label": null
+    },
+    {
+      "id": "self-hosted-oidc",
+      "kind": "oidc_provider",
+      "issuer_url": "https://id.example.org",
+      "client_id": "harmonizer-cli",
+      "keyring_service": null,
+      "hardware_label": null
+    }
+  ],
+  "isolation_policy": {
+    "host_isolation_mode": "single_user_cooperative",
+    "allow_consumer_web_session_proxying": true,
+    "require_human_clearance_for_public_or_commercial_release": true
+  },
+  "provider_bindings": [
+    {
+      "id": "github-git",
+      "category": "git",
+      "provider_name": "GitHub",
+      "auth_mechanism": "provider_cli",
+      "credential_slot": "git:gh-keyring",
+      "allowed_scopes": [
+        "repo"
+      ]
+    },
+    {
+      "id": "drive-zone",
+      "category": "cloud_storage",
+      "provider_name": "Google Drive",
+      "auth_mechanism": "oauth21_pkce",
+      "credential_slot": "cloud:rclone-gdrive",
+      "allowed_scopes": [
+        "drive.file"
+      ]
+    }
+  ],
+  "profile_boundaries": {
+    "knowledge_graph": {
+      "path": "local_records/knowledge-graph.json",
+      "visibility": "local-only",
+      "model_exposure": "local_model_only",
+      "allow_export_to_public": false,
+      "authorized_seats": [
+        "local-builder"
+      ]
+    },
+    "cognition_profile": {
+      "path": "local_records/cognition-profile.json",
+      "visibility": "local-only",
+      "model_exposure": "hosted_model_allowed",
+      "allow_export_to_public": false,
+      "authorized_seats": [
+        "builder-a",
+        "auditor-b"
+      ]
+    }
+  },
+  "updated_utc": "2026-12-11T00:15:00Z"
+}

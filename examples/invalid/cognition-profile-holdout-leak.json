@@ -1,37 +1,52 @@
 {
   "schema_version": "harmonizer.cognition_profile.v1",
+  "profile_status": "confirmed",
   "visibility": "local-only",
-  "updated_date": "2026-12-10",
+  "model_exposure": "hosted_model_allowed",
+  "owner_label": "warehouse-ops-lead",
+  "updated_date": "2026-12-11",
+  "authorized_readers": [
+    "builder-a",
+    "auditor-b"
+  ],
   "sources": [
     {
-      "id": "src-held-out",
-      "label": "Held-out Forecasting Study",
-      "locator": "papers/2025-forecast/draft.md",
-      "project_family": "forecasting-2025",
-      "authorship_basis": "human_edits_verified"
+      "id": "dispatch-2021",
+      "label": "2021 Warehouse Dispatch Notes",
+      "locator": "ops/2021-dispatch/postmortem.md#sec-3",
+      "approximate_date": "2021-04",
+      "project_family": "inventory-2025",
+      "authorship_basis": "pre_ai_solo",
+      "human_role_note": "Sole author of routing rules and postmortem.",
+      "attribution_limits": null
     }
   ],
   "patterns": [
     {
-      "id": "leak-test",
+      "id": "check-tail-latency",
       "category": "question",
-      "move": "Questions baseline calibration",
+      "move": "When median throughput improves, checks p99 tail latency across small depots before rolling out.",
       "evidence": [
         {
-          "source_id": "src-held-out",
-          "locator": "papers/2025-forecast/draft.md#L10",
-          "observed_decision": "Flagged missing calibration check"
+          "source_id": "dispatch-2021",
+          "locator": "ops/2021-dispatch/postmortem.md#L48-L62",
+          "context": "Evaluating a batching change that cut mean dispatch time by 14%",
+          "observed_decision": "Blocked rollout until verifying small rural depots did not stall."
         }
       ],
-      "why": "Calibration matters",
-      "reason_source": "inferred",
-      "when_it_matters": "Before shipping",
-      "scope_and_limits": "Models",
+      "why": "Mean latency wins often starve low-volume routes.",
+      "reason_source": "human_stated",
+      "when_it_matters": "Before rolling out any scheduling or batching optimization.",
+      "scope_and_limits": "Applies to dispatch and queueing; skip on cosmetic UI tweaks.",
+      "single_instance": true,
       "confirmation": {
         "status": "confirmed",
-        "confirmed_date": "2026-12-10"
+        "confirmed_date": "2026-12-11",
+        "approved_wording": "When average throughput improves, check p99 tail behavior on low-volume routes first."
       }
     }
   ],
-  "holdout_families": ["forecasting-2025"]
+  "holdout_families": [
+    "inventory-2025"
+  ]
 }

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://harmonizer-protocol.org/schemas/zone-mission-lock.v1.schema.json",
-  "title": "Harmonizer Zone Mission Lock & Blind Review Contract (v1)",
-  "description": "Atomic cross-seat file ownership reservation, sibling worktree metadata, and non-self-clearance review contract for The Zone.",
+  "$id": "https://github.com/kupitzc/harmonizer-protocol/schemas/zone-mission-lock.v1.schema.json",
+  "title": "Harmonizer Zone Mission Lock & Cooperative Blind Review Contract (v1)",
+  "description": "Single-coordinator local file reservation, sibling worktree metadata, and cooperative non-self-clearance review record for The Zone. Cloud mirrors are read-only snapshots.",
   "type": "object",
   "required": [
     "schema_version",
@@ -11,6 +11,7 @@
     "status",
     "coordinator",
     "owner_seat",
+    "owner_role",
     "repo_id",
     "owned_files",
     "updated_utc"
@@ -65,7 +66,7 @@
     },
     "git_worktree": {
       "type": ["string", "null"],
-      "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+      "pattern": "^[^/\\x00-\\x1f\\x7f:\\\\]+(?:/[^/\\x00-\\x1f\\x7f:\\\\]+)*$"
     },
     "base_commit": {
       "type": ["string", "null"],
@@ -79,11 +80,11 @@
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
-      "description": "Non-empty canonical workspace-root-relative paths reserved exclusively by owner_seat.",
+      "description": "Non-empty canonical <repo_id>/<rel_path> entries reserved exclusively by owner_seat.",
       "items": {
         "type": "string",
-        "minLength": 1,
-        "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+        "minLength": 3,
+        "pattern": "^[a-z0-9][a-z0-9_-]{1,63}/[^/\\x00-\\x1f\\x7f:\\\\]+(?:/[^/\\x00-\\x1f\\x7f:\\\\]+)*$"
       }
     },
     "shared_singletons": {
@@ -93,12 +94,12 @@
       "items": {
         "type": "string",
         "minLength": 1,
-        "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+        "pattern": "^[^/\\x00-\\x1f\\x7f:\\\\]+(?:/[^/\\x00-\\x1f\\x7f:\\\\]+)*$"
       }
     },
     "review_contract": {
       "type": ["object", "null"],
-      "required": ["target_revision", "contributors", "criteria"],
+      "required": ["target_revision", "contributors", "criteria", "human_final_clearance"],
       "properties": {
         "target_revision": { "type": "string", "minLength": 1 },
         "contributors": {
@@ -159,15 +160,33 @@
           "additionalProperties": false
         },
         "human_final_clearance": {
-          "type": ["object", "null"],
-          "required": ["required", "approved_by_human"],
+          "type": "object",
+          "required": ["required", "approved_by_human", "assurance_mode"],
           "properties": {
-            "required": { "type": "boolean" },
+            "required": { "type": "boolean", "const": true },
             "approved_by_human": { "type": "boolean" },
+            "assurance_mode": {
+              "type": "string",
+              "enum": ["cooperative_local_record", "hardware_signed_v02"]
+            },
             "cleared_utc": { "type": ["string", "null"], "format": "date-time" },
             "scope_note": { "type": ["string", "null"] }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "properties": { "approved_by_human": { "const": true } },
+                "required": ["approved_by_human"]
+              },
+              "then": {
+                "required": ["cleared_utc"],
+                "properties": {
+                  "cleared_utc": { "type": "string", "format": "date-time" }
+                }
+              }
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -188,6 +207,44 @@
         "required": ["grant_id"],
         "properties": {
           "grant_id": { "type": "string", "minLength": 4 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "status": { "const": "ready_for_human" } },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["review_contract"],
+        "properties": {
+          "review_contract": {
+            "type": "object",
+            "required": ["record"],
+            "properties": {
+              "record": {
+                "type": "object",
+                "properties": {
+                  "disposition": { "const": "READY_FOR_HUMAN" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operating_mode": { "const": "campaign_multi_agent" },
+          "owner_role": { "enum": ["builder", "third_man"] }
+        },
+        "required": ["operating_mode", "owner_role"]
+      },
+      "then": {
+        "required": ["git_worktree"],
+        "properties": {
+          "git_worktree": { "type": "string", "minLength": 1 }
         }
       }
     }

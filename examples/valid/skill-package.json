@@ -1,20 +1,22 @@
 {
   "schema_version": "harmonizer.skill_package.v1",
-  "package_id": "scientific-audit-pack",
+  "package_id": "audit-pack",
   "version": "1.0.0",
-  "summary": "Adversarial scientific audit skill bundle with signed integrity hashes.",
+  "summary": "Signed skill package test vector with real Ed25519 signature.",
   "authors": [
     {
       "name": "Ada Example",
       "contact": "ada@example.org",
-      "did": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+      "did": "did:key:z6Mkez9MhVBsJ1A42Lx86PQBMzzvVPjSopyA9TSN3WoQjMNe"
     }
   ],
   "skills": [
     {
       "name": "scientific-audit",
-      "skill_md_path": "skills/scientific-audit/SKILL.md",
-      "bundled_scripts": ["skills/scientific-audit/scripts/check_review.py"]
+      "skill_md_path": "scientific-audit/SKILL.md",
+      "bundled_scripts": [
+        "scientific-audit/scripts/sub/check_review.py"
+      ]
     }
   ],
   "license": {
@@ -22,18 +24,19 @@
     "license_tier": "commercial",
     "redistribution": "none",
     "visibility": "commercial",
-    "terms_url": "https://store.example.org/terms/scientific-audit-pack"
+    "terms_url": "https://store.example.org/terms/audit-pack"
   },
   "file_sha256": {
-    "LICENSE": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "skills/scientific-audit/SKILL.md": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
-    "skills/scientific-audit/scripts/check_review.py": "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9"
+    "LICENSE": "285ddf3b6cc8c909d982edcb85aca5daf0ceb7ec73e3c1f0734add86c9d98706",
+    "scientific-audit/SKILL.md": "e7fab177ad1269b2c81fa3faf12744ef18e811819b623ab905ea84db2269bbb9",
+    "scientific-audit/scripts/sub/check_review.py": "cc42155088fca5730758db72b2a5bca33112a941dfaa2d43098ec422ce4ea213"
   },
   "provenance": {
-    "publisher_did": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+    "publisher_did": "did:key:z6Mkez9MhVBsJ1A42Lx86PQBMzzvVPjSopyA9TSN3WoQjMNe",
+    "domain_prefix": "harmonizer-protocol:skill-package:v1\n",
     "canonicalization": "rfc8785-jcs",
     "algorithm": "Ed25519",
-    "signed_utc": "2026-12-10T23:55:00Z",
-    "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    "signed_utc": "2026-12-11T00:15:00Z",
+    "signature": "tFl9xLk1bYrAyMBZe84doTQrHyVqb1x4I23y_zD0IkPIkK7PBkIEmDuW8RT1Lyudhgo1BURlwanJqubDHFfoCQ=="
   }
 }

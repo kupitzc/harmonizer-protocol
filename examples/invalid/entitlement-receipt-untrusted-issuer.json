@@ -1,0 +1,26 @@
+{
+  "schema_version": "harmonizer.entitlement.v1",
+  "receipt_id": "rcpt_20261211_0001",
+  "issuer": {
+    "name": "Example Skill Storefront",
+    "did": "did:key:z6MktGvMjTyRmNrBtapLjbLcykDricB96N38QNfTjGDo7qCR",
+    "storefront_url": "https://store.example.org"
+  },
+  "holder_did": "did:key:z6MkkPNuvN4yCBY7B9VvGyttGjbwJ8AgSzmaebfH5AtXPFNt",
+  "grant": {
+    "package_id": "audit-pack",
+    "version_range": "^1.0.0",
+    "license_tier": "personal_commercial",
+    "seat_limit": 1,
+    "redistribution": "none",
+    "issued_utc": "2026-12-11T00:15:00Z",
+    "expires_utc": null,
+    "purchase_ref": "ord_9f3c2a1b"
+  },
+  "proof": {
+    "domain_prefix": "harmonizer-protocol:entitlement-receipt:v1\n",
+    "canonicalization": "rfc8785-jcs",
+    "algorithm": "Ed25519",
+    "signature": "M3H6OGLVVS5iHkeSVB2azv638CD-TvZl6eC8ZDEl7Aajo4ht_to9IFTQAOlYNh8pI2NKyd0xZl__NKGzQwhdCg=="
+  }
+}

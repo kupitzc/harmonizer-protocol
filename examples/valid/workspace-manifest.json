@@ -1,35 +1,47 @@
 {
   "schema_version": "harmonizer.workspace.v1",
-  "workspace_id": "research-lab-alpha",
-  "owner_did": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
-  "updated_utc": "2026-12-10T23:55:00Z",
+  "workspace_id": "ops-lab-alpha",
+  "owner_did": "did:key:z6MkkPNuvN4yCBY7B9VvGyttGjbwJ8AgSzmaebfH5AtXPFNt",
+  "updated_utc": "2026-12-11T00:15:00Z",
+  "trusted_issuers": [
+    {
+      "issuer_did": "did:key:z6MkuwUcTyStVeXaEns6Znwu86zn3JmLV45idEpfQsqYm5hx",
+      "issuer_name": "Example Skill Storefront",
+      "allowed_packages": [
+        "audit-pack"
+      ]
+    }
+  ],
   "projects": [
     {
-      "id": "open-eval-core",
-      "path": "projects/open-eval-core",
+      "id": "open-core",
+      "path": "projects/open-core",
       "visibility": "public",
       "git_repo": true,
-      "remote_url": "https://github.com/example-org/open-eval-core.git",
+      "remote_url": "git@github.com:example-org/open-core.git",
       "license": "Apache-2.0",
-      "verify_cmd": "uv run pytest -v"
+      "verify_cmd": "uv run pytest -v",
+      "verify_cmd_approved_sha256": "9c6399ce20bcc9d9880e99c6e6e69c6263bad5ec0e0610e17021337a13e71c52"
     },
     {
-      "id": "private-analysis",
-      "path": "projects/private-analysis",
+      "id": "private-analytics",
+      "path": "projects/private-analytics",
       "visibility": "private",
       "git_repo": true,
-      "remote_url": "https://github.com/example-org/private-analysis.git",
+      "remote_url": "https://github.com/example-org/private-analytics.git",
       "license": "Proprietary",
-      "verify_cmd": "uv run pytest -v"
+      "verify_cmd": null,
+      "verify_cmd_approved_sha256": null
     },
     {
-      "id": "personal-records",
-      "path": "local_private",
+      "id": "local-vault",
+      "path": "local_records",
       "visibility": "local-only",
       "git_repo": false,
       "remote_url": null,
       "license": null,
-      "verify_cmd": null
+      "verify_cmd": null,
+      "verify_cmd_approved_sha256": null
     }
   ],
   "skill_sources": [
@@ -39,17 +51,22 @@
       "source_type": "git_repo",
       "path": "skills/core-method",
       "visibility": "public",
-      "skills": ["method-loop"],
+      "skills": [
+        "method-loop"
+      ],
       "entitlement_receipt_path": null
     },
     {
-      "id": "audit-suite",
+      "id": "audit-pack-src",
       "layer": 2,
       "source_type": "signed_package",
-      "path": "vendor/audit-suite",
+      "path": "vendor/audit-pack",
       "visibility": "commercial",
-      "skills": ["scientific-audit", "claims-check"],
-      "entitlement_receipt_path": "entitlements/audit-suite.receipt.json"
+      "skills": [
+        "scientific-audit",
+        "claims-check"
+      ],
+      "entitlement_receipt_path": "entitlements/audit-pack.receipt.json"
     },
     {
       "id": "team-shared",
@@ -57,7 +74,10 @@
       "source_type": "local_dir",
       "path": "skills/team-shared",
       "visibility": "private",
-      "skills": ["orchestrator", "team-notes"],
+      "skills": [
+        "orchestrator",
+        "team-notes"
+      ],
       "entitlement_receipt_path": null
     }
   ],
@@ -66,27 +86,36 @@
       "id": "claude-workspace",
       "runtime": "claude-code",
       "path": ".claude/skills",
-      "max_visibility": "private",
+      "audience": "private",
       "sync_mode": "mirror_copy",
-      "include_sources": ["core-method", "audit-suite", "team-shared"],
+      "include_sources": [
+        "core-method",
+        "audit-pack-src",
+        "team-shared"
+      ],
       "require_bridge_notice": true
     },
     {
-      "id": "antigravity-workspace",
-      "runtime": "antigravity",
-      "path": ".agents/skills",
-      "max_visibility": "private",
+      "id": "user-claude-skills",
+      "runtime": "claude-code",
+      "path": "${HOME}/.claude/skills",
+      "audience": "private",
       "sync_mode": "mirror_copy",
-      "include_sources": ["core-method", "audit-suite", "team-shared"],
+      "include_sources": [
+        "core-method",
+        "team-shared"
+      ],
       "require_bridge_notice": true
     },
     {
       "id": "public-open-skills",
       "runtime": "custom",
-      "path": "projects/open-eval-core/docs/public-skills",
-      "max_visibility": "public",
+      "path": "projects/open-core/docs/public-skills",
+      "audience": "public",
       "sync_mode": "mirror_copy",
-      "include_sources": ["core-method"],
+      "include_sources": [
+        "core-method"
+      ],
       "require_bridge_notice": true
     }
   ],
@@ -94,28 +123,47 @@
     {
       "id": "github-mcp",
       "transport": "streamable_http",
+      "endpoint_url": "https://mcp.github.example/v1/mcp",
       "resource_uri": "https://mcp.github.example/v1",
       "command": null,
-      "required_scopes": ["repo:read", "pull_requests:read"],
+      "command_approved_sha256": null,
+      "required_scopes": [
+        "repo:read"
+      ],
       "credential_slot": "mcp:github-oauth21",
-      "allowed_runtimes": ["claude-code", "antigravity", "cursor"]
+      "allowed_runtimes": [
+        "claude-code",
+        "antigravity"
+      ]
     },
     {
       "id": "local-sqlite-mcp",
       "transport": "stdio",
+      "endpoint_url": null,
       "resource_uri": null,
-      "command": ["uvx", "mcp-server-sqlite", "--db", "data/local.db"],
+      "command": [
+        "uvx",
+        "mcp-server-sqlite",
+        "--db",
+        "data/local.db"
+      ],
+      "command_approved_sha256": "dec0e077cac213272c0a4239a94e45ebd328290cbb7b33f4b8d70f147606fb1f",
       "required_scopes": [],
       "credential_slot": null,
-      "allowed_runtimes": ["claude-code", "antigravity"]
+      "allowed_runtimes": [
+        "claude-code"
+      ]
     }
   ],
   "zone": {
     "local_root": "the_zone",
     "storage_adapter": "rclone",
     "remote_target": "gdrive:TEAM_ZONE",
-    "max_cloud_visibility": "private",
+    "cloud_audience": "private",
     "onboarding_pack_path": "the_zone/ONBOARDING_PACK.md",
-    "onboarding_exclude_sources": ["team-shared"]
+    "onboarding_include_sources": [
+      "core-method",
+      "audit-pack-src"
+    ]
   }
 }
