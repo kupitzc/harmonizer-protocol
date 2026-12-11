@@ -1,0 +1,39 @@
+{
+  "schema_version": "harmonizer.skill_package.v1",
+  "package_id": "scientific-audit-pack",
+  "version": "1.0.0",
+  "summary": "Adversarial scientific audit skill bundle with signed integrity hashes.",
+  "authors": [
+    {
+      "name": "Ada Example",
+      "contact": "ada@example.org",
+      "did": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+    }
+  ],
+  "skills": [
+    {
+      "name": "scientific-audit",
+      "skill_md_path": "skills/scientific-audit/SKILL.md",
+      "bundled_scripts": ["skills/scientific-audit/scripts/check_review.py"]
+    }
+  ],
+  "license": {
+    "spdx_id": "LicenseRef-Proprietary",
+    "license_tier": "commercial",
+    "redistribution": "none",
+    "visibility": "commercial",
+    "terms_url": "https://store.example.org/terms/scientific-audit-pack"
+  },
+  "file_sha256": {
+    "LICENSE": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "skills/scientific-audit/SKILL.md": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+    "skills/scientific-audit/scripts/check_review.py": "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9"
+  },
+  "provenance": {
+    "publisher_did": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+    "canonicalization": "rfc8785-jcs",
+    "algorithm": "Ed25519",
+    "signed_utc": "2026-12-10T23:55:00Z",
+    "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+  }
+}

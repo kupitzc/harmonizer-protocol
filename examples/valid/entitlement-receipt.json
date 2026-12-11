@@ -1,0 +1,26 @@
+{
+  "schema_version": "harmonizer.entitlement.v1",
+  "receipt_id": "rcpt_20261210_0001",
+  "issuer": {
+    "name": "Example Skill Storefront",
+    "did": "did:web:store.example.org",
+    "storefront_url": "https://store.example.org"
+  },
+  "holder_did": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+  "grant": {
+    "package_id": "scientific-audit-pack",
+    "version_range": "^1.0.0",
+    "license_tier": "personal_commercial",
+    "seat_limit": 1,
+    "redistribution": "none",
+    "issued_utc": "2026-12-10T23:55:00Z",
+    "expires_utc": null,
+    "purchase_ref": "ord_9f3c2a1b"
+  },
+  "delegation_chain": [],
+  "proof": {
+    "canonicalization": "rfc8785-jcs",
+    "algorithm": "Ed25519",
+    "signature": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+  }
+}

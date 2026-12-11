@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harmonizer-protocol.org/schemas/skill-package.v1.schema.json",
+  "title": "Harmonizer Signed Skill Package Manifest (v1)",
+  "description": "Cryptographic provenance, integrity hashes, and machine-readable licensing wrapper around one or more AAIF SKILL.md skill directories.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "package_id",
+    "version",
+    "authors",
+    "skills",
+    "license",
+    "file_sha256",
+    "provenance"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "harmonizer.skill_package.v1"
+    },
+    "package_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300
+    },
+    "authors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "contact": { "type": ["string", "null"] },
+          "did": {
+            "type": ["string", "null"],
+            "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "skills": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "skill_md_path"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "skill_md_path": {
+            "type": "string",
+            "pattern": "^skills/[a-z0-9][a-z0-9_-]{0,63}/SKILL\\.md$"
+          },
+          "bundled_scripts": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^skills/[a-z0-9][a-z0-9_-]{0,63}/scripts/[^/\\\\\\x00]+$"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "license": {
+      "type": "object",
+      "required": ["spdx_id", "license_tier", "redistribution", "visibility"],
+      "properties": {
+        "spdx_id": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9.-]+|LicenseRef-[A-Za-z0-9.-]+)$"
+        },
+        "license_tier": {
+          "type": "string",
+          "enum": ["open_source", "free_proprietary", "commercial"]
+        },
+        "redistribution": {
+          "type": "string",
+          "enum": ["allowed", "internal_team", "none"]
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["private", "commercial", "public"]
+        },
+        "terms_url": {
+          "type": ["string", "null"],
+          "format": "uri"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": { "license_tier": { "const": "commercial" } },
+            "required": ["license_tier"]
+          },
+          "then": {
+            "properties": {
+              "visibility": { "enum": ["commercial", "private"] }
+            }
+          }
+        }
+      ]
+    },
+    "file_sha256": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "required": ["publisher_did", "canonicalization", "algorithm", "signed_utc", "signature"],
+      "properties": {
+        "publisher_did": {
+          "type": "string",
+          "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+        },
+        "canonicalization": {
+          "type": "string",
+          "const": "rfc8785-jcs"
+        },
+        "algorithm": {
+          "type": "string",
+          "const": "Ed25519"
+        },
+        "signed_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{86}={0,2}$",
+          "description": "Base64url-encoded 64-byte Ed25519 signature over RFC 8785 JCS of manifest excluding provenance.signature."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,58 @@
+{
+  "schema_version": "knowledge_mapper.graph.v1",
+  "visibility": "local-only",
+  "updated_date": "2026-12-10",
+  "short_summary": "Strong in backend Python and SQL; rusty in statistics since 2018; relies on XGBoost without verifying calibration; edge in cryptography.",
+  "nodes": [
+    {
+      "id": "python_sql",
+      "label": "Python and SQL",
+      "tier": "strong",
+      "source": "artifact_verified",
+      "evidence_receipt": "reviewed repo src/pipeline.py commit a1b2c3d",
+      "evidence_date": "2026-12-09",
+      "ai_guidance": "Skip tutorials; focus on edge cases and failure modes."
+    },
+    {
+      "id": "statistics",
+      "label": "Statistics",
+      "tier": "strong_rusty",
+      "source": "self_reported",
+      "cutoff_date": "2018",
+      "ai_guidance": "Provide a short refresher when assumptions matter."
+    },
+    {
+      "id": "cryptography",
+      "label": "Applied Cryptography",
+      "tier": "edge",
+      "source": "self_reported",
+      "ai_guidance": "Build from first principles and flag specialist review."
+    }
+  ],
+  "edges": [
+    {
+      "from_id": "python_sql",
+      "to_id": "cryptography",
+      "relation": "depends_on",
+      "risk_note": "Production auth flows rely on cryptographic primitives outside home turf."
+    }
+  ],
+  "taken_on_trust": [
+    {
+      "id": "xgboost",
+      "component": "XGBoost",
+      "domain_id": "statistics",
+      "plain_function": "Predicts outcomes by summing small gradient-boosted decision trees.",
+      "question_to_ask": "Are predicted probabilities calibrated, or only rank-ordered?",
+      "graduation_check": "Plot 10-bin calibration against held-out outcomes.",
+      "status": "unverified",
+      "verified_date": null,
+      "verification_receipt": null
+    }
+  ],
+  "communication_profile": {
+    "explanation_style": ["what it does -> why here -> what breaks it"],
+    "modal_preferences": ["tables", "concrete numbers", "no mental-imagery prompts"],
+    "avoid": ["beginner tutorials", "unearned certainty"]
+  }
+}

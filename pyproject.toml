@@ -1,0 +1,34 @@
+[project]
+name = "harmonizer-protocol"
+version = "0.1.0a1"
+description = "Open specification, Draft 2020-12 JSON Schemas, and validation suite for the Harmonizer Protocol (cross-platform AI agent rectification, privacy/IP firewalls, portable skill provenance & entitlements, Passkey/OIDC identity boundaries, and The Zone coordination)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Colin N. Kupitz", email = "kupitzc@gmail.com" },
+]
+keywords = [
+    "ai-agents",
+    "agent-skills",
+    "mcp",
+    "multi-agent",
+    "coordination",
+    "json-schema",
+    "open-standard",
+]
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "jsonschema[format-nongpl]>=4.23.0",
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

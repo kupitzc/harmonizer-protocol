@@ -1,0 +1,45 @@
+{
+  "schema_version": "harmonizer.cognition_profile.v1",
+  "visibility": "local-only",
+  "owner_label": "research-lead",
+  "updated_date": "2026-12-10",
+  "authorized_readers": ["builder-a", "auditor-b"],
+  "sources": [
+    {
+      "id": "paper-2019",
+      "label": "2019 Hierarchical Pooling Study",
+      "locator": "papers/2019-pooling/manuscript.md#sec-4",
+      "approximate_date": "2019-06",
+      "project_family": "pooling-models",
+      "authorship_basis": "pre_ai_solo",
+      "human_role_note": "Sole author of model design, code, and manuscript.",
+      "attribution_limits": null
+    }
+  ],
+  "patterns": [
+    {
+      "id": "check-subgroup-regression",
+      "category": "question",
+      "move": "When an aggregate score improves, immediately checks which subgroups or edge cases got worse.",
+      "evidence": [
+        {
+          "source_id": "paper-2019",
+          "locator": "papers/2019-pooling/manuscript.md#L142-L168",
+          "context": "Evaluating a model upgrade whose mean accuracy rose by 2.4%",
+          "observed_decision": "Refused to accept the aggregate win until stratifying error by rare high-cost cells."
+        }
+      ],
+      "why": "Aggregate gains routinely mask catastrophic regressions in smaller high-stakes subgroups.",
+      "reason_source": "human_stated",
+      "when_it_matters": "Before turning any aggregate benchmark or validation metric into a ship or publish decision.",
+      "scope_and_limits": "Applies to model evaluation and policy trade-offs; unnecessary for routine code formatting.",
+      "single_instance": true,
+      "confirmation": {
+        "status": "confirmed",
+        "confirmed_date": "2026-12-10",
+        "approved_wording": "When aggregate metrics improve, check where individual groups or edge cases got worse before shipping."
+      }
+    }
+  ],
+  "holdout_families": ["forecasting-2025"]
+}

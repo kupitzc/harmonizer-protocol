@@ -1,0 +1,121 @@
+{
+  "schema_version": "harmonizer.workspace.v1",
+  "workspace_id": "research-lab-alpha",
+  "owner_did": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+  "updated_utc": "2026-12-10T23:55:00Z",
+  "projects": [
+    {
+      "id": "open-eval-core",
+      "path": "projects/open-eval-core",
+      "visibility": "public",
+      "git_repo": true,
+      "remote_url": "https://github.com/example-org/open-eval-core.git",
+      "license": "Apache-2.0",
+      "verify_cmd": "uv run pytest -v"
+    },
+    {
+      "id": "private-analysis",
+      "path": "projects/private-analysis",
+      "visibility": "private",
+      "git_repo": true,
+      "remote_url": "https://github.com/example-org/private-analysis.git",
+      "license": "Proprietary",
+      "verify_cmd": "uv run pytest -v"
+    },
+    {
+      "id": "personal-records",
+      "path": "local_private",
+      "visibility": "local-only",
+      "git_repo": false,
+      "remote_url": null,
+      "license": null,
+      "verify_cmd": null
+    }
+  ],
+  "skill_sources": [
+    {
+      "id": "core-method",
+      "layer": 1,
+      "source_type": "git_repo",
+      "path": "skills/core-method",
+      "visibility": "public",
+      "skills": ["method-loop"],
+      "entitlement_receipt_path": null
+    },
+    {
+      "id": "audit-suite",
+      "layer": 2,
+      "source_type": "signed_package",
+      "path": "vendor/audit-suite",
+      "visibility": "commercial",
+      "skills": ["scientific-audit", "claims-check"],
+      "entitlement_receipt_path": "entitlements/audit-suite.receipt.json"
+    },
+    {
+      "id": "team-shared",
+      "layer": 3,
+      "source_type": "local_dir",
+      "path": "skills/team-shared",
+      "visibility": "private",
+      "skills": ["orchestrator", "team-notes"],
+      "entitlement_receipt_path": null
+    }
+  ],
+  "agent_targets": [
+    {
+      "id": "claude-workspace",
+      "runtime": "claude-code",
+      "path": ".claude/skills",
+      "max_visibility": "private",
+      "sync_mode": "mirror_copy",
+      "include_sources": ["core-method", "audit-suite", "team-shared"],
+      "require_bridge_notice": true
+    },
+    {
+      "id": "antigravity-workspace",
+      "runtime": "antigravity",
+      "path": ".agents/skills",
+      "max_visibility": "private",
+      "sync_mode": "mirror_copy",
+      "include_sources": ["core-method", "audit-suite", "team-shared"],
+      "require_bridge_notice": true
+    },
+    {
+      "id": "public-open-skills",
+      "runtime": "custom",
+      "path": "projects/open-eval-core/docs/public-skills",
+      "max_visibility": "public",
+      "sync_mode": "mirror_copy",
+      "include_sources": ["core-method"],
+      "require_bridge_notice": true
+    }
+  ],
+  "mcp_servers": [
+    {
+      "id": "github-mcp",
+      "transport": "streamable_http",
+      "resource_uri": "https://mcp.github.example/v1",
+      "command": null,
+      "required_scopes": ["repo:read", "pull_requests:read"],
+      "credential_slot": "mcp:github-oauth21",
+      "allowed_runtimes": ["claude-code", "antigravity", "cursor"]
+    },
+    {
+      "id": "local-sqlite-mcp",
+      "transport": "stdio",
+      "resource_uri": null,
+      "command": ["uvx", "mcp-server-sqlite", "--db", "data/local.db"],
+      "required_scopes": [],
+      "credential_slot": null,
+      "allowed_runtimes": ["claude-code", "antigravity"]
+    }
+  ],
+  "zone": {
+    "local_root": "the_zone",
+    "storage_adapter": "rclone",
+    "remote_target": "gdrive:TEAM_ZONE",
+    "max_cloud_visibility": "private",
+    "onboarding_pack_path": "the_zone/ONBOARDING_PACK.md",
+    "onboarding_exclude_sources": ["team-shared"]
+  }
+}

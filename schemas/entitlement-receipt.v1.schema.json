@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harmonizer-protocol.org/schemas/entitlement-receipt.v1.schema.json",
+  "title": "Harmonizer Portable Entitlement Receipt (v1)",
+  "description": "Storefront-agnostic, offline-verifiable cryptographic license receipt proving holder rights to a skill package without phone-home DRM.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "receipt_id",
+    "issuer",
+    "holder_did",
+    "grant",
+    "proof"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "harmonizer.entitlement.v1"
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+    },
+    "issuer": {
+      "type": "object",
+      "required": ["name", "did"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "did": {
+          "type": "string",
+          "pattern": "^did:(key|web):[A-Za-z0-9._:%-]{8,256}$"
+        },
+        "storefront_url": {
+          "type": ["string", "null"],
+          "format": "uri"
+        }
+      },
+      "additionalProperties": false
+    },
+    "holder_did": {
+      "type": "string",
+      "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+    },
+    "grant": {
+      "type": "object",
+      "required": [
+        "package_id",
+        "version_range",
+        "license_tier",
+        "seat_limit",
+        "redistribution",
+        "issued_utc",
+        "expires_utc"
+      ],
+      "properties": {
+        "package_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+        },
+        "version_range": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "license_tier": {
+          "type": "string",
+          "enum": ["personal_commercial", "team_commercial", "enterprise_commercial", "academic_grant"]
+        },
+        "seat_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "redistribution": {
+          "type": "string",
+          "enum": ["none", "internal_team_only"]
+        },
+        "issued_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires_utc": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Null for perpetual one-time purchase licenses."
+        },
+        "purchase_ref": {
+          "type": ["string", "null"],
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false
+    },
+    "delegation_chain": {
+      "type": "array",
+      "default": [],
+      "description": "Optional UCAN-style attenuated sub-delegations from an org holder_did down to member device/user did:keys.",
+      "items": {
+        "type": "object",
+        "required": ["delegator_did", "delegatee_did", "seat_count", "expires_utc", "signature"],
+        "properties": {
+          "delegator_did": {
+            "type": "string",
+            "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+          },
+          "delegatee_did": {
+            "type": "string",
+            "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+          },
+          "seat_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "expires_utc": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "signature": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{86}={0,2}$"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "proof": {
+      "type": "object",
+      "required": ["canonicalization", "algorithm", "signature"],
+      "properties": {
+        "canonicalization": {
+          "type": "string",
+          "const": "rfc8785-jcs"
+        },
+        "algorithm": {
+          "type": "string",
+          "const": "Ed25519"
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{86}={0,2}$"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

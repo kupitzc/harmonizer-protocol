@@ -1,0 +1,272 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harmonizer-protocol.org/schemas/workspace-manifest.v1.schema.json",
+  "title": "Harmonizer Workspace Manifest (v1)",
+  "description": "Single declarative source of truth for repositories, visibility tiers, canonical skill layers, agent sync targets, MCP servers, and The Zone configuration.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "workspace_id",
+    "updated_utc",
+    "projects",
+    "skill_sources",
+    "agent_targets",
+    "zone"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "harmonizer.workspace.v1"
+    },
+    "workspace_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "owner_did": {
+      "type": ["string", "null"],
+      "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+    },
+    "updated_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "projects": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "path", "visibility", "git_repo"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+          },
+          "path": { "$ref": "#/$defs/relative_path" },
+          "visibility": { "$ref": "#/$defs/visibility" },
+          "git_repo": { "type": "boolean" },
+          "remote_url": {
+            "type": ["string", "null"],
+            "format": "uri"
+          },
+          "license": { "type": ["string", "null"] },
+          "verify_cmd": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": { "visibility": { "const": "local-only" } },
+              "required": ["visibility"]
+            },
+            "then": {
+              "properties": {
+                "git_repo": { "const": false },
+                "remote_url": { "type": "null" }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "skill_sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "layer", "source_type", "path", "visibility", "skills"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+          },
+          "layer": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 99
+          },
+          "source_type": {
+            "type": "string",
+            "enum": ["git_repo", "local_dir", "signed_package"]
+          },
+          "path": { "$ref": "#/$defs/relative_path" },
+          "visibility": { "$ref": "#/$defs/visibility" },
+          "skills": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          },
+          "entitlement_receipt_path": {
+            "oneOf": [
+              { "type": "null" },
+              { "$ref": "#/$defs/relative_path" }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "agent_targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "runtime", "path", "max_visibility", "sync_mode"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+          },
+          "runtime": {
+            "type": "string",
+            "enum": ["claude-code", "antigravity", "codex", "cursor", "gemini-cli", "custom"]
+          },
+          "path": { "$ref": "#/$defs/portable_path" },
+          "max_visibility": { "$ref": "#/$defs/visibility" },
+          "sync_mode": {
+            "type": "string",
+            "enum": ["mirror_copy", "symlink"]
+          },
+          "include_sources": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+            }
+          },
+          "require_bridge_notice": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "mcp_servers": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "required": ["id", "transport", "credential_slot"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+          },
+          "transport": {
+            "type": "string",
+            "enum": ["stdio", "streamable_http"]
+          },
+          "resource_uri": {
+            "type": ["string", "null"],
+            "format": "uri",
+            "description": "RFC 8707 OAuth 2.1 resource indicator for HTTP MCP servers."
+          },
+          "command": {
+            "type": ["array", "null"],
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "required_scopes": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "credential_slot": {
+            "type": ["string", "null"],
+            "pattern": "^[a-z0-9][a-z0-9_.:-]{1,63}$",
+            "description": "Opaque reference to a local broker/keyring slot. Never an inline secret."
+          },
+          "allowed_runtimes": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": ["claude-code", "antigravity", "codex", "cursor", "gemini-cli", "custom"]
+            }
+          }
+        },
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": { "transport": { "const": "streamable_http" } },
+              "required": ["transport"]
+            },
+            "then": {
+              "required": ["resource_uri"],
+              "properties": {
+                "resource_uri": { "type": "string", "format": "uri" }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "transport": { "const": "stdio" } },
+              "required": ["transport"]
+            },
+            "then": {
+              "required": ["command"],
+              "properties": {
+                "command": { "type": "array", "minItems": 1 }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "zone": {
+      "type": "object",
+      "required": ["local_root", "storage_adapter", "max_cloud_visibility"],
+      "properties": {
+        "local_root": { "$ref": "#/$defs/relative_path" },
+        "storage_adapter": {
+          "type": "string",
+          "enum": ["none", "rclone", "gdrive-cli", "custom"]
+        },
+        "remote_target": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "max_cloud_visibility": {
+          "type": "string",
+          "enum": ["private", "commercial", "public"],
+          "description": "local-only artifacts are strictly prohibited from cloud mirrors."
+        },
+        "onboarding_pack_path": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/relative_path" }
+          ]
+        },
+        "onboarding_exclude_sources": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "visibility": {
+      "type": "string",
+      "enum": ["local-only", "private", "commercial", "public"]
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+    },
+    "portable_path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?:\\$\\{HOME\\}/)?(?!/)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+    }
+  }
+}

@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harmonizer-protocol.org/schemas/zone-mission-lock.v1.schema.json",
+  "title": "Harmonizer Zone Mission Lock & Blind Review Contract (v1)",
+  "description": "Atomic cross-seat file ownership reservation, sibling worktree metadata, and non-self-clearance review contract for The Zone.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "mission_id",
+    "operating_mode",
+    "status",
+    "coordinator",
+    "owner_seat",
+    "repo_id",
+    "owned_files",
+    "updated_utc"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "harmonizer.zone_mission.v1"
+    },
+    "mission_id": {
+      "type": "string",
+      "pattern": "^[A-Z0-9-]+__[A-Z0-9-]+__R[0-9]{2,3}(?:__[A-Z0-9-]+)?$"
+    },
+    "operating_mode": {
+      "type": "string",
+      "enum": ["fast_solo", "audit_prep", "campaign_multi_agent"]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["intake", "in_progress", "ready_for_review", "awaiting_review", "ready_for_human", "closed"]
+    },
+    "grant_id": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9._:-]{4,128}$"
+    },
+    "coordinator": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "integrator": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "owner_seat": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "owner_role": {
+      "type": "string",
+      "enum": ["human_lead", "builder", "auditor", "third_man", "background_watchman"]
+    },
+    "repo_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "git_branch": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "git_worktree": {
+      "type": ["string", "null"],
+      "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+    },
+    "base_commit": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
+    "result_commit": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
+    "owned_files": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Non-empty canonical workspace-root-relative paths reserved exclusively by owner_seat.",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+      }
+    },
+    "shared_singletons": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+      }
+    },
+    "review_contract": {
+      "type": ["object", "null"],
+      "required": ["target_revision", "contributors", "criteria"],
+      "properties": {
+        "target_revision": { "type": "string", "minLength": 1 },
+        "contributors": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "criteria": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+              "min": { "type": "number" },
+              "max": { "type": "number" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "record": {
+          "type": ["object", "null"],
+          "required": [
+            "reviewed_revision",
+            "reviewer",
+            "reviewer_started_by",
+            "saw_other_verdicts",
+            "disposition",
+            "results"
+          ],
+          "properties": {
+            "reviewed_revision": { "type": "string", "minLength": 1 },
+            "reviewer": { "type": "string", "minLength": 1 },
+            "reviewer_started_by": { "type": "string", "minLength": 1 },
+            "saw_other_verdicts": { "type": "boolean" },
+            "disposition": {
+              "type": "string",
+              "enum": ["REJECTED", "PENDING", "READY_FOR_HUMAN"]
+            },
+            "results": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["id", "outcome"],
+                "properties": {
+                  "id": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+                  "outcome": { "type": "string", "enum": ["met", "not_met", "unknown"] },
+                  "observed": { "type": ["number", "null"] },
+                  "evidence_ref": { "type": ["string", "null"] }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "human_final_clearance": {
+          "type": ["object", "null"],
+          "required": ["required", "approved_by_human"],
+          "properties": {
+            "required": { "type": "boolean" },
+            "approved_by_human": { "type": "boolean" },
+            "cleared_utc": { "type": ["string", "null"], "format": "date-time" },
+            "scope_note": { "type": ["string", "null"] }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "updated_utc": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": { "status": { "const": "in_progress" } },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["grant_id"],
+        "properties": {
+          "grant_id": { "type": "string", "minLength": 4 }
+        }
+      }
+    }
+  ]
+}

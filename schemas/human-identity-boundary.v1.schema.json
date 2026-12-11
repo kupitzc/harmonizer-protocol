@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harmonizer-protocol.org/schemas/human-identity-boundary.v1.schema.json",
+  "title": "Harmonizer Human Identity & Credential Isolation Boundary (v1)",
+  "description": "Non-secret manifest binding a human lead's root key, standard Passkey/OIDC authenticators, optional OpenID4VP credential slots, personal profile boundaries, and scoped provider handles. MUST NEVER contain private keys, passwords, tokens, or browser cookies.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "human_did",
+    "visibility",
+    "auth_methods",
+    "agent_isolation_policy",
+    "provider_bindings",
+    "profile_boundaries",
+    "updated_utc"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "harmonizer.identity.v1"
+    },
+    "human_did": {
+      "type": "string",
+      "pattern": "^did:key:z[1-9A-HJ-NP-Za-km-z]{32,128}$"
+    },
+    "visibility": {
+      "type": "string",
+      "const": "local-only",
+      "description": "Human identity boundary manifests remain strictly local-only."
+    },
+    "display_handle": {
+      "type": ["string", "null"],
+      "maxLength": 80
+    },
+    "auth_methods": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "kind"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+          "kind": {
+            "type": "string",
+            "enum": ["webauthn_passkey", "os_keyring", "oidc_provider"]
+          },
+          "rp_id": { "type": ["string", "null"] },
+          "credential_id_hash": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "issuer_url": {
+            "type": ["string", "null"],
+            "format": "uri"
+          },
+          "client_id": { "type": ["string", "null"] },
+          "keyring_service": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": { "kind": { "const": "oidc_provider" } },
+              "required": ["kind"]
+            },
+            "then": {
+              "required": ["issuer_url", "client_id"],
+              "properties": {
+                "issuer_url": { "type": "string", "format": "uri" },
+                "client_id": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "verifiable_credentials": {
+      "type": "array",
+      "default": [],
+      "description": "Optional OpenID4VP / SD-JWT VC adapter slots for selective-disclosure attribute proofs.",
+      "items": {
+        "type": "object",
+        "required": ["id", "protocol", "format", "purpose"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+          "protocol": { "type": "string", "enum": ["openid4vp"] },
+          "format": { "type": "string", "enum": ["dc+sd-jwt", "mso_mdoc"] },
+          "purpose": { "type": "string", "minLength": 1 },
+          "trusted_issuer_dids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^did:(key|web):[A-Za-z0-9._:%-]{8,256}$"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "agent_isolation_policy": {
+      "type": "object",
+      "required": [
+        "agents_may_read_master_keys",
+        "allow_consumer_web_session_proxying",
+        "require_human_clearance_for_public_or_commercial_release"
+      ],
+      "properties": {
+        "agents_may_read_master_keys": { "type": "boolean", "const": false },
+        "allow_consumer_web_session_proxying": { "type": "boolean", "const": false },
+        "require_human_clearance_for_public_or_commercial_release": { "type": "boolean", "const": true }
+      },
+      "additionalProperties": false
+    },
+    "provider_bindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "category", "auth_mechanism", "credential_slot"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+          "category": {
+            "type": "string",
+            "enum": ["llm_api", "mcp_oauth21", "git", "cloud_storage", "storefront"]
+          },
+          "provider_name": { "type": "string", "minLength": 1 },
+          "auth_mechanism": {
+            "type": "string",
+            "enum": ["oauth21_pkce", "api_key_keyring", "ssh_agent", "provider_cli", "signed_did"]
+          },
+          "credential_slot": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_.:-]{1,63}$"
+          },
+          "allowed_scopes": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1 }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "profile_boundaries": {
+      "type": "object",
+      "required": ["knowledge_graph", "cognition_profile"],
+      "properties": {
+        "knowledge_graph": { "$ref": "#/$defs/profile_ref" },
+        "cognition_profile": { "$ref": "#/$defs/profile_ref" }
+      },
+      "additionalProperties": false
+    },
+    "updated_utc": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "profile_ref": {
+      "type": "object",
+      "required": ["path", "visibility", "allow_export_to_public"],
+      "properties": {
+        "path": {
+          "type": ["string", "null"],
+          "pattern": "^(?!/)(?!~)(?![A-Za-z]:)(?!.*\\.\\.(?:/|$))[^\\\\\\x00]+$"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["local-only", "private"]
+        },
+        "allow_export_to_public": {
+          "type": "boolean",
+          "const": false
+        },
+        "authorized_seats": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

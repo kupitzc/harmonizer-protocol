@@ -1,0 +1,27 @@
+{
+  "schema_version": "harmonizer.zone_mission.v1",
+  "mission_id": "OPEN-EVAL__SELF-CLEAR__R01",
+  "operating_mode": "audit_prep",
+  "status": "ready_for_human",
+  "grant_id": "grant-002",
+  "coordinator": "human-lead",
+  "owner_seat": "builder-a",
+  "repo_id": "open-eval-core",
+  "owned_files": ["projects/open-eval-core/SPEC.md"],
+  "review_contract": {
+    "target_revision": "f4e5d6c",
+    "contributors": ["builder-a"],
+    "criteria": [{ "id": "F01" }],
+    "record": {
+      "reviewed_revision": "f4e5d6c",
+      "reviewer": "builder-a",
+      "reviewer_started_by": "human-lead",
+      "saw_other_verdicts": false,
+      "disposition": "READY_FOR_HUMAN",
+      "results": [
+        { "id": "F01", "outcome": "met", "observed": null, "evidence_ref": "self-checked" }
+      ]
+    }
+  },
+  "updated_utc": "2026-12-10T23:55:00Z"
+}

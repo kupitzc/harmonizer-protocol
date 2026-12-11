@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harmonizer-protocol.org/schemas/cognition-profile.v1.schema.json",
+  "title": "Harmonizer Human Cognition Profile (v1)",
+  "description": "Open, portable schema for an evidence-backed, human-confirmed profile of how a person generates ideas, questions claims, checks work, revises, and decides to stop. Never grants action permissions or overrides current human intent. Defaults strictly to local-only/private visibility.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "visibility",
+    "updated_date",
+    "sources",
+    "patterns"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "harmonizer.cognition_profile.v1"
+    },
+    "visibility": {
+      "type": "string",
+      "enum": ["local-only", "private"],
+      "description": "Personal cognition profiles MUST NOT be classified public or commercial."
+    },
+    "owner_label": {
+      "type": ["string", "null"],
+      "maxLength": 80
+    },
+    "updated_date": {
+      "type": "string",
+      "format": "date"
+    },
+    "authorized_readers": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "locator", "project_family", "authorship_basis"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+          "label": { "type": "string", "minLength": 1 },
+          "locator": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Portable locator (repo-relative path, commit SHA, or citation). Avoid absolute personal machine paths."
+          },
+          "approximate_date": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9]{4}(-(0[1-9]|1[0-2])(-(0[1-9]|[12][0-9]|3[01]))?)?$"
+          },
+          "project_family": { "type": "string", "minLength": 1 },
+          "authorship_basis": {
+            "type": "string",
+            "enum": ["pre_ai_solo", "human_edits_verified", "mixed_provisional"]
+          },
+          "human_role_note": { "type": ["string", "null"] },
+          "attribution_limits": { "type": ["string", "null"] }
+        },
+        "additionalProperties": false
+      }
+    },
+    "patterns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "category",
+          "move",
+          "evidence",
+          "why",
+          "reason_source",
+          "when_it_matters",
+          "scope_and_limits",
+          "confirmation"
+        ],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+          "category": {
+            "type": "string",
+            "enum": ["generate", "question", "verify", "revise", "stop", "interface_style"]
+          },
+          "move": { "type": "string", "minLength": 1 },
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["source_id", "locator", "observed_decision"],
+              "properties": {
+                "source_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+                "locator": { "type": "string", "minLength": 1 },
+                "context": { "type": ["string", "null"] },
+                "observed_decision": { "type": "string", "minLength": 1 }
+              },
+              "additionalProperties": false
+            }
+          },
+          "why": { "type": "string", "minLength": 1 },
+          "reason_source": {
+            "type": "string",
+            "enum": ["human_stated", "inferred"]
+          },
+          "when_it_matters": { "type": "string", "minLength": 1 },
+          "scope_and_limits": { "type": "string", "minLength": 1 },
+          "single_instance": { "type": "boolean" },
+          "confirmation": {
+            "type": "object",
+            "required": ["status"],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["pending", "confirmed", "corrected", "rejected"]
+              },
+              "confirmed_date": {
+                "type": ["string", "null"],
+                "format": "date"
+              },
+              "approved_wording": {
+                "type": ["string", "null"],
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "if": {
+                  "properties": { "status": { "enum": ["confirmed", "corrected"] } },
+                  "required": ["status"]
+                },
+                "then": {
+                  "required": ["confirmed_date"],
+                  "properties": {
+                    "confirmed_date": { "type": "string", "format": "date" }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "holdout_families": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "description": "Project family IDs explicitly held out from profile building for unseen prediction checks.",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  },
+  "additionalProperties": false
+}

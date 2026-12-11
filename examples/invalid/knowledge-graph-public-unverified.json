@@ -1,0 +1,19 @@
+{
+  "schema_version": "knowledge_mapper.graph.v1",
+  "visibility": "public",
+  "updated_date": "2026-12-10",
+  "nodes": [
+    {
+      "id": "ml",
+      "label": "Machine Learning",
+      "tier": "expert",
+      "source": "artifact_verified"
+    }
+  ],
+  "edges": [],
+  "taken_on_trust": [],
+  "communication_profile": {
+    "explanation_style": [],
+    "avoid": []
+  }
+}

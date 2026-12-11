@@ -1,0 +1,49 @@
+{
+  "schema_version": "harmonizer.zone_mission.v1",
+  "mission_id": "OPEN-EVAL__SCHEMA-SPEC__R01",
+  "operating_mode": "audit_prep",
+  "status": "ready_for_human",
+  "grant_id": "grant-20261210-001",
+  "coordinator": "human-lead",
+  "integrator": "builder-a",
+  "owner_seat": "builder-a",
+  "owner_role": "builder",
+  "repo_id": "open-eval-core",
+  "git_branch": "feat/schema-spec",
+  "git_worktree": "projects/open-eval-core__wt_builder-a_schema",
+  "base_commit": "a1b2c3d",
+  "result_commit": "f4e5d6c",
+  "owned_files": [
+    "projects/open-eval-core/SPEC.md",
+    "projects/open-eval-core/schemas/workspace-manifest.v1.schema.json"
+  ],
+  "shared_singletons": [
+    "the_zone/BOARD.md"
+  ],
+  "review_contract": {
+    "target_revision": "f4e5d6c",
+    "contributors": ["builder-a"],
+    "criteria": [
+      { "id": "F01" },
+      { "id": "F02", "min": 1.0, "max": 1.0 }
+    ],
+    "record": {
+      "reviewed_revision": "f4e5d6c",
+      "reviewer": "auditor-b",
+      "reviewer_started_by": "human-lead",
+      "saw_other_verdicts": false,
+      "disposition": "READY_FOR_HUMAN",
+      "results": [
+        { "id": "F01", "outcome": "met", "observed": null, "evidence_ref": "tests/test_schemas.py: 24/24 passed" },
+        { "id": "F02", "outcome": "met", "observed": 1.0, "evidence_ref": "schema coverage ratio = 1.0" }
+      ]
+    },
+    "human_final_clearance": {
+      "required": true,
+      "approved_by_human": false,
+      "cleared_utc": null,
+      "scope_note": "Awaiting human lead approval before public release."
+    }
+  },
+  "updated_utc": "2026-12-10T23:55:00Z"
+}

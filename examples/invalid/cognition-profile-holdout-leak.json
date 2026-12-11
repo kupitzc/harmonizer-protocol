@@ -1,0 +1,37 @@
+{
+  "schema_version": "harmonizer.cognition_profile.v1",
+  "visibility": "local-only",
+  "updated_date": "2026-12-10",
+  "sources": [
+    {
+      "id": "src-held-out",
+      "label": "Held-out Forecasting Study",
+      "locator": "papers/2025-forecast/draft.md",
+      "project_family": "forecasting-2025",
+      "authorship_basis": "human_edits_verified"
+    }
+  ],
+  "patterns": [
+    {
+      "id": "leak-test",
+      "category": "question",
+      "move": "Questions baseline calibration",
+      "evidence": [
+        {
+          "source_id": "src-held-out",
+          "locator": "papers/2025-forecast/draft.md#L10",
+          "observed_decision": "Flagged missing calibration check"
+        }
+      ],
+      "why": "Calibration matters",
+      "reason_source": "inferred",
+      "when_it_matters": "Before shipping",
+      "scope_and_limits": "Models",
+      "confirmation": {
+        "status": "confirmed",
+        "confirmed_date": "2026-12-10"
+      }
+    }
+  ],
+  "holdout_families": ["forecasting-2025"]
+}

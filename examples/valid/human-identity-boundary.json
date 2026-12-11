@@ -1,0 +1,81 @@
+{
+  "schema_version": "harmonizer.identity.v1",
+  "human_did": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+  "visibility": "local-only",
+  "display_handle": "research-lead",
+  "auth_methods": [
+    {
+      "id": "primary-passkey",
+      "kind": "webauthn_passkey",
+      "rp_id": "harmonizer.localhost",
+      "credential_id_hash": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+      "issuer_url": null,
+      "client_id": null,
+      "keyring_service": null
+    },
+    {
+      "id": "self-hosted-pocket-id",
+      "kind": "oidc_provider",
+      "rp_id": null,
+      "credential_id_hash": null,
+      "issuer_url": "https://id.example.org",
+      "client_id": "harmonizer-local-cli",
+      "keyring_service": null
+    }
+  ],
+  "verifiable_credentials": [
+    {
+      "id": "research-affiliation-vp",
+      "protocol": "openid4vp",
+      "format": "dc+sd-jwt",
+      "purpose": "Selective-disclosure domain verification without cross-site tracking",
+      "trusted_issuer_dids": ["did:web:registry.example.edu"]
+    }
+  ],
+  "agent_isolation_policy": {
+    "agents_may_read_master_keys": false,
+    "allow_consumer_web_session_proxying": false,
+    "require_human_clearance_for_public_or_commercial_release": true
+  },
+  "provider_bindings": [
+    {
+      "id": "github-git",
+      "category": "git",
+      "provider_name": "GitHub",
+      "auth_mechanism": "provider_cli",
+      "credential_slot": "git:gh-keyring",
+      "allowed_scopes": ["repo"]
+    },
+    {
+      "id": "drive-zone",
+      "category": "cloud_storage",
+      "provider_name": "Google Drive",
+      "auth_mechanism": "oauth21_pkce",
+      "credential_slot": "cloud:rclone-gdrive",
+      "allowed_scopes": ["drive.file"]
+    },
+    {
+      "id": "anthropic-api",
+      "category": "llm_api",
+      "provider_name": "Anthropic",
+      "auth_mechanism": "api_key_keyring",
+      "credential_slot": "llm:anthropic-api",
+      "allowed_scopes": ["messages"]
+    }
+  ],
+  "profile_boundaries": {
+    "knowledge_graph": {
+      "path": "local_private/knowledge-graph.json",
+      "visibility": "local-only",
+      "allow_export_to_public": false,
+      "authorized_seats": ["builder-a", "auditor-b"]
+    },
+    "cognition_profile": {
+      "path": "local_private/cognition-profile.json",
+      "visibility": "local-only",
+      "allow_export_to_public": false,
+      "authorized_seats": ["builder-a", "auditor-b"]
+    }
+  },
+  "updated_utc": "2026-12-10T23:55:00Z"
+}

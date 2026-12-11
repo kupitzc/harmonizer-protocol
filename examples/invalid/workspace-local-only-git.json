@@ -1,0 +1,22 @@
+{
+  "schema_version": "harmonizer.workspace.v1",
+  "workspace_id": "bad-local-git",
+  "updated_utc": "2026-12-10T23:55:00Z",
+  "projects": [
+    {
+      "id": "sensitive-personal",
+      "path": "local_private",
+      "visibility": "local-only",
+      "git_repo": true,
+      "remote_url": "https://github.com/example-org/leak.git"
+    }
+  ],
+  "skill_sources": [],
+  "agent_targets": [],
+  "zone": {
+    "local_root": "the_zone",
+    "storage_adapter": "none",
+    "remote_target": null,
+    "max_cloud_visibility": "private"
+  }
+}

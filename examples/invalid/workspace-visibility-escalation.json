@@ -1,0 +1,40 @@
+{
+  "schema_version": "harmonizer.workspace.v1",
+  "workspace_id": "bad-public-leak",
+  "updated_utc": "2026-12-10T23:55:00Z",
+  "projects": [
+    {
+      "id": "open-repo",
+      "path": "projects/open-repo",
+      "visibility": "public",
+      "git_repo": true,
+      "remote_url": "https://github.com/example-org/open-repo.git"
+    }
+  ],
+  "skill_sources": [
+    {
+      "id": "private-voice",
+      "layer": 4,
+      "source_type": "local_dir",
+      "path": "skills/private-voice",
+      "visibility": "private",
+      "skills": ["my-voice"]
+    }
+  ],
+  "agent_targets": [
+    {
+      "id": "public-mirror",
+      "runtime": "custom",
+      "path": "projects/open-repo/skills",
+      "max_visibility": "public",
+      "sync_mode": "mirror_copy",
+      "include_sources": ["private-voice"]
+    }
+  ],
+  "zone": {
+    "local_root": "the_zone",
+    "storage_adapter": "none",
+    "remote_target": null,
+    "max_cloud_visibility": "private"
+  }
+}
