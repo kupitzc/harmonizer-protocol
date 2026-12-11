@@ -30,6 +30,29 @@
       "type": "string",
       "format": "date-time"
     },
+    "workspace_root": {
+      "type": ["object", "null"],
+      "description": "Optional declaration of the workspace root folder ('.'). When git_repo is false, default_visibility covers only paths not overlapped by any declared project and does not act as a parent for nesting or source relabeling. When git_repo is true, strict project nesting and Git-quarantine rules apply to the workspace root.",
+      "required": ["git_repo", "default_visibility"],
+      "properties": {
+        "git_repo": { "type": "boolean" },
+        "default_visibility": { "$ref": "#/$defs/visibility" }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": { "default_visibility": { "const": "local-only" } },
+            "required": ["default_visibility"]
+          },
+          "then": {
+            "properties": {
+              "git_repo": { "const": false }
+            }
+          }
+        }
+      ]
+    },
     "trusted_publishers": {
       "type": "array",
       "default": [],

@@ -3,6 +3,10 @@
   "workspace_id": "ops-lab-alpha",
   "owner_did": "did:key:z6MkkPNuvN4yCBY7B9VvGyttGjbwJ8AgSzmaebfH5AtXPFNt",
   "updated_utc": "2026-12-11T00:15:00Z",
+  "workspace_root": {
+    "git_repo": false,
+    "default_visibility": "private"
+  },
   "trusted_publishers": [
     {
       "publisher_did": "did:key:z6Mkez9MhVBsJ1A42Lx86PQBMzzvVPjSopyA9TSN3WoQjMNe",
@@ -91,7 +95,7 @@
     {
       "id": "claude-workspace",
       "runtime": "claude-code",
-      "path": "projects/private-analytics/.claude/skills",
+      "path": ".claude/skills",
       "audience": "private",
       "sync_mode": "mirror_copy",
       "include_sources": [

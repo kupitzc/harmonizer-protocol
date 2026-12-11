@@ -1,6 +1,6 @@
 [project]
 name = "harmonizer-protocol"
-version = "0.1.0a3"
+version = "0.1.0a4"
 description = "Open specification, Draft 2020-12 JSON Schemas, real Ed25519 test vectors, and conformance test suite for the Harmonizer Protocol."
 readme = "README.md"
 license = { file = "LICENSE" }
