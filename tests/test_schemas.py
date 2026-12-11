@@ -290,19 +290,9 @@ def parse_iso_utc(value: str) -> datetime:
     return dt.astimezone(UTC)
 
 
-def check_semantics(
-    doc: dict[str, Any],
-    *,
-    known_keys: set[str] | None = None,
-    trusted_publishers: list[dict[str, Any]] | None = None,
-    trusted_issuers: list[dict[str, Any]] | None = None,
-    now_utc: datetime = DEFAULT_NOW_UTC,
-) -> list[str]:
-    """Enforce all SPEC.md §7 mandatory conformance checks (strict zero-echo error formatting)."""
+def scan_secrets_and_paths(doc: Any, safe_keys: set[str]) -> list[str]:
+    """Run zero-echo defense-in-depth secret, URL userinfo, and personal machine-path checks."""
     errors: list[str] = []
-    safe_keys = known_keys or set()
-
-    # 1. Defense-in-depth secret, URL userinfo, and personal machine-path scan (never echo secret values or unknown keys)
     for path_parts, text in iter_strings(doc):
         safe_loc = format_safe_path(path_parts, safe_keys)
         for label, pat in SECRET_PATTERNS:
@@ -317,6 +307,21 @@ def check_semantics(
                 parsed.username is not None and lower_text.startswith(("http://", "https://"))
             ):
                 errors.append(f"URL contains forbidden embedded userinfo credentials at {safe_loc}")
+    return errors
+
+
+def check_semantics(
+    doc: dict[str, Any],
+    *,
+    known_keys: set[str] | None = None,
+    trusted_publishers: list[dict[str, Any]] | None = None,
+    trusted_issuers: list[dict[str, Any]] | None = None,
+    now_utc: datetime = DEFAULT_NOW_UTC,
+    include_secret_scan: bool = True,
+) -> list[str]:
+    """Enforce all SPEC.md §7 mandatory conformance checks (strict zero-echo error formatting)."""
+    safe_keys = known_keys or set()
+    errors: list[str] = scan_secrets_and_paths(doc, safe_keys) if include_secret_scan else []
 
     sv = doc.get("schema_version")
 
@@ -450,15 +455,16 @@ def check_semantics(
                 errors.append("Duplicate mcp_server id")
             seen_mcp_ids.add(mcp["id"])
 
-        # Zone containment (bidirectional overlap against BOTH projects AND skill_sources — C1)
+        # Zone containment (bidirectional overlap against BOTH projects AND skill_sources — C1 + D1)
         zone = doc.get("zone", {})
         if zone:
             errors.extend(check_safe_path(zone["local_root"], is_target=True))
             cloud_rank = VISIBILITY_RANK[zone["cloud_audience"]]
-            zone_proj_overlaps = False
+            zone_contained_by_project = False
             for p in effective_projects:
+                if path_contains(p["path"], zone["local_root"]):
+                    zone_contained_by_project = True
                 if path_overlaps(p["path"], zone["local_root"]):
-                    zone_proj_overlaps = True
                     if p["visibility"] in ("public", "commercial"):
                         errors.append(
                             f"Visibility firewall violation: zone local_root overlaps {p['visibility']} project"
@@ -474,11 +480,9 @@ def check_semantics(
                                 f"than cloud_audience ({zone['cloud_audience']})"
                             )
 
-            zone_src_overlaps = False
             if zone["storage_adapter"] != "none":
                 for sid, cand_paths in src_paths_by_id.items():
                     if any(path_overlaps(q, zone["local_root"]) for q in cand_paths):
-                        zone_src_overlaps = True
                         if eff_src_rank[sid] == 0:
                             errors.append(
                                 "Visibility firewall violation: cloud-synced zone local_root overlaps local-only skill_source"
@@ -488,7 +492,7 @@ def check_semantics(
                                 f"Visibility firewall violation: cloud-synced zone local_root overlaps skill_source "
                                 f"stricter than cloud_audience ({zone['cloud_audience']})"
                             )
-                if not zone_proj_overlaps and not zone_src_overlaps and non_git_root_rank is not None:
+                if not zone_contained_by_project and non_git_root_rank is not None:
                     if non_git_root_rank == 0:
                         errors.append(
                             "Visibility firewall violation: cloud-synced zone local_root under local-only workspace_root"
@@ -772,20 +776,24 @@ def validate_full(
     trusted_issuers: list[dict[str, Any]] | None = None,
     now_utc: datetime = DEFAULT_NOW_UTC,
 ) -> list[str]:
-    """Validate schema (zero-echo error format, masking non-schema keys) + full SPEC.md §7 checks."""
+    """Validate schema (zero-echo error format, masking non-schema keys) + secret scan; stop before semantics on schema errors (D2)."""
     v, known_keys = load_validator(schema_name)
     schema_errors = [
         f"Schema violation at {format_safe_path(e.absolute_path, known_keys)} (rule: {e.validator})"
         for e in v.iter_errors(doc)
     ]
+    secret_errors = scan_secrets_and_paths(doc, known_keys)
+    if schema_errors:
+        return schema_errors + secret_errors
     semantic_errors = check_semantics(
         doc,
         known_keys=known_keys,
         trusted_publishers=trusted_publishers,
         trusted_issuers=trusted_issuers,
         now_utc=now_utc,
+        include_secret_scan=False,
     )
-    return schema_errors + semantic_errors
+    return secret_errors + semantic_errors
 
 
 # --- Core Schema & Fixture Tests --------------------------------------------
@@ -838,6 +846,86 @@ def test_invalid_fixtures_all_7_schemas_rejected(
     )
     assert errors, f"Expected {fixture_name} to fail"
     assert any(expected_substring in e for e in errors), f"Expected '{expected_substring}' in {errors}"
+
+
+# --- D1 & D2 (First Milestone 1 Commits): Zone Root Containment & Zero-Crash ---
+
+
+def test_d1_safe_item_inside_zone_cannot_disable_root_protection() -> None:
+    ws = load_json(VALID_DIR / "workspace-manifest.json")
+
+    # Row 1: Root local-only, Zone in undeclared folder, rclone on -> rejected
+    r1 = copy.deepcopy(ws)
+    r1["workspace_root"] = {"git_repo": False, "default_visibility": "local-only"}
+    r1["agent_targets"] = [r1["agent_targets"][1], r1["agent_targets"][2]]
+    errs1 = validate_full(r1, "workspace-manifest.v1.schema.json")
+    assert any("cloud-synced zone local_root under local-only workspace_root" in e for e in errs1)
+
+    # Row 2: Same, plus a private project nested INSIDE the Zone -> STILL rejected!
+    r2 = copy.deepcopy(r1)
+    r2["projects"].append(
+        {
+            "id": "inside-zone-priv",
+            "path": "the_zone/sub_priv",
+            "visibility": "private",
+            "git_repo": True,
+            "remote_url": "https://github.com/example-org/sub-priv.git",
+            "license": "Proprietary",
+            "verify_cmd": None,
+        }
+    )
+    errs2 = validate_full(r2, "workspace-manifest.v1.schema.json")
+    assert any("cloud-synced zone local_root under local-only workspace_root" in e for e in errs2)
+
+    # Row 3a & 3b: Root local-only or private, cloud_audience="public", plus a public source INSIDE the Zone -> STILL rejected!
+    for root_vis in ("local-only", "private"):
+        r3 = copy.deepcopy(ws)
+        r3["workspace_root"] = {"git_repo": False, "default_visibility": root_vis}
+        r3["agent_targets"] = [r3["agent_targets"][1], r3["agent_targets"][2]]
+        r3["zone"]["cloud_audience"] = "public"
+        r3["zone"]["onboarding_include_sources"] = ["core-method"]
+        r3["skill_sources"].append(
+            {
+                "id": "inside-zone-pub",
+                "layer": 1,
+                "source_type": "local_dir",
+                "path": "the_zone/pub_skill",
+                "visibility": "public",
+                "skills": ["pub-helper"],
+                "entitlement_receipt_path": None,
+            }
+        )
+        errs3 = validate_full(r3, "workspace-manifest.v1.schema.json")
+        assert any("zone local_root under" in e for e in errs3), f"Expected root check failure for root={root_vis}: {errs3}"
+
+
+def test_d2_invalid_enum_with_secret_never_crashes_or_echoes() -> None:
+    token = "sk-ant-" + ("X" * 28)
+    ws = load_json(VALID_DIR / "workspace-manifest.json")
+
+    # Every enum field that previously crashed with KeyError(token) in check_semantics
+    mutations = [
+        lambda d: d["workspace_root"].__setitem__("default_visibility", token),
+        lambda d: d["projects"][0].__setitem__("visibility", token),
+        lambda d: d["skill_sources"][0].__setitem__("visibility", token),
+        lambda d: d["agent_targets"][0].__setitem__("audience", token),
+        lambda d: d["zone"].__setitem__("cloud_audience", token),
+    ]
+    for mutate in mutations:
+        bad = copy.deepcopy(ws)
+        mutate(bad)
+        errs = validate_full(bad, "workspace-manifest.v1.schema.json")
+        assert errs
+        assert any("Schema violation" in e for e in errs)
+        assert any("Raw secret pattern detected" in e for e in errs)
+        assert all(token not in e for e in errs)
+
+    # Missing required key (repo_id in zone mission) stops cleanly at schema without KeyError
+    zm = load_json(VALID_DIR / "zone-mission-lock.json")
+    bad_zm = copy.deepcopy(zm)
+    del bad_zm["repo_id"]
+    errs_zm = validate_full(bad_zm, "zone-mission-lock.v1.schema.json")
+    assert any("Schema violation" in e for e in errs_zm)
 
 
 # --- C1 & C2 (R04 Blockers): Zone vs Skill-Sources & Ordinary Workspace Root ---
