@@ -83,7 +83,7 @@
       "properties": {
         "spdx_id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9.+-]+(?: (?:OR|AND|WITH) [A-Za-z0-9.+-]+)*$"
+          "minLength": 1, "maxLength": 512
         },
         "license_tier": {
           "type": "string",

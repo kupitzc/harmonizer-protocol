@@ -8,7 +8,7 @@ from harmonizer_protocol.validator import (
     validate_document,
 )
 
-__version__ = "0.1.0a5"
+__version__ = "0.1.0a5.post1"
 
 __all__ = [
     "SCHEMA_VERSION_TO_FILE",

@@ -70,11 +70,11 @@
     },
     "base_commit": {
       "type": ["string", "null"],
-      "pattern": "^[0-9a-f]{7,40}$"
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
     },
     "result_commit": {
       "type": ["string", "null"],
-      "pattern": "^[0-9a-f]{7,40}$"
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
     },
     "owned_files": {
       "type": "array",

@@ -1,187 +1,401 @@
-"""Strictly read-only filesystem ground-truth inspection for `hzm check`.
-
-NEVER writes files, NEVER runs manifest verify_cmd / MCP commands, NEVER spawns subprocesses.
-All error messages obey the zero-echo invariant (no raw secrets or embedded URL credentials).
-"""
+"""Read-only workspace inspection. Never run manifest commands, Git or network clients."""
 
 from __future__ import annotations
 
 import hashlib
-import os
-import re
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
-from harmonizer_protocol.validator import (
-    VISIBILITY_RANK,
+from ._disk_git import inspect_git
+from ._disk_io import (
+    FILE_LIMIT,
+    SKILL_LIMIT,
+    Budget,
+    CheckResult,
+    Unsafe,
+    checked_path,
+    document,
+    git_ancestors,
+    has_git,
+    maybe_stat,
+    read_regular,
+)
+from .validator import VISIBILITY_RANK as RANK
+from .validator import (
     ValidationResult,
-    load_json_file,
-    norm_rel,
+    parse_json_strict,
     validate_document,
 )
 
-GIT_URL_LINE = re.compile(r"^\s*url\s*=\s*(.+?)\s*$", re.IGNORECASE)
-
-
-def _is_within(child: Path, parent: Path) -> bool:
-    try:
-        child.relative_to(parent)
-        return True
-    except ValueError:
-        return False
-
-
-def _has_git_marker(path: Path) -> bool:
-    return (path / ".git").exists()
-
-
-def _has_git_in_ancestors(path: Path, stop_at: Path) -> bool:
-    cur = path
-    while True:
-        if _has_git_marker(cur):
-            return True
-        if cur == stop_at or cur.parent == cur:
-            return False
-        cur = cur.parent
-
-
-def _has_git_in_subtree(root: Path) -> bool:
-    if not root.is_dir():
-        return False
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        if ".git" in dirnames or ".git" in filenames:
-            return True
-    return False
-
-
-def _check_git_config_urls(repo_dir: Path, label: str, res: ValidationResult) -> None:
-    git_entry = repo_dir / ".git"
-    if not git_entry.is_dir():
-        return
-    cfg = git_entry / "config"
-    if not cfg.is_file():
-        return
-    try:
-        text = cfg.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        res.warnings.append(f"Could not read .git/config for {label}")
-        return
-    for line in text.splitlines():
-        m = GIT_URL_LINE.match(line)
-        if not m:
-            continue
-        url = m.group(1).strip()
-        lower = url.lower()
-        if lower.startswith(("http://", "https://", "ssh://")):
-            parsed = urlsplit(url)
-            if parsed.password is not None or (
-                parsed.username is not None and lower.startswith(("http://", "https://"))
-            ):
-                res.errors.append(f"Git remote URL in {label}/.git/config contains embedded credentials")
-
 
 def _check_symlinks_within(root: Path, boundary: Path, label: str, res: ValidationResult) -> None:
-    if not root.exists():
-        return
-    if root.is_symlink():
-        resolved = root.resolve(strict=False)
-        if not _is_within(resolved, boundary):
-            res.errors.append(f"Symlink escape detected at {label}")
-            return
-    if not root.is_dir():
-        return
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        cur = Path(dirpath)
-        for name in (*dirnames, *filenames):
-            entry = cur / name
-            if entry.is_symlink():
-                resolved = entry.resolve(strict=False)
-                if not _is_within(resolved, boundary):
-                    res.errors.append(f"Symlink escape detected inside {label}")
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _verify_signed_package_on_disk(
-    pkg_dir: Path,
-    pkg_idx: int,
-    trusted_publishers: list[dict[str, Any]],
-    res: ValidationResult,
-    now_utc: datetime | None,
-) -> None:
-    manifest_path = pkg_dir / "harmonizer-package.json"
-    if not manifest_path.is_file():
-        res.warnings.append(f"$.skill_sources[{pkg_idx}] signed_package manifest not found on disk")
-        return
+    """Compatibility API; reject internal links as well as escapes."""
     try:
-        pkg_doc = load_json_file(manifest_path)
-    except (OSError, ValueError) as exc:
-        res.errors.append(f"$.skill_sources[{pkg_idx}] harmonizer-package.json parse error: {exc}")
-        return
+        path = checked_path(root, boundary)
+        for _ in Budget().inventory(path):
+            pass
+    except Unsafe as exc:
+        res.errors.append(f"{label} {exc}")
+    except OSError:
+        res.errors.append(f"{label} unreadable tree")
 
-    pkg_res = validate_document(
-        pkg_doc,
+
+def _overlap(a: Path, b: Path) -> bool:
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _skill(file: Path, name: str, budget: Budget) -> None:
+    from ._skill import parse_skill
+
+    budget.spend(checked_path(file).stat().st_size)
+    try:
+        parse_skill(read_regular(file, SKILL_LIMIT).decode(), name)
+    except (ValueError, RecursionError):
+        raise Unsafe("Invalid Agent Skills SKILL.md") from None
+
+
+def _trust(ws: dict, trust: dict | None, res: CheckResult) -> dict:
+    signed = {s["id"] for s in ws["skill_sources"] if s["source_type"] == "signed_package"}
+    if trust is None:
+        if signed:
+            res.unknown.append("HZM.TRUST signed sources lack independent local --trust pins")
+        return {}
+    # Exact equality also rejects workspace additions to a previously trusted signer list.
+    policy = {"owner_did", "trusted_publishers", "trusted_issuers"}
+    if (
+        set(trust) != policy | {"packages"}
+        or any(trust[key] != ws.get(key, [] if key != "owner_did" else None) for key in policy)
+        or not trust["owner_did"]
+        or not isinstance(trust["packages"], dict)
+        or set(trust["packages"]) != signed
+    ):
+        raise Unsafe("Detached owner, signer or package policy does not match workspace")
+    return trust["packages"]
+
+
+def _package(
+    src: dict,
+    directory: Path,
+    ws: dict,
+    root: Path,
+    pins: dict,
+    budget: Budget,
+    res: CheckResult,
+    now: datetime | None,
+) -> int:
+    from .validator import version_matches
+
+    raw = read_regular(directory / "harmonizer-package.json")
+    budget.spend(len(raw))
+    pkg = parse_json_strict(raw.decode())
+    validated = validate_document(
+        pkg,
         "skill-package.v1.schema.json",
-        trusted_publishers=trusted_publishers,
-        now_utc=now_utc,
+        trusted_publishers=ws.get("trusted_publishers", []),
+        now_utc=now,
     )
-    res.errors.extend(f"$.skill_sources[{pkg_idx}] package: {e}" for e in pkg_res.errors)
-    res.warnings.extend(pkg_res.warnings)
-    if not pkg_res.ok:
-        return
+    res.absorb(validated, "HZM.PACKAGE ")
+    if not validated.ok:
+        raise Unsafe("Signed manifest validation failed")
+    if pins and pins[src["id"]] != {
+        "package_id": pkg["package_id"],
+        "version": pkg["version"],
+        "publisher_did": pkg["provenance"]["publisher_did"],
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+    }:
+        raise Unsafe("Package differs from detached source pin")
 
-    canonical_pkg_dir = pkg_dir.resolve(strict=False)
-    expected_hashes: dict[str, str] = pkg_doc["file_sha256"]
-    expected_norm = {norm_rel(k): (k, v) for k, v in expected_hashes.items()}
+    expected = pkg["file_sha256"]
+    seen = set()
+    for child in budget.inventory(directory):
+        rel = child.relative_to(directory).as_posix()
+        if rel == "harmonizer-package.json":
+            continue
+        if rel not in expected:
+            raise Unsafe("Package contains unlisted file on disk")
+        budget.spend(child.stat().st_size)
+        if hashlib.sha256(read_regular(child, FILE_LIMIT)).hexdigest() != expected[rel]:
+            raise Unsafe("Package SHA-256 mismatch on disk")
+        seen.add(rel)
+    if seen != set(expected):
+        raise Unsafe("Package listed file missing on disk")
+    names = set()
+    for skill in pkg["skills"]:
+        name, rel = skill["name"], skill["skill_md_path"]
+        if name in names or rel not in seen or Path(rel).name != "SKILL.md":
+            raise Unsafe("Duplicate skill or unbound SKILL.md")
+        names.add(name)
+        _skill(directory / rel, name, budget)
+    if not set(src["skills"]).issubset(names):
+        raise Unsafe("Requested skill absent from signed inventory")
 
-    actual_files: set[str] = set()
-    for dirpath, _dirnames, filenames in os.walk(pkg_dir, followlinks=False):
-        cur = Path(dirpath)
-        for fname in filenames:
-            fpath = cur / fname
-            if fpath.is_symlink():
-                resolved = fpath.resolve(strict=False)
-                if not _is_within(resolved, canonical_pkg_dir):
-                    res.errors.append(f"$.skill_sources[{pkg_idx}] package contains symlink escape")
-                    continue
-            rel = fpath.relative_to(pkg_dir).as_posix()
-            if rel == "harmonizer-package.json":
-                continue
-            rel_norm = norm_rel(rel)
-            actual_files.add(rel_norm)
-            if rel_norm not in expected_norm:
-                res.errors.append(f"$.skill_sources[{pkg_idx}] package contains unlisted file on disk")
-                continue
-            _, exp_digest = expected_norm[rel_norm]
-            actual_digest = _sha256_file(fpath)
-            if actual_digest != exp_digest:
-                res.errors.append(f"$.skill_sources[{pkg_idx}] package SHA-256 mismatch on disk")
+    license_info = pkg["license"]
+    visibility = RANK[license_info["visibility"]]
+    if RANK[src["visibility"]] > visibility:
+        raise Unsafe("Declared source broadens signed license visibility")
+    distribution = {"none": 0, "internal_team": 1, "allowed": 2}
+    rights = distribution[license_info["redistribution"]]
+    receipt_rel = src.get("entitlement_receipt_path")
+    if license_info["license_tier"] == "commercial" and not receipt_rel:
+        raise Unsafe("Commercial package requires receipt regardless of source label")
+    if receipt_rel:
+        receipt_path = checked_path(root / receipt_rel, root)
+        check_sensitive(receipt_path, root, ws, "private")
+        receipt = document(receipt_path)
+        validated = validate_document(
+            receipt,
+            "entitlement-receipt.v1.schema.json",
+            trusted_issuers=ws.get("trusted_issuers", []),
+            now_utc=now,
+        )
+        res.absorb(validated, "HZM.RECEIPT ")
+        if not validated.ok:
+            raise Unsafe("Invalid receipt")
+        grant = receipt["grant"]
+        if receipt["holder_did"] != ws.get("owner_did"):
+            raise Unsafe("Receipt holder differs from workspace owner")
+        if grant["package_id"] != pkg["package_id"]:
+            raise Unsafe("Receipt covers a different package")
+        if not version_matches(pkg["version"], grant["version_range"]):
+            raise Unsafe("Receipt does not cover installed version")
+        rights = min(rights, distribution[grant["redistribution"]])
+        if grant["license_tier"] == "personal_commercial":
+            rights = 0
+    return rights
 
-    for rel_norm in expected_norm:
-        if rel_norm not in actual_files:
-            res.errors.append(f"$.skill_sources[{pkg_idx}] package listed file missing on disk")
+
+def check_sensitive(path: Path, root: Path, ws: dict, visibility: str) -> None:
+    """Reconcile the stricter boundary with the real file location, separately from model consent."""
+    path = checked_path(path, root)
+    if visibility == "local-only" and next(git_ancestors(path), None) is not None:
+        raise Unsafe("Local-only file inside Git repository")
+    decl = ws.get("workspace_root")
+    if decl and decl["git_repo"] and RANK[decl["default_visibility"]] > RANK[visibility]:
+        raise Unsafe("Sensitive file under a more public Git workspace")
+    for proj in ws.get("projects", []):
+        if path.is_relative_to(root / proj["path"]) and RANK[proj["visibility"]] > RANK[visibility]:
+            raise Unsafe("Sensitive file under a more public project")
+    zone = ws.get("zone")
+    if zone and path.is_relative_to(root / zone["local_root"]):
+        raise Unsafe("Sensitive file inside Zone")
+    for entry in [*ws.get("agent_targets", []), *ws.get("skill_sources", [])]:
+        if path.is_relative_to(root / entry["path"]):
+            raise Unsafe("Sensitive file inside skill or target tree")
 
 
-def _paths_overlap_fs(a: Path, b: Path) -> bool:
-    return _is_within(a, b) or _is_within(b, a)
+class Inspector:
+    def __init__(
+        self, ws: dict, root: Path, result: CheckResult, now: datetime | None, home: Path | None
+    ):
+        self.ws = ws
+        self.root = root
+        self.res = result
+        self.now = now
+        self.home = home
+        self.targets: list[Path] = []
+        self.projects: dict[Path, int] = {}
+        self.git: set[Path] = set()
+        self.sources: dict[str, tuple[Path, int, int]] = {}
+        self.default: int | None = None
+        self.budget = Budget()
 
+    def folder(self, raw: str, *, required: bool = True) -> Path:
+        path = checked_path(self.root / raw, self.root)
+        st = maybe_stat(path)
+        if st is None:
+            if required:
+                raise Unsafe("Required directory is missing")
+            self.res.unknown.append("HZM.PATH prospective directory missing on disk")
+        elif not path.is_dir():
+            raise Unsafe("Expected a directory on disk")
+        return path
 
-def _has_symlink_component(path: Path, stop_at: Path) -> bool:
-    cur = path
-    while True:
-        if cur.is_symlink():
-            return True
-        if cur == stop_at or cur.parent == cur:
-            return False
-        cur = cur.parent
+    def projects_on_disk(self) -> None:
+        root_decl = self.ws.get("workspace_root")
+        if root_decl:
+            self.default = RANK[root_decl["default_visibility"]]
+            if root_decl["git_repo"]:
+                self.projects[self.root] = self.default
+                self.git.add(self.root)
+                if has_git(self.root):
+                    inspect_git(self.root, self.root, "workspace_root", self.res)
+                else:
+                    self.res.unknown.append("HZM.GIT declared root repository missing")
+            elif has_git(self.root):
+                raise Unsafe("Workspace root declares git_repo=false but .git exists on disk")
+        for i, proj in enumerate(self.ws["projects"]):
+            label = f"$.projects[{i}]"
+            path = self.folder(proj["path"], required=False)
+            rank = RANK[proj["visibility"]]
+            if path in self.projects and self.projects[path] != rank:
+                raise Unsafe("Conflicting project declarations")
+            self.projects[path] = rank
+            if not rank:
+                if next(git_ancestors(path), None) is not None:
+                    raise Unsafe(f"local-only {label} has or sits inside a real .git directory")
+                if maybe_stat(path):
+                    for _ in self.budget.inventory(path):
+                        pass
+            if proj["git_repo"]:
+                self.git.add(path)
+                if has_git(path):
+                    inspect_git(
+                        path, self.root, label, self.res, proj.get("remote_url"), compare=True
+                    )
+                else:
+                    self.res.unknown.append(f"HZM.GIT {label} declared repository missing")
+            elif has_git(path) or proj.get("remote_url"):
+                raise Unsafe("Unexpected Git repository or remote on non-Git project")
+        if next(git_ancestors(self.root), None) is not None and self.root not in self.git:
+            self.res.unknown.append("HZM.GIT workspace inside undeclared repository")
+
+    def audience(self, path: Path, declared: int = 0) -> int:
+        ranks = [rank for p, rank in self.projects.items() if _overlap(p, path)]
+        # A nested project cannot waive an enclosing default on the rest of a destination.
+        if not any(path.is_relative_to(p) for p in self.projects):
+            if self.default is None:
+                raise Unsafe("Target lacks a containing project or root audience")
+            ranks.append(self.default)
+        return max([declared, *ranks])
+
+    def source(self, src: dict, pins: dict) -> None:
+        path = self.folder(src["path"])
+        if any(_overlap(path, previous) for previous, _, _ in self.sources.values()):
+            raise Unsafe("Overlapping skill sources have ambiguous ownership")
+        rank = RANK[src["visibility"]]
+        ranks = [r for proj, r in self.projects.items() if _overlap(path, proj)]
+        if (
+            self.default == 0
+            and rank > 0
+            and not any(path.is_relative_to(proj) for proj in self.projects)
+        ):
+            raise Unsafe("Uncovered source under local-only root needs explicit enclosing project")
+        if ranks and rank > min(ranks):
+            raise Unsafe("Source overlaps stricter project on disk")
+        if not rank and next(git_ancestors(path), None) is not None:
+            raise Unsafe("Local-only source inside Git repository")
+        rights = 2
+        if src["source_type"] == "signed_package":
+            rights = _package(src, path, self.ws, self.root, pins, self.budget, self.res, self.now)
+        else:
+            if src.get("entitlement_receipt_path"):
+                raise Unsafe("Unbound receipt on unsigned skill source")
+            if maybe_stat(path / "harmonizer-package.json"):
+                raise Unsafe("Signed manifest in source declared unsigned")
+            git_source = src["source_type"] == "git_repo"
+            if git_source and not rank:
+                raise Unsafe("Local-only source cannot be Git-backed")
+            if git_source and has_git(path):
+                inspect_git(path, self.root, "skill source", self.res)
+            elif git_source and not any(g in self.git for g in git_ancestors(path)):
+                self.res.unknown.append("HZM.GIT Git skill source lacks a declared repository")
+            for item in self.budget.inventory(path, allow_git_root=git_source):
+                if item.name.casefold() == "harmonizer-package.json":
+                    raise Unsafe("Signed manifest inside source declared unsigned")
+            for name in src["skills"]:
+                _skill(path / name / "SKILL.md", name, self.budget)
+        self.sources[src["id"]] = path, rank, rights
+
+    def route(self, ids: list[str], dest: Path, audience: int, *, shared: bool) -> None:
+        ancestors = set(git_ancestors(dest))
+        if ancestors - self.git:
+            self.res.unknown.append("HZM.GIT destination inside undeclared Git repository")
+        for sid in ids:
+            if sid not in self.sources:
+                raise Unsafe("Source was not verified")
+            path, rank, rights = self.sources[sid]
+            if _overlap(path, dest):
+                raise Unsafe("Source and destination overlap")
+            if rank < audience or (not rank and ancestors):
+                raise Unsafe("Source cannot flow to effective destination")
+            if rights < 2 and audience >= RANK["commercial"]:
+                raise Unsafe("Signed rights do not permit outward distribution")
+            if rights == 0 and (shared or ancestors):
+                raise Unsafe("Redistribution prohibited for shared or Git-backed route")
+
+    def target(self, target: dict) -> None:
+        raw = target["path"]
+        if raw.startswith("${HOME}/"):
+            if self.home is None:
+                self.res.unknown.append("HZM.HOME external HOME destination was not inspected")
+                return
+            path = checked_path(self.home / raw.split("/", 1)[1], self.home)
+            if not maybe_stat(path):
+                self.res.unknown.append("HZM.HOME prospective external directory missing")
+            elif not path.is_dir():
+                raise Unsafe("HOME destination must be a directory")
+            if self.root.is_relative_to(path):
+                raise Unsafe("HOME destination would cover workspace")
+        else:
+            path = self.folder(raw, required=False)
+        if any(_overlap(path, previous) for previous in self.targets):
+            raise Unsafe("Overlapping target directories")
+        self.targets.append(path)
+        if maybe_stat(path):
+            for _ in self.budget.inventory(path):
+                pass
+        audience = RANK[target["audience"]]
+        if path.is_relative_to(self.root):
+            audience = self.audience(path, audience)
+        zone = self.ws["zone"]
+        shared = _overlap(path, self.root / zone["local_root"])
+        if shared and zone["storage_adapter"] != "none":
+            audience = max(audience, RANK[zone["cloud_audience"]])
+        self.route(target["include_sources"], path, audience, shared=shared)
+
+    def zone(self) -> None:
+        z = self.ws["zone"]
+        path = self.folder(z["local_root"], required=False)
+        if maybe_stat(path):
+            for _ in self.budget.inventory(path):
+                pass
+        cloud = z["storage_adapter"] != "none"
+        tier = RANK[z["cloud_audience"]] if cloud else 0
+        for p, rank in self.projects.items():
+            if _overlap(p, path) and (rank > 1 or (cloud and (not rank or rank < tier))):
+                raise Unsafe("Zone overlaps incompatible project")
+        if cloud:
+            if not any(path.is_relative_to(p) for p in self.projects) and (
+                not self.default or self.default < tier
+            ):
+                raise Unsafe("Cloud Zone lacks a compatible enclosing policy")
+            for p, rank, rights in self.sources.values():
+                if _overlap(p, path) and (not rank or rank < tier or not rights):
+                    raise Unsafe("Cloud Zone overlaps restricted source")
+        allowed = z["onboarding_include_sources"]
+        self.route(allowed, path, tier, shared=True)
+        if z.get("onboarding_pack_path"):
+            pack = checked_path(self.root / z["onboarding_pack_path"], self.root)
+            if maybe_stat(pack) is None:
+                self.res.unknown.append("HZM.PACK prospective onboarding pack missing")
+            elif not pack.is_file() or pack.stat().st_nlink != 1:
+                raise Unsafe("Unsafe onboarding pack file")
+            self.route(allowed, pack, self.audience(pack), shared=True)
+
+    @contextmanager
+    def stage(self, key: str):
+        before = self.res.counts()
+        self.res.coverage[key] = "FAIL"
+        yield
+        self.res.mark(key, before)
+
+    def check(self, trust: dict | None) -> None:
+        with self.stage("HZM.TRUST"):
+            pins = _trust(self.ws, trust, self.res)
+        if trust is None and not self.res.unknown:
+            self.res.coverage["HZM.TRUST"] = "NOT_APPLICABLE"
+        with self.stage("HZM.PROJECTS"):
+            self.projects_on_disk()
+        for i, src in enumerate(self.ws["skill_sources"]):
+            with self.stage(f"HZM.SOURCE[{i}]"):
+                self.source(src, pins)
+        for i, target in enumerate(self.ws["agent_targets"]):
+            with self.stage(f"HZM.TARGET[{i}]"):
+                self.target(target)
+        with self.stage("HZM.ZONE"):
+            self.zone()
 
 
 def inspect_workspace_on_disk(
@@ -189,179 +403,23 @@ def inspect_workspace_on_disk(
     workspace_root: Path,
     *,
     now_utc: datetime | None = None,
-) -> ValidationResult:
-    """Run strictly read-only filesystem checks against a schema-valid workspace manifest."""
-    res = ValidationResult()
-    canonical_root = workspace_root.resolve(strict=False)
-    if not canonical_root.is_dir():
-        res.errors.append("Workspace root directory does not exist on disk")
-        return res
-
-    # 1. Verify non-Git workspace_root truly has no .git directory
-    ws_root_decl = ws_doc.get("workspace_root")
-    if ws_root_decl is not None:
-        root_has_git = _has_git_marker(canonical_root)
-        if not ws_root_decl["git_repo"] and root_has_git:
-            res.errors.append("Workspace root declares git_repo=false but .git exists at workspace root on disk")
-        elif ws_root_decl["git_repo"] and not root_has_git:
-            res.warnings.append("Workspace root declares git_repo=true but no .git directory exists at workspace root")
-
-    # 2. Check all declared projects on disk (canonical containment + real .git ground truth)
-    resolved_projects: list[tuple[int, dict[str, Any], Path]] = []
-    for p_idx, proj in enumerate(ws_doc.get("projects", [])):
-        rel_path = proj["path"]
-        proj_path = canonical_root if rel_path == "." else (canonical_root / rel_path)
-        resolved_proj = proj_path.resolve(strict=False)
-        if not _is_within(resolved_proj, canonical_root):
-            res.errors.append(f"$.projects[{p_idx}] canonical path escapes workspace root")
-            continue
-        resolved_projects.append((p_idx, proj, resolved_proj))
-
-        if not proj_path.exists():
-            res.warnings.append(f"$.projects[{p_idx}] path does not exist on disk")
-            continue
-
-        if proj["visibility"] == "local-only":
-            if _has_git_in_ancestors(resolved_proj, canonical_root) or _has_git_in_subtree(resolved_proj):
-                res.errors.append(
-                    f"Disk quarantine violation: local-only $.projects[{p_idx}] has or sits inside a real .git directory"
-                )
-        else:
-            has_git = _has_git_marker(resolved_proj)
-            if not proj["git_repo"] and has_git:
-                res.errors.append(f"$.projects[{p_idx}] declares git_repo=false but .git exists on disk")
-            elif proj["git_repo"] and not has_git:
-                res.warnings.append(f"$.projects[{p_idx}] declares git_repo=true but no .git exists on disk")
-            if has_git:
-                _check_git_config_urls(resolved_proj, f"$.projects[{p_idx}]", res)
-
-    # 3. Check skill sources (containment, symlink safety, resolved-alias overlap, signed packages, receipts)
-    trusted_publishers = ws_doc.get("trusted_publishers", [])
-    trusted_issuers = ws_doc.get("trusted_issuers", [])
-    eff_src_rank_fs: dict[str, int] = {}
-    for s_idx, src in enumerate(ws_doc.get("skill_sources", [])):
-        sid = src["id"]
-        src_path = canonical_root / src["path"]
-        resolved_src = src_path.resolve(strict=False)
-        if not _is_within(resolved_src, canonical_root):
-            res.errors.append(f"$.skill_sources[{s_idx}] canonical path escapes workspace root")
-            continue
-
-        # Check canonical/resolved overlap (catches Windows 8.3 short names & intra-workspace symlinks)
-        cand_fs = [resolved_src, *((src_path / sk).resolve(strict=False) for sk in src.get("skills", []))]
-        fs_ranks = [
-            VISIBILITY_RANK[p["visibility"]]
-            for _, p, rp in resolved_projects
-            if any(_paths_overlap_fs(rp, q) for q in cand_fs)
-        ]
-        declared_rank = VISIBILITY_RANK[src["visibility"]]
-        if fs_ranks and declared_rank > min(fs_ranks):
-            res.errors.append(
-                f"Disk visibility firewall violation: $.skill_sources[{s_idx}] resolves onto a stricter project on disk"
-            )
-        eff_src_rank_fs[sid] = min([declared_rank, *fs_ranks])
-
-        if src_path.exists():
-            if _has_symlink_component(src_path, canonical_root):
-                res.errors.append(f"Symlink component rejected on $.skill_sources[{s_idx}] path")
-            _check_symlinks_within(src_path, resolved_src, f"$.skill_sources[{s_idx}]", res)
-            if src["source_type"] == "signed_package":
-                _verify_signed_package_on_disk(src_path, s_idx, trusted_publishers, res, now_utc)
-        else:
-            res.warnings.append(f"$.skill_sources[{s_idx}] path does not exist on disk")
-
-        rcpt_rel = src.get("entitlement_receipt_path")
-        if rcpt_rel:
-            rcpt_path = canonical_root / rcpt_rel
-            resolved_rcpt = rcpt_path.resolve(strict=False)
-            if not _is_within(resolved_rcpt, canonical_root):
-                res.errors.append(f"$.skill_sources[{s_idx}].entitlement_receipt_path escapes workspace root")
-            elif rcpt_path.is_file():
-                try:
-                    rcpt_doc = load_json_file(rcpt_path)
-                except (OSError, ValueError) as exc:
-                    res.errors.append(f"$.skill_sources[{s_idx}] receipt parse error: {exc}")
-                else:
-                    rcpt_res = validate_document(
-                        rcpt_doc,
-                        "entitlement-receipt.v1.schema.json",
-                        trusted_issuers=trusted_issuers,
-                        now_utc=now_utc,
-                    )
-                    res.errors.extend(f"$.skill_sources[{s_idx}] receipt: {e}" for e in rcpt_res.errors)
-                    res.warnings.extend(rcpt_res.warnings)
-            else:
-                res.warnings.append(f"$.skill_sources[{s_idx}] entitlement_receipt_path not found on disk")
-
-    # 4. Check workspace agent_targets (containment, symlink safety, resolved-alias audience check)
-    src_by_id = {s["id"]: s for s in ws_doc.get("skill_sources", [])}
-    for t_idx, target in enumerate(ws_doc.get("agent_targets", [])):
-        t_rel = target["path"]
-        if t_rel.startswith("${HOME}/"):
-            continue
-        t_path = canonical_root / t_rel
-        resolved_t = t_path.resolve(strict=False)
-        if not _is_within(resolved_t, canonical_root):
-            res.errors.append(f"$.agent_targets[{t_idx}] canonical path escapes workspace root")
-            continue
-        if t_path.exists():
-            if _has_symlink_component(t_path, canonical_root):
-                res.errors.append(f"Symlink component rejected on $.agent_targets[{t_idx}] path")
-            _check_symlinks_within(t_path, resolved_t, f"$.agent_targets[{t_idx}]", res)
-
-        included_skills = [
-            sk
-            for sid in target.get("include_sources", [])
-            if sid in src_by_id
-            for sk in src_by_id[sid].get("skills", [])
-        ]
-        cand_fs = [resolved_t, *((t_path / sk).resolve(strict=False) for sk in included_skills)]
-        fs_aud_ranks = [
-            VISIBILITY_RANK[p["visibility"]]
-            for _, p, rp in resolved_projects
-            if any(_paths_overlap_fs(rp, q) for q in cand_fs)
-        ]
-        eff_aud_fs = max([VISIBILITY_RANK[target["audience"]], *fs_aud_ranks])
-        for sid in target.get("include_sources", []):
-            if sid in eff_src_rank_fs and eff_src_rank_fs[sid] < eff_aud_fs:
-                res.errors.append(
-                    f"Disk visibility firewall violation: $.agent_targets[{t_idx}] resolves onto a more public "
-                    f"project on disk (effective audience rank {eff_aud_fs})"
-                )
-
-    # 5. Check Zone paths (containment + resolved-alias overlap with projects)
-    zone = ws_doc.get("zone", {})
-    if zone:
-        z_raw = canonical_root / zone["local_root"]
-        z_path = z_raw.resolve(strict=False)
-        if not _is_within(z_path, canonical_root):
-            res.errors.append("$.zone.local_root canonical path escapes workspace root")
-        else:
-            if z_raw.exists() and _has_symlink_component(z_raw, canonical_root):
-                res.errors.append("Symlink component rejected on $.zone.local_root path")
-            cloud_rank = VISIBILITY_RANK[zone["cloud_audience"]]
-            for _, p, rp in resolved_projects:
-                if _paths_overlap_fs(rp, z_path):
-                    if p["visibility"] in ("public", "commercial"):
-                        res.errors.append(
-                            f"Disk visibility firewall violation: $.zone.local_root resolves onto {p['visibility']} project"
-                        )
-                    if zone["storage_adapter"] != "none":
-                        if p["visibility"] == "local-only":
-                            res.errors.append(
-                                "Disk visibility firewall violation: cloud-synced $.zone.local_root resolves onto local-only project"
-                            )
-                        elif VISIBILITY_RANK[p["visibility"]] < cloud_rank:
-                            res.errors.append(
-                                "Disk visibility firewall violation: $.zone.local_root resolves onto project stricter than cloud_audience"
-                            )
-        pack_rel = zone.get("onboarding_pack_path")
-        if pack_rel:
-            p_raw = canonical_root / pack_rel
-            p_path = p_raw.resolve(strict=False)
-            if not _is_within(p_path, canonical_root):
-                res.errors.append("$.zone.onboarding_pack_path canonical path escapes workspace root")
-            elif p_raw.exists() and _has_symlink_component(p_raw, canonical_root):
-                res.errors.append("Symlink component rejected on $.zone.onboarding_pack_path")
-
-    return res
+    trust: dict | None = None,
+    home_root: Path | None = None,
+) -> CheckResult:
+    """Inspect a schema-valid workspace. The CLI verifies detached policy isolation."""
+    result = CheckResult(scope="workspace")
+    try:
+        root = checked_path(workspace_root)
+        if not root.is_dir():
+            raise Unsafe("Workspace root directory does not exist on disk")
+        if home_root is not None:
+            if not home_root.is_absolute() or not checked_path(home_root).is_dir():
+                raise Unsafe("HOME root must be an absolute directory")
+            home_root = checked_path(home_root)
+        Inspector(ws_doc, root, result, now_utc, home_root).check(trust)
+    except Unsafe as exc:
+        result.errors.append(f"HZM.DISK {exc}")
+    except (OSError, ValueError, RuntimeError, OverflowError):
+        result.errors.append("HZM.DISK invalid or unreadable evidence")
+    result.coverage["HZM.DISK"] = result.status
+    return result

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "harmonizer-protocol"
-version = "0.1.0a5"
+version = "0.1.0a5.post1"
 description = "Open specification, Draft 2020-12 JSON Schemas, real Ed25519 test vectors, and read-only hzm check conformance CLI for the Harmonizer Protocol."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -23,6 +23,11 @@ keywords = [
 ]
 dependencies = [
     "cryptography>=44.0.0",
+    "rfc8785>=0.1.4,<1",
+    "packaging>=25",
+    "semantic-version>=2.10,<3",
+    "PyYAML>=6.0.2,<7",
+    "dulwich>=1.2.22,<2",
     "jsonschema[format-nongpl]>=4.23.0",
 ]
 

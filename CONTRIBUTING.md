@@ -8,9 +8,11 @@ Harmonizer Protocol is an open, vendor-neutral specification licensed under **Ap
 3. **Zero personal or proprietary leakage:** Keep all examples, fixtures, and tests strictly generic and clean-room. Never include real credentials, personal local paths, or proprietary third-party skill bodies.
 4. **Run the verification suite before opening a PR:**
    ```bash
-   uv run pytest -v
-   uv run ruff check tests
+   uv run --locked pytest -v
+   uv run --locked ruff check src tests
    ```
 
 ## Governance (Working Draft `v0.1-rfc`)
-The protocol is currently in Milestone 0 (`v0.1-rfc`, authored by Colin N. Kupitz) and undergoing structured multi-model and community review ahead of the Milestone 1 reference CLI (`hzm`). Open an issue or PR with a concrete failure mode or test case to propose changes.
+Milestone 1 provides the read-only checker. Colin N. Kupitz maintains this project draft. A proposed change should identify the automatic decision it affects and include an executable example. Explain any compatibility change for existing manifests. Adapters, signing and writes require separate design and review.
+
+For a public report, include the version, platform, smallest synthetic case, command, expected result and observed result. Leave out real workspace files, private paths, tokens and keys. See [SECURITY.md](SECURITY.md) for private reporting.

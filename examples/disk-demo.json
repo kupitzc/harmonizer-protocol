@@ -1,0 +1,17 @@
+{
+  "schema_version": "harmonizer.workspace.v1",
+  "workspace_id": "outer-git-demo",
+  "updated_utc": "2026-12-11T00:15:00Z",
+  "workspace_root": { "git_repo": false, "default_visibility": "private" },
+  "projects": [
+    { "id": "vault", "path": "vault", "visibility": "local-only", "git_repo": false }
+  ],
+  "skill_sources": [],
+  "agent_targets": [],
+  "zone": {
+    "local_root": "review",
+    "storage_adapter": "none",
+    "cloud_audience": "private",
+    "onboarding_include_sources": []
+  }
+}

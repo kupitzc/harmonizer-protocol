@@ -11,16 +11,21 @@ import copy
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import rfc8785
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from jsonschema import Draft202012Validator, FormatChecker
+from packaging.licenses import canonicalize_license_expression
+from semantic_version import NpmSpec, Version
 
 VISIBILITY_RANK: dict[str, int] = {
     "local-only": 0,
@@ -30,7 +35,10 @@ VISIBILITY_RANK: dict[str, int] = {
 }
 
 WINDOWS_RESERVED_NAMES: set[str] = {
-    "con", "prn", "aux", "nul",
+    "con",
+    "prn",
+    "aux",
+    "nul",
     *(f"com{i}" for i in range(1, 10)),
     *(f"lpt{i}" for i in range(1, 10)),
 }
@@ -55,7 +63,9 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("bearer-token", re.compile(r"\bBearer\s+[A-Za-z0-9._-]{20,}\b")),
 ]
 
-PERSONAL_PATH_PATTERN = re.compile(r"(?:[a-z]:\\users\\|/users/|/home/|%userprofile%)", re.IGNORECASE)
+PERSONAL_PATH_PATTERN = re.compile(
+    r"(?:[a-z]:\\users\\|/users/|/home/|%userprofile%)", re.IGNORECASE
+)
 
 B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 B58_INDEX = {ch: idx for idx, ch in enumerate(B58_ALPHABET)}
@@ -92,6 +102,32 @@ def get_schemas_dir() -> Path:
     raise FileNotFoundError("Bundled Harmonizer Protocol schemas directory not found")
 
 
+def _bound(value: Any, depth=0, *, signing=False) -> None:
+    if depth > 48:
+        raise ValueError("Nesting limit exceeded")
+    if isinstance(value, (dict, list)):
+        if len(value) > 4096:
+            raise ValueError("Collection limit exceeded")
+        for child in value:
+            _bound(child, depth + 1, signing=signing)
+            if isinstance(value, dict):
+                if not isinstance(child, str):
+                    raise TypeError("Non-text key")
+                _bound(value[child], depth + 1, signing=signing)
+    elif isinstance(value, str):
+        if len(value) > 131072 or any(0xD800 <= ord(c) <= 0xDFFF for c in value):
+            raise ValueError("Unsupported string")
+    elif isinstance(value, int) and abs(value) > (2**53 - 1):
+        raise ValueError("Unsafe integer rejected")
+    elif isinstance(value, float):
+        if signing:
+            raise TypeError("Floating-point numbers forbidden in signed records")
+        if not math.isfinite(value):
+            raise ValueError("Non-finite observed value rejected")
+    elif value is not None and not isinstance(value, int):
+        raise ValueError("Unknown JSON type")
+
+
 def parse_json_strict(raw: str) -> Any:
     """Parse JSON while rejecting duplicate keys and non-finite numbers without echoing keys/values."""
 
@@ -113,18 +149,30 @@ def parse_json_strict(raw: str) -> Any:
         return val
 
     try:
-        return json.loads(
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError("JSON size exceeded")
+        result = json.loads(
             raw,
             object_pairs_hook=_no_dups,
             parse_constant=_reject_constant,
             parse_float=_finite_float,
         )
+        _bound(result)
+        return result
+    except (RecursionError, OverflowError):
+        raise ValueError("Invalid JSON limits") from None
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON syntax at line {exc.lineno}, column {exc.colno}") from None
 
 
 def load_json_file(path: Path) -> Any:
-    return parse_json_strict(path.read_text(encoding="utf-8"))
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("Regular file required")
+    with path.open("rb") as f:
+        data = f.read(4 * 1024 * 1024 + 1)
+    if len(data) > 4 * 1024 * 1024:
+        raise ValueError("JSON size exceeded")
+    return parse_json_strict(data.decode("utf-8"))
 
 
 def collect_schema_keys(schema: Any) -> set[str]:
@@ -155,7 +203,10 @@ def format_safe_path(parts: Iterable[str | int], known_keys: set[str]) -> str:
     return out
 
 
+@lru_cache(maxsize=16)
 def load_schema_validator(schema_name: str) -> tuple[Draft202012Validator, set[str]]:
+    if schema_name not in SCHEMA_VERSION_TO_FILE.values():
+        raise ValueError("Unsupported schema")
     schema = load_json_file(get_schemas_dir() / schema_name)
     Draft202012Validator.check_schema(schema)
     return Draft202012Validator(schema, format_checker=FormatChecker()), collect_schema_keys(schema)
@@ -192,7 +243,7 @@ def b58decode(data: str) -> bytes:
 
 
 def decode_ed25519_did_key(did: str) -> Ed25519PublicKey:
-    if not did.startswith("did:key:z"):
+    if len(did) != 56 or not did.startswith("did:key:z"):
         raise ValueError("Unsupported DID format; expected Ed25519 did:key")
     decoded = b58decode(did[len("did:key:z") :])
     if len(decoded) != 34 or decoded[:2] != b"\xed\x01":
@@ -201,32 +252,64 @@ def decode_ed25519_did_key(did: str) -> Ed25519PublicKey:
 
 
 def jcs_serialize(obj: Any) -> str:
-    """RFC 8785 JCS serializer with UTF-16 code-unit key sort; forbids floats in v0.1 signed payloads."""
-    if obj is None or isinstance(obj, bool):
-        return json.dumps(obj)
-    if isinstance(obj, int):
-        return str(obj)
-    if isinstance(obj, float):
-        raise TypeError("Floating-point numbers are forbidden in v0.1 signed JCS payloads")
-    if isinstance(obj, str):
-        return json.dumps(obj, ensure_ascii=False)
-    if isinstance(obj, list):
-        return "[" + ",".join(jcs_serialize(item) for item in obj) + "]"
-    if isinstance(obj, dict):
-        items = sorted(obj.items(), key=lambda kv: kv[0].encode("utf-16-be"))
-        return "{" + ",".join(f"{json.dumps(k, ensure_ascii=False)}:{jcs_serialize(v)}" for k, v in items) + "}"
-    raise TypeError(f"Unsupported type for JCS serialization: {type(obj).__name__}")
+    return jcs_bytes(obj).decode("utf-8")
 
 
 def jcs_bytes(obj: Any) -> bytes:
-    return jcs_serialize(obj).encode("utf-8")
+    """M1 signatures use the integer-only subset of RFC 8785."""
+    _bound(obj, signing=True)
+    return rfc8785.dumps(obj)
 
 
-def verify_ed25519_envelope(doc: dict[str, Any], did: str, domain_prefix: str, sig_path: tuple[str, str]) -> str | None:
+def _range(expression: str) -> NpmSpec:
+    if expression == "*":
+        return NpmSpec("*")
+    if len(expression) > 256 or not expression.isascii():
+        raise ValueError("Invalid version range")
+    terms = expression.split(" ")
+    if len(terms) > 8:
+        raise ValueError("Too many comparators")
+    for term in terms:
+        m = re.fullmatch(r"(?:>=|<=|>|<|~|\^)?([0-9][0-9a-zA-Z.-]*)", term)
+        if not m or str(Version(m[1])) != m[1]:
+            raise ValueError("Invalid version comparator")
+    return NpmSpec(expression)
+
+
+def version_matches(version: str, version_range: str) -> bool:
+    try:
+        return _range(version_range).match(Version(version))
+    except (ValueError, TypeError):
+        return False
+
+
+def https_url(value: str) -> bool:
+    try:
+        url = urlsplit(value)
+        return (
+            value.startswith("https://")
+            and bool(url.hostname)
+            and url.username is None
+            and all(c not in value for c in ("#", "?", "\\"))
+            and value.isascii()
+            and all(32 < ord(c) < 127 for c in value)
+            and url.port != 0
+            and "%" not in url.netloc
+        )
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def verify_ed25519_envelope(
+    doc: dict[str, Any], did: str, domain_prefix: str, sig_path: tuple[str, str]
+) -> str | None:
     try:
         pub = decode_ed25519_did_key(did)
         sig_b64 = doc[sig_path[0]][sig_path[1]]
-        sig = base64.urlsafe_b64decode(sig_b64)
+        sig = base64.urlsafe_b64decode(sig_b64 + "==")
+        canonical = base64.urlsafe_b64encode(sig).decode()
+        if len(sig) != 64 or sig_b64 not in (canonical, canonical.rstrip("=")):
+            raise ValueError("Invalid signature encoding")
         unsigned = copy.deepcopy(doc)
         unsigned[sig_path[0]].pop(sig_path[1], None)
         payload = domain_prefix.encode("utf-8") + jcs_bytes(unsigned)
@@ -258,7 +341,7 @@ def check_safe_path(
 ) -> list[str]:
     """Enforce SPEC §3.1 segment-level path safety (never echoes raw path)."""
     errors: list[str] = []
-    if not isinstance(raw, str) or not raw:
+    if not isinstance(raw, str) or not raw or len(raw) > 4096:
         return ["Empty or non-string path"]
     if allow_root_dot and not is_target and raw == ".":
         return []
@@ -280,6 +363,8 @@ def check_safe_path(
         errors.append("Path must be relative (no absolute, tilde, or unallowed variable prefix)")
         return errors
 
+    if "$" in rest or any(c in rest for c in '<>"|?*'):
+        errors.append("Unsupported portable path")
     if is_target and rest in (".", ""):
         errors.append("Target path cannot be workspace root")
 
@@ -290,7 +375,7 @@ def check_safe_path(
         if seg.endswith((".", " ")):
             errors.append("Path segment has trailing dot or space")
             break
-        stem = seg.split(".", 1)[0].casefold()
+        stem = unicodedata.normalize("NFKC", seg.split(".", 1)[0]).rstrip().casefold()
         if stem in WINDOWS_RESERVED_NAMES:
             errors.append("Path segment uses reserved Windows device name")
             break
@@ -303,7 +388,9 @@ def check_safe_path(
 def norm_rel(path: str) -> str:
     if path == ".":
         return ""
-    return "/".join(seg.casefold() for seg in path.strip("/").split("/"))
+    return "/".join(
+        unicodedata.normalize("NFC", seg).casefold() for seg in path.strip("/").split("/")
+    )
 
 
 def path_contains(parent: str, child: str) -> bool:
@@ -312,6 +399,10 @@ def path_contains(parent: str, child: str) -> bool:
     if p == "":
         return True
     return c == p or c.startswith(p + "/")
+
+
+def _contains_exact(parent, child):
+    return parent == "." or child == parent or child.startswith(parent + "/")
 
 
 def path_overlaps(a: str, b: str) -> bool:
@@ -335,17 +426,58 @@ def scan_secrets_and_paths(doc: Any, safe_keys: set[str]) -> list[str]:
                 errors.append(f"Raw secret pattern detected ({label}) at {safe_loc}")
         if PERSONAL_PATH_PATTERN.search(text):
             errors.append(f"Hardcoded personal machine path detected at {safe_loc}")
-        lower_text = text.lower()
-        if lower_text.startswith(("http://", "https://", "ssh://")):
-            parsed = urlsplit(text)
-            if parsed.password is not None or (
-                parsed.username is not None and lower_text.startswith(("http://", "https://"))
-            ):
-                errors.append(f"URL contains forbidden embedded userinfo credentials at {safe_loc}")
+        for match in re.finditer(r"""(?:https?|ssh)://[^\s"'<>]*""", text, re.IGNORECASE):
+            try:
+                parsed = urlsplit(match[0])
+                if not parsed.hostname or parsed.port == 0:
+                    raise ValueError
+                if parsed.password is not None or (
+                    parsed.username is not None and parsed.scheme != "ssh"
+                ):
+                    errors.append(
+                        f"URL contains forbidden embedded userinfo credentials at {safe_loc}"
+                    )
+            except ValueError:
+                errors.append(f"Malformed URL at {safe_loc}")
     return errors
 
 
-def check_semantics(
+def _pins(pins, role):
+    if not isinstance(pins, list) or not pins:
+        return False
+    seen = set()
+    for pin in pins:
+        if not isinstance(pin, dict) or not isinstance(pin.get(role), str) or pin[role] in seen:
+            return False
+        seen.add(pin[role])
+        items = pin.get("allowed_packages")
+        if (
+            not isinstance(items, list)
+            or not items
+            or not all(isinstance(v, str) and v for v in items)
+        ):
+            return False
+    return True
+
+
+def check_semantics(doc, **options):
+    """Fail closed on malformed direct API calls, including pre-schema inputs."""
+    try:
+        _bound(doc)
+        return _semantics(doc, **options)
+    except (
+        KeyError,
+        TypeError,
+        ValueError,
+        OverflowError,
+        IndexError,
+        AttributeError,
+        RecursionError,
+    ):
+        return ValidationResult(errors=["Invalid semantic input"])
+
+
+def _semantics(
     doc: dict[str, Any],
     *,
     known_keys: set[str] | None = None,
@@ -363,6 +495,17 @@ def check_semantics(
     check_time = now_utc if now_utc is not None else datetime.now(UTC)
     sv = doc.get("schema_version")
 
+    for parts, text in iter_strings(doc):
+        if (
+            parts
+            and text != parts[-1]
+            and parts[-1]
+            in {"owner_did", "human_did", "publisher_did", "issuer_did", "holder_did", "did"}
+        ):
+            try:
+                decode_ed25519_did_key(text)
+            except ValueError:
+                res.errors.append("Malformed Ed25519 did:key")
     # 1. Workspace manifest
     if sv == "harmonizer.workspace.v1":
         seen_pub_dids: set[str] = set()
@@ -415,9 +558,13 @@ def check_semantics(
                             f"nested inside more public project ({parent['visibility']})"
                         )
                     if child["visibility"] == "local-only" and parent["git_repo"]:
-                        res.errors.append("Visibility firewall violation: local-only project nested inside Git project")
+                        res.errors.append(
+                            "Visibility firewall violation: local-only project nested inside Git project"
+                        )
                     if parent["visibility"] == "local-only" and child["git_repo"]:
-                        res.errors.append("Visibility firewall violation: Git project nested inside local-only project")
+                        res.errors.append(
+                            "Visibility firewall violation: Git project nested inside local-only project"
+                        )
 
         # Effective source tier (bidirectional overlap across source.path and source.path/<skill>)
         src_by_id: dict[str, dict[str, Any]] = {}
@@ -433,7 +580,10 @@ def check_semantics(
             if src.get("entitlement_receipt_path"):
                 res.errors.extend(check_safe_path(src["entitlement_receipt_path"]))
 
-            candidate_paths = [src["path"], *(f"{src['path']}/{sk}" for sk in src.get("skills", []))]
+            candidate_paths = [
+                src["path"],
+                *(f"{src['path']}/{sk}" for sk in src.get("skills", [])),
+            ]
             src_paths_by_id[sid] = candidate_paths
             overlapping_ranks = [
                 VISIBILITY_RANK[p["visibility"]]
@@ -450,12 +600,15 @@ def check_semantics(
 
         # Effective target audience (bidirectional overlap; non-Git workspace_root fallback if uncovered)
         seen_target_ids: set[str] = set()
+        installed = set()
         for t_idx, target in enumerate(doc.get("agent_targets", [])):
             tid = target["id"]
             if tid in seen_target_ids:
                 res.errors.append("Duplicate agent_target id")
             seen_target_ids.add(tid)
-            res.errors.extend(check_safe_path(target["path"], allow_home_skills=True, is_target=True))
+            res.errors.extend(
+                check_safe_path(target["path"], allow_home_skills=True, is_target=True)
+            )
 
             included_skills = [
                 sk
@@ -463,14 +616,29 @@ def check_semantics(
                 if sid in src_by_id
                 for sk in src_by_id[sid].get("skills", [])
             ]
+            for skill in included_skills:
+                dest = norm_rel(target["path"] + "/" + skill)
+                if dest in installed:
+                    res.errors.append("Conflicting installed skill destinations")
+                installed.add(dest)
             overlapping_ranks: list[int] = []
             if not target["path"].startswith("${HOME}/"):
-                candidate_paths = [target["path"], *(f"{target['path']}/{sk}" for sk in included_skills)]
+                candidate_paths = [
+                    target["path"],
+                    *(f"{target['path']}/{sk}" for sk in included_skills),
+                ]
                 overlapping_ranks = [
                     VISIBILITY_RANK[p["visibility"]]
                     for p in effective_projects
                     if any(path_overlaps(p["path"], q) for q in candidate_paths)
                 ]
+                if overlapping_ranks and not any(
+                    _contains_exact(p["path"], target["path"]) for p in effective_projects
+                ):
+                    if non_git_root_rank is None:
+                        res.errors.append("UNKNOWN uncovered target audience")
+                    else:
+                        overlapping_ranks.append(non_git_root_rank)
                 if not overlapping_ranks:
                     if non_git_root_rank is not None:
                         overlapping_ranks = [non_git_root_rank]
@@ -504,15 +672,39 @@ def check_semantics(
             if mcp["id"] in seen_mcp_ids:
                 res.errors.append("Duplicate mcp_server id")
             seen_mcp_ids.add(mcp["id"])
+            if mcp["transport"] == "streamable_http":
+                ep, resource = mcp["endpoint_url"], mcp["resource_uri"]
+                if (
+                    not https_url(ep)
+                    or not https_url(resource)
+                    or mcp.get("command") is not None
+                    or not (ep == resource or ep.startswith(resource.rstrip("/") + "/"))
+                    or any(seg in {".", ".."} or "%" in seg for seg in urlsplit(ep).path.split("/"))
+                ):
+                    res.errors.append("Invalid MCP transport or unbound resource")
+            elif (
+                mcp.get("endpoint_url") is not None
+                or mcp.get("resource_uri") is not None
+                or mcp.get("required_scopes")
+            ):
+                res.errors.append("stdio cannot declare HTTP resource or scopes")
 
         # Zone containment (bidirectional overlap against BOTH projects AND skill_sources; D1 root containment)
         zone = doc.get("zone", {})
         if zone:
             res.errors.extend(check_safe_path(zone["local_root"], is_target=True))
             cloud_rank = VISIBILITY_RANK[zone["cloud_audience"]]
+            remote = zone.get("remote_target") or ""
+            if zone["storage_adapter"] != "none" and (not remote.strip() or remote.startswith("-")):
+                res.errors.append("Missing cloud mirror destination")
+            if zone["storage_adapter"] == "rclone" and (
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*:[^:\s]+", remote)
+                or check_safe_path(remote.partition(":")[2])
+            ):
+                res.errors.append("Invalid rclone remote path")
             zone_contained_by_project = False
             for p in effective_projects:
-                if path_contains(p["path"], zone["local_root"]):
+                if _contains_exact(p["path"], zone["local_root"]):
                     zone_contained_by_project = True
                 if path_overlaps(p["path"], zone["local_root"]):
                     if p["visibility"] in ("public", "commercial"):
@@ -542,6 +734,8 @@ def check_semantics(
                                 f"Visibility firewall violation: cloud-synced zone local_root overlaps skill_source "
                                 f"stricter than cloud_audience ({zone['cloud_audience']})"
                             )
+                if not zone_contained_by_project and non_git_root_rank is None:
+                    res.errors.append("UNKNOWN cloud Zone root audience")
                 if not zone_contained_by_project and non_git_root_rank is not None:
                     if non_git_root_rank == 0:
                         res.errors.append(
@@ -566,6 +760,8 @@ def check_semantics(
                     pack_audience_rank = max(pack_overlaps)
                 elif non_git_root_rank is not None:
                     pack_audience_rank = non_git_root_rank
+                else:
+                    res.errors.append("UNKNOWN onboarding pack audience")
 
             for sid in zone.get("onboarding_include_sources", []):
                 if sid not in src_by_id:
@@ -585,7 +781,14 @@ def check_semantics(
     # 2. Skill package
     elif sv == "harmonizer.skill_package.v1":
         hashes = doc.get("file_sha256", {})
-        if "harmonizer-package.json" in hashes:
+        try:
+            Version(doc["version"])
+            canonicalize_license_expression(doc["license"]["spdx_id"])
+        except ValueError:
+            res.errors.append("Invalid SemVer or SPDX expression")
+        if len({skill["name"] for skill in doc["skills"]}) != len(doc["skills"]):
+            res.errors.append("Duplicate package skill name")
+        if "harmonizer-package.json" in map(norm_rel, hashes):
             res.errors.append("Manifest harmonizer-package.json cannot list its own SHA-256")
         seen_files: set[str] = set()
         for fpath in hashes:
@@ -599,20 +802,26 @@ def check_semantics(
             res.errors.extend(check_safe_path(md_path))
             parts = md_path.split("/")
             if len(parts) < 2 or parts[-2] != skill["name"]:
-                res.errors.append(f"$.skills[{s_idx}] name does not match parent folder of skill_md_path")
+                res.errors.append(
+                    f"$.skills[{s_idx}] name does not match parent folder of skill_md_path"
+                )
             if md_path not in hashes:
                 res.errors.append(f"Missing file_sha256 entry for $.skills[{s_idx}].skill_md_path")
             for b_idx, script_path in enumerate(skill.get("bundled_scripts", [])):
                 res.errors.extend(check_safe_path(script_path))
                 if script_path not in hashes:
-                    res.errors.append(f"Missing file_sha256 entry for $.skills[{s_idx}].bundled_scripts[{b_idx}]")
+                    res.errors.append(
+                        f"Missing file_sha256 entry for $.skills[{s_idx}].bundled_scripts[{b_idx}]"
+                    )
         prov = doc.get("provenance", {})
         pub_did = prov.get("publisher_did", "")
         pkg_id = doc.get("package_id", "")
-        sig_err = verify_ed25519_envelope(doc, pub_did, prov.get("domain_prefix", ""), ("provenance", "signature"))
+        sig_err = verify_ed25519_envelope(
+            doc, pub_did, prov.get("domain_prefix", ""), ("provenance", "signature")
+        )
         if sig_err:
             res.errors.append(sig_err)
-        if not trusted_publishers:
+        if not _pins(trusted_publishers, "publisher_did"):
             res.errors.append("UNTRUSTED package publisher: no trusted_publishers configured")
         else:
             authorized = any(
@@ -628,10 +837,12 @@ def check_semantics(
         grant = doc.get("grant", {})
         pkg_id = grant.get("package_id", "")
         proof = doc.get("proof", {})
-        sig_err = verify_ed25519_envelope(doc, issuer_did, proof.get("domain_prefix", ""), ("proof", "signature"))
+        sig_err = verify_ed25519_envelope(
+            doc, issuer_did, proof.get("domain_prefix", ""), ("proof", "signature")
+        )
         if sig_err:
             res.errors.append(sig_err)
-        if not trusted_issuers:
+        if not _pins(trusted_issuers, "issuer_did"):
             res.errors.append("UNTRUSTED receipt issuer: no trusted_issuers configured")
         else:
             authorized = any(
@@ -642,12 +853,18 @@ def check_semantics(
                 res.errors.append("UNTRUSTED receipt issuer for $.grant.package_id")
         expires_raw = grant.get("expires_utc")
         issued_raw = grant.get("issued_utc")
+        try:
+            _range(grant["version_range"])
+        except ValueError:
+            res.errors.append("Invalid $.grant.version_range")
+        if parse_iso_utc(issued_raw) > check_time:
+            res.errors.append("Future receipt issue date")
         if expires_raw is not None:
             try:
                 exp_dt = parse_iso_utc(expires_raw)
                 if issued_raw and exp_dt <= parse_iso_utc(issued_raw):
                     res.errors.append("Receipt expires_utc must be later than issued_utc")
-                if exp_dt < check_time:
+                if exp_dt <= check_time:
                     res.errors.append("Entitlement receipt has expired")
             except ValueError:
                 res.errors.append("Invalid receipt timestamp format")
@@ -667,23 +884,51 @@ def check_semantics(
         if doc.get("git_worktree"):
             res.errors.extend(check_safe_path(doc["git_worktree"]))
 
+        for fpath in doc.get("shared_singletons", []):
+            res.errors.extend(check_safe_path(fpath, is_target=True))
+            if norm_rel(fpath) in seen_owned:
+                res.errors.append("Singleton ownership conflict")
+            seen_owned.add(norm_rel(fpath))
         rc = doc.get("review_contract")
         if rc:
+            if rc["human_final_clearance"]["assurance_mode"] != "cooperative_local_record":
+                res.errors.append("Unsupported human assurance mode")
+            if doc.get("result_commit") and not re.fullmatch(
+                r"[0-9a-f]{40}|[0-9a-f]{64}", doc["result_commit"]
+            ):
+                res.errors.append("Full result commit required")
             contributors = {c.strip().casefold() for c in rc["contributors"]}
             if doc["owner_seat"].strip().casefold() not in contributors:
                 res.errors.append("owner_seat must appear in review_contract.contributors")
-            if doc.get("result_commit") and doc["result_commit"].strip() != rc["target_revision"].strip():
+            if (
+                doc.get("result_commit")
+                and doc["result_commit"].strip() != rc["target_revision"].strip()
+            ):
                 res.errors.append("result_commit does not match review_contract.target_revision")
 
             crit_map: dict[str, dict[str, Any]] = {}
             for c_idx, c in enumerate(rc["criteria"]):
                 if c["id"] in crit_map:
-                    res.errors.append(f"Duplicate criterion id at $.review_contract.criteria[{c_idx}]")
+                    res.errors.append(
+                        f"Duplicate criterion id at $.review_contract.criteria[{c_idx}]"
+                    )
                 for bound_key in ("min", "max"):
-                    if bound_key in c and (isinstance(c[bound_key], bool) or not math.isfinite(c[bound_key])):
-                        res.errors.append(f"Non-finite {bound_key} bound at $.review_contract.criteria[{c_idx}]")
-                if "min" in c and "max" in c and math.isfinite(c["min"]) and math.isfinite(c["max"]) and c["min"] > c["max"]:
-                    res.errors.append(f"Criterion at $.review_contract.criteria[{c_idx}] has min > max")
+                    if bound_key in c and (
+                        isinstance(c[bound_key], bool) or not math.isfinite(c[bound_key])
+                    ):
+                        res.errors.append(
+                            f"Non-finite {bound_key} bound at $.review_contract.criteria[{c_idx}]"
+                        )
+                if (
+                    "min" in c
+                    and "max" in c
+                    and math.isfinite(c["min"])
+                    and math.isfinite(c["max"])
+                    and c["min"] > c["max"]
+                ):
+                    res.errors.append(
+                        f"Criterion at $.review_contract.criteria[{c_idx}] has min > max"
+                    )
                 crit_map[c["id"]] = c
 
             rec = rc.get("record")
@@ -700,7 +945,9 @@ def check_semantics(
                     c = crit_map.get(r["id"], {})
                     obs = r.get("observed")
                     if obs is not None and (isinstance(obs, bool) or not math.isfinite(obs)):
-                        res.errors.append(f"Non-finite observed value at $.review_contract.record.results[{r_idx}]")
+                        res.errors.append(
+                            f"Non-finite observed value at $.review_contract.record.results[{r_idx}]"
+                        )
                         continue
                     has_bounds = "min" in c or "max" in c
                     if has_bounds:
@@ -723,14 +970,28 @@ def check_semantics(
                     and rec["reviewed_revision"].strip() == rc["target_revision"].strip()
                 )
                 all_met = all(r["outcome"] == "met" for r in rec["results"])
+                if (
+                    any(r["outcome"] == "not_met" for r in rec["results"])
+                    and rec["disposition"] != "REJECTED"
+                ):
+                    res.errors.append("A failed criterion requires REJECTED")
                 if rec["disposition"] == "READY_FOR_HUMAN":
                     if not eligible:
-                        res.errors.append("Non-self-clearance violation: ineligible reviewer claimed READY_FOR_HUMAN")
+                        res.errors.append(
+                            "Non-self-clearance violation: ineligible reviewer claimed READY_FOR_HUMAN"
+                        )
                     if not all_met:
-                        res.errors.append("READY_FOR_HUMAN claimed despite unmet or unknown criterion")
+                        res.errors.append(
+                            "READY_FOR_HUMAN claimed despite unmet or unknown criterion"
+                        )
 
     # 5. Human identity boundary
     elif sv == "harmonizer.identity.v1":
+        for method in doc.get("auth_methods", []):
+            if method["kind"] == "oidc_provider" and (
+                not https_url(method.get("issuer_url") or "") or not method.get("client_id")
+            ):
+                res.errors.append("Invalid OpenID issuer or client binding")
         seat_hosting: dict[str, str] = {}
         for seat in doc.get("seats", []):
             sid = seat["id"]
@@ -747,7 +1008,10 @@ def check_semantics(
                     res.errors.append(
                         f"$.profile_boundaries.{key}.authorized_seats[{s_idx}] references unregistered seat"
                     )
-                elif ref.get("model_exposure") == "local_model_only" and seat_hosting[seat_id] != "local":
+                elif (
+                    ref.get("model_exposure") == "local_model_only"
+                    and seat_hosting[seat_id] != "local"
+                ):
                     res.errors.append(
                         f"Model exposure violation: hosted seat at $.profile_boundaries.{key}.authorized_seats[{s_idx}] "
                         "on local_model_only profile"
@@ -811,17 +1075,23 @@ def check_semantics(
                 unconfirmed_patterns += 1
             for e_idx, ev in enumerate(pat.get("evidence", [])):
                 if ev["source_id"] not in source_ids:
-                    res.errors.append(f"Dangling evidence source_id at $.patterns[{p_idx}].evidence[{e_idx}]")
+                    res.errors.append(
+                        f"Dangling evidence source_id at $.patterns[{p_idx}].evidence[{e_idx}]"
+                    )
         if doc.get("profile_status") == "confirmed":
             if confirmed_patterns == 0:
-                res.errors.append("profile_status confirmed requires at least one confirmed pattern")
+                res.errors.append(
+                    "profile_status confirmed requires at least one confirmed pattern"
+                )
             if unconfirmed_patterns > 0:
                 res.errors.append("profile_status confirmed forbids pending or rejected patterns")
 
     return res
 
 
-def check_identity_profile_consistency(identity_doc: dict[str, Any], profile_doc: dict[str, Any]) -> ValidationResult:
+def check_identity_profile_consistency(
+    identity_doc: dict[str, Any], profile_doc: dict[str, Any]
+) -> ValidationResult:
     """Enforce strictest-wins model_exposure consistency between human-identity-boundary.v1 and profile files."""
     res = ValidationResult()
     sv = profile_doc.get("schema_version")
@@ -832,10 +1102,16 @@ def check_identity_profile_consistency(identity_doc: dict[str, Any], profile_doc
         if sv == "harmonizer.cognition_profile.v1"
         else None
     )
-    if key is None:
-        return res
+    if key is None or identity_doc.get("schema_version") != "harmonizer.identity.v1":
+        return ValidationResult(errors=["Expected identity and profile pair"])
     seat_hosting = {s["id"]: s["hosting"] for s in identity_doc.get("seats", [])}
     boundary = identity_doc.get("profile_boundaries", {}).get(key, {})
+    if not boundary or not boundary.get("path"):
+        res.errors.append("Missing profile boundary")
+    if not set(profile_doc.get("authorized_readers", [])) <= set(
+        boundary.get("authorized_seats", [])
+    ):
+        res.errors.append("Profile reader outside identity boundary")
     effective_exposure = (
         "local_model_only"
         if boundary.get("model_exposure") == "local_model_only"
@@ -862,12 +1138,21 @@ def validate_document(
 ) -> ValidationResult:
     """Validate schema (zero-echo) + secret scan; stop before semantics if schema errors exist (D2)."""
     res = ValidationResult()
+    try:
+        _bound(doc)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return ValidationResult(errors=["Non-finite observed value or document limits exceeded"])
     resolved_schema = schema_name or detect_schema_name(doc)
-    if resolved_schema is None:
+    if resolved_schema not in SCHEMA_VERSION_TO_FILE.values():
         res.errors.append("Unknown or missing schema_version; pass --schema explicitly")
         res.errors.extend(scan_secrets_and_paths(doc, set()))
         return res
 
+    if isinstance(doc, dict) and any(
+        isinstance(doc.get(k), list) and len(doc[k]) > 256
+        for k in ("projects", "agent_targets", "skill_sources", "mcp_servers")
+    ):
+        return ValidationResult(errors=["Manifest entry limit exceeded"])
     v, known_keys = load_schema_validator(resolved_schema)
     schema_errors = [
         f"Schema violation at {format_safe_path(e.absolute_path, known_keys)} (rule: {e.validator})"

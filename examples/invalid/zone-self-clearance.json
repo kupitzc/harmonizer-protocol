@@ -11,8 +11,8 @@
   "repo_id": "open-core",
   "git_branch": "feat/schema-spec",
   "git_worktree": "projects/open-core__wt_builder-a_schema",
-  "base_commit": "a1b2c3d",
-  "result_commit": "f4e5d6c",
+  "base_commit": "a1b2c3d000000000000000000000000000000000",
+  "result_commit": "f4e5d6c000000000000000000000000000000000",
   "owned_files": [
     "open-core/SPEC.md",
     "open-core/schemas/workspace-manifest.v1.schema.json"
@@ -21,7 +21,7 @@
     "the_zone/BOARD.md"
   ],
   "review_contract": {
-    "target_revision": "f4e5d6c",
+    "target_revision": "f4e5d6c000000000000000000000000000000000",
     "contributors": [
       "builder-a"
     ],
@@ -36,7 +36,7 @@
       }
     ],
     "record": {
-      "reviewed_revision": "f4e5d6c",
+      "reviewed_revision": "f4e5d6c000000000000000000000000000000000",
       "reviewer": "builder-a",
       "reviewer_started_by": "human-lead",
       "saw_other_verdicts": false,

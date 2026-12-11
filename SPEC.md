@@ -1,25 +1,33 @@
-# Harmonizer Protocol Specification (`v0.1-rfc` · R04)
+# Harmonizer Protocol Specification (`v0.1-rfc` · Milestone 1)
 
-**Status:** Working Draft (Milestone 0 — R04 Gate 0 Repair)  
-**License:** Apache-2.0  
+**Status**  Working draft, M1 inspection profile `0.1.0a5.post1`
+
+**License**  Apache-2.0
+
 **Normative Language:** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in BCP 14 (RFC 2119 and RFC 8174) when, and only when, they appear in all capitals.
 
 ---
+
+## How to read this draft
+
+This is a project working draft. The reference implementation ships one command, `hzm check`. It compares declarations and, in workspace mode, selected local evidence. The proposed rectifier, provider integrations, lock coordinator, signing service and cloud mirroring remain design requirements for future components. M1 does not control a process, log in, acquire a lock, launch a server, authorize a release or synchronize content. The numbered components below are internal to this protocol.
+
+A result applies only to its requested scope. `--skip-disk` reads the named documents and leaves workspace evidence unchecked. A workspace check requires an accessible root. An error gives FAIL (exit 1), incomplete evidence without an error gives UNKNOWN (3) and satisfaction of the selected checks gives PASS (0). Invalid CLI usage exits 2. In every case `release_authorized` is false when a report is produced. [Local evidence and migration](docs/DISK.md) defines the supported trust, Git and filesystem profile. M1 keeps the seven existing schema identifiers and tightens some draft constraints. Pin a revision when checking historical evidence.
 
 ## 1. Purpose, Scope, and Relationship to Existing Standards
 
 Harmonizer Protocol defines a **user-owned, local-first, platform-agnostic control plane** for coordinating AI agents, skills, tools, repositories, storage, human profiles, and software entitlements across competing AI providers and storefronts.
 
 ### 1.1 Design Principles
-1. **Wrap, Never Fork:** Harmonizer Protocol layers cleanly over existing open standards:
+1. **Relationships to existing formats and protocols**
    - **Skill packaging:** Agent Skills (`SKILL.md`, `agentskills.io` — lowercase alphanumeric hyphenated names `^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$` matching their parent directory, supporting arbitrary roots and nested scripts).
-   - **Tool connectivity & authorization:** Model Context Protocol (`MCP`) and the MCP Authorization Specification for HTTP transports (OAuth 2.1, `S256` PKCE, RFC 8707 Resource Indicators without URI fragments, RFC 9728 Protected Resource Metadata). Local `stdio` MCP servers inherit environment credentials supplied by the host OS/launcher and do not use MCP OAuth 2.1.
-   - **Version control:** Git (HTTPS and standard SSH remotes such as `git@host:org/repo.git`, `git worktree`, and native pre-push hooks).
+   - **Tool connectivity and authorization**. M1 checks MCP configuration metadata. Its conservative HTTP profile requires HTTPS and the exact endpoint or a same-origin segment ancestor for the resource indicator. Credentials, path escapes, query strings, fragments and a simultaneous stdio command are rejected. Stdio entries omit HTTP metadata and scopes. Any future HTTP client needs a separately tested [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) implementation, including the applicable OAuth 2.1 draft profile, PKCE, RFC 8707 and RFC 9728.
+   - **Version control**. Inspect repository-local Git metadata with Dulwich, including HTTPS and standard SSH remotes such as `git@host:org/repo.git`. The checker never invokes Git or installs hooks.
    - **Cryptography:** Ed25519 signatures (RFC 8032), `did:key` Ed25519 public keys (`z6Mk...`), SHA-256 digests, and RFC 8785 JSON Canonicalization Scheme (JCS).
-   - **Cloud storage transport:** Pluggable CLI/storage backends (`none`, `rclone`, `gdrive-cli`, `custom`) used as **read-only mirrors** for remote/web seats, never as distributed lock servers.
+   - **Cloud storage metadata**. A remote transport requires an explicit destination. The `rclone` profile requires a named remote and a safe relative subpath. A future mirror is a read-only snapshot for remote seats.
 2. **Human Final Clearance & Honest Trust Boundaries:** Final clearance for preparing or executing any **public-facing, published, or commercial/selling operation** `MUST` belong to the human lead. In `v0.1`, local JSON mission/review records and OS-keyring credentials on a shared single-user workstation are **cooperative integrity records**, not cryptographic isolation against a local agent running as the same OS user (see [`SECURITY.md`](SECURITY.md)). Hardware-present cryptographic clearance (passkey tap / YubiKey) and OS-user/container sandboxing are required for true adversarial isolation.
-3. **Fail-Closed Path-Derived Privacy Firewalls:** Visibility derives from the actual filesystem containment hierarchy first; explicit labels may only **tighten** visibility, never loosen it.
-4. **Honest Cryptography (No Fake DRM):** Plain-text `SKILL.md` instructions cannot be DRM-protected against a holder who can read them. Harmonizer uses cryptography for **tamper-evident provenance**, **portable offline entitlement proof**, and **automated leak prevention** — never phone-home DRM. Offline seat limits are explicitly honor-system compliance metadata.
+3. **Path-derived visibility**. Explicit labels may only tighten the rules that apply to the declared hierarchy. Disk inspection checks additional evidence under a stable filesystem assumption. Enforce real access with separate host permissions.
+4. **Honest Cryptography (No Fake DRM):** Plain-text `SKILL.md` instructions cannot be DRM-protected against a holder who can read them. Harmonizer uses cryptography for **tamper-evident provenance**, **offline grant checks** and **local diagnostics of unsafe routes**. Offline seat limits are explicitly honor-system compliance metadata.
 
 ### 1.2 Explicit Non-Goals (`v0.1-rfc`)
 - No DRM or copy-prevention on cleartext Markdown skill files.
@@ -45,7 +53,7 @@ Let $\text{rank}(\text{local-only}) = 0 < \text{rank}(\text{private}) = 1 < \tex
 
 Define **path overlap** between normalized relative paths $a$ and $b$ bidirectionally:
 $$\text{overlaps}(a, b) \iff \text{contains}(a, b) \lor \text{contains}(b, a).$$
-(Checking containment in both directions ensures neither putting a source/target *inside* a project nor placing a source/target at a *parent* directory covering a stricter/more public project can bypass the firewall.)
+Restrictive overlap checks normalize Unicode to NFC and apply case folding per segment. An exemption from a fallback policy requires a containing path with exact spelling.
 
 For any workspace manifest:
 1. **Effective Source Tier (`eff_source`):** For a skill source $s$, evaluate every path $q \in \{s.\text{path}\} \cup \{s.\text{path}/\text{skill} : \text{skill} \in s.\text{skills}\}$. Let $P_{\text{src}}$ be the set of all projects $p$ where $\text{overlaps}(p.\text{path}, q)$ for any such $q$. Then:
@@ -54,28 +62,26 @@ For any workspace manifest:
 2. **Workspace Root Fallback (`workspace_root`) & Effective Target Audience (`eff_audience`):**
    - A manifest `MAY` declare `workspace_root: { git_repo, default_visibility }` describing the workspace root folder (`.`):
      - When `workspace_root.git_repo == true`, the workspace root IS a real Git repository and is evaluated as a declared Git project at `.` (full strict nesting, Git/`local-only` quarantine, and source/target overlap rules apply).
-     - When `workspace_root.git_repo == false` (an ordinary non-Git directory holding mixed `public`, `private`, and `local-only` projects plus root-level agent skill folders such as `.claude/skills`), `workspace_root.default_visibility` covers **only** paths that **no declared project overlaps** and `MUST NOT` count as an enclosing parent for project nesting, Git quarantine, or skill-source overlap.
-   - For a sync target $t$ (when $t.\text{path}$ is not an allowlisted `${HOME}/...` skill directory), evaluate every path $q \in \{t.\text{path}\} \cup \{t.\text{path}/\text{skill} : \text{skill} \in \text{included skills}\}$. Let $P_{\text{tgt}}$ be the set of all declared projects $p$ (including `workspace_root` when `git_repo == true`) where $\text{overlaps}(p.\text{path}, q)$.
-     - If $P_{\text{tgt}}$ is non-empty:
-       $$\text{rank}(\text{eff\_audience}) = \max\big(\{\text{rank}(t.\text{audience})\} \cup \{\text{rank}(p.\text{visibility}) : p \in P_{\text{tgt}}\}\big).$$
-     - Else if `workspace_root` is declared with `git_repo == false`:
-       $$\text{rank}(\text{eff\_audience}) = \max\big(\text{rank}(t.\text{audience}),\; \text{rank}(\text{workspace\_root.default\_visibility})\big).$$
-     - Else (no declared project overlaps and no `workspace_root` is declared): the target audience is **UNVERIFIED / `UNKNOWN`** and validation `MUST` fail (never pass silently).
+     - A non-Git root supplies a fallback audience. It does not act as a project for nesting or Git quarantine.
+   - For a workspace target, take the maximum rank of its declared audience and every project overlapping the target or any of its included skill directories. If no project fully contains the target, include the non-Git root default in that maximum. A project nested inside the target cannot waive protection over the remaining paths. A target with no containing project and no root default fails declaration validation.
+   - An allow-listed `${HOME}` path uses its declared audience in static checks. Disk inspection needs an explicit `--home-root` to inspect that destination. An absent home root leaves the affected check UNKNOWN.
      - Mislabeling a target overlapping a `public` repo as `audience: "private"` `MUST NOT` bypass the firewall.
 3. **Copy Rule:** Copying `source` to `target` is **REJECTED** whenever:
    $$\text{rank}(\text{eff\_source}) < \text{rank}(\text{eff\_audience}).$$
-4. **Project Nesting, Disk Ground-Truth & Zone Containment:**
+4. **Project nesting, disk evidence and Zone containment**
    - **No stricter-inside-looser nesting:** For any two distinct projects $p_{\text{parent}}$ and $p_{\text{child}}$ (including `workspace_root` only when `git_repo == true`) where $\text{contains}(p_{\text{parent}}.\text{path}, p_{\text{child}}.\text{path})$: if $\text{rank}(p_{\text{child}}.\text{visibility}) < \text{rank}(p_{\text{parent}}.\text{visibility})$, validation `MUST` fail.
    - **Strict `local-only` Git quarantine:** No `local-only` project `MAY` overlap any Git-backed project (`git_repo == true`) in **either** direction (neither `local-only` inside a Git project nor a Git project inside a `local-only` project).
    - **Real Disk Inspection (`hzm check`):** A live runtime implementing `hzm check` `MUST` inspect the filesystem for actual `.git` directories and configured Git remotes rather than blindly trusting a manifest's `git_repo: false` declaration (including verifying that a non-Git `workspace_root` truly has no `.git` directory).
+   - Disk inspection checks Git ancestry above the workspace for local-only projects and sources. An uncovered source with a higher rank under a local-only fallback requires a containing project. The supported local Git layouts and the handling of unknown metadata appear in [the inspection profile](docs/DISK.md#filesystem-and-git).
    - **Zone Local Root (`zone.local_root`):** Evaluate bidirectional overlap against **both** all declared projects $P_{\text{zone}}$ **and** all declared skill sources $S_{\text{zone}}$ (checking each source's `path` and `path/<skill>`):
      - `zone.local_root` `MUST NOT` overlap any `public` or `commercial` project.
-     - Whenever `zone.storage_adapter != "none"`:
+     - Whenever `zone.storage_adapter != "none"`, the Zone needs a fully containing project or a non-Git root default. The following conditions apply.
        - `zone.local_root` `MUST NOT` overlap any `local-only` project OR any skill source with $\text{rank}(\text{eff\_source}) = 0$ (`local-only`).
        - For every $p \in P_{\text{zone}}$, $\text{rank}(p.\text{visibility}) \ge \text{rank}(\text{zone.cloud\_audience})$ `MUST` hold.
        - For every $s \in S_{\text{zone}}$, $\text{rank}(\text{eff\_source}(s)) \ge \text{rank}(\text{zone.cloud\_audience})$ `MUST` hold.
        - Unless a declared project **fully contains** `zone.local_root` ($\exists p \in P_{\text{zone}}$ such that $\text{contains}(p.\text{path}, \text{zone.local\_root})$), whenever `workspace_root` is declared with `git_repo == false`, `workspace_root.default_visibility` `MUST NOT` be `local-only` and `MUST` satisfy $\text{rank}(\text{default\_visibility}) \ge \text{rank}(\text{zone.cloud\_audience})$. (A project or skill source merely nested *inside* `zone.local_root` does not disable the workspace root's protection over the Zone's remaining files.)
    - **Zone Onboarding Pack (`zone.onboarding_pack_path`):** `zone.onboarding_include_sources` `MUST` be an explicit **allow-list**. Whenever `zone.storage_adapter != "none"`, every included source `MUST` satisfy $\text{rank}(\text{eff\_source}) \ge \text{rank}(\text{zone.cloud\_audience})$. Whenever `zone.onboarding_pack_path` is non-null, it `MUST` pass all writable target-path safety rules (§3.1) AND its path-derived effective audience across overlapping projects (falling back to non-Git `workspace_root.default_visibility` when no project overlaps) `MUST` satisfy $\text{rank}(\text{eff\_source}) \ge \text{rank}(\text{eff\_pack\_audience})$ for every source in `onboarding_include_sources`.
+   - A non-null onboarding path needs a known audience. During inspection its containing-project requirement follows the target rule above. A target overlapping the Zone inherits the applicable mirror and redistribution restrictions.
    - No implicit "Sanitization Transform" bypass exists in `v0.1`. Any sanitization step produces a separate, newly validated source artifact with its own explicit manifest entry.
 
 ---
@@ -85,7 +91,7 @@ For any workspace manifest:
 Schema: [`schemas/workspace-manifest.v1.schema.json`](schemas/workspace-manifest.v1.schema.json) (`schema_version: "harmonizer.workspace.v1"`).
 
 ### 3.1 Path Canonicalization, Symlink Safety & Execution Boundaries
-Every path in a manifest `MUST` be validated **both** structurally and via **canonicalize-then-contain at time of use** (resolving symlinks and OS-specific aliases such as Windows 8.3 short names like `OPEN-C~1` before checking workspace containment):
+Every path in a manifest `MUST` be validated **both** structurally and via **canonicalize-then-contain at time of use** under a stable filesystem. The M1 checker rejects link components and reparse points in inspected paths. It does not certify every platform alias or race. Future writers must revalidate at time of use.
 - Reject any ASCII control character (`0x00`–`0x1F`, `0x7F`), newline (`\r`, `\n`), colon (`:`), backslash (`\`), `..` segment, trailing dots or spaces on any path segment, or Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without extensions).
 - **Writable Target-Path Rules:** Apply to **every** path that a tool writes (`agent_targets[].path`, `zone.local_root`, and `zone.onboarding_pack_path`): reject `.git` or `.ssh` anywhere in the path, and reject writing directly to the workspace root (`.`). (`projects[].path` `MAY` be `"."` when the workspace root itself is a single Git repository.)
 - `${HOME}/...` target paths `MUST` be confined strictly to recognized agent skill directories: `${HOME}/.claude/skills`, `${HOME}/.agents/skills`, `${HOME}/.codex/skills`, `${HOME}/.cursor/skills`, or `${HOME}/.gemini/skills` (and subdirectories beneath them).
@@ -115,11 +121,14 @@ Schema: [`schemas/skill-package.v1.schema.json`](schemas/skill-package.v1.schema
   5. Sign/verify those exact bytes using Ed25519 with the 32-byte public key decoded from `provenance.publisher_did` (`did:key:z6Mk...`, multicodec prefix `0xed01` + base58btc).
 - **Rollback Protection:** Implementations tracking installed versions `SHOULD` reject downgrading to a lower SemVer `version` or an earlier `signed_utc` from the same `publisher_did` unless explicitly forced by the human.
 
+A signed source needs an independently provisioned detached policy for a full workspace PASS. Without the detached policy the trust stage is UNKNOWN, even if the declared signer lists authorize valid signatures. A mismatched policy or failed signature is an error. Each package pin binds the source ID to its package ID, version, publisher and SHA-256 of the complete raw signed manifest. Validate the requested skill names against the signed inventory and reject broader source labels, missing mandatory files, unlisted files and normalized collisions. The signed license controls whether a commercial receipt is required. A declared receipt on an unsigned source fails. See [owner policy](docs/DISK.md#independent-policy-for-signed-sources).
+
 ### 4.2 Portable Offline Entitlement Receipt
 Schema: [`schemas/entitlement-receipt.v1.schema.json`](schemas/entitlement-receipt.v1.schema.json) (`schema_version: "harmonizer.entitlement.v1"`).
 
 - **Local Trusted-Issuer Pinning (Fail-Closed `UNTRUSTED`, Zero Network Calls):** Verification is 100% offline. Both `issuer.did` and `holder_did` `MUST` be Ed25519 `did:key` (`z6Mk...`) identifiers in `v0.1` (`did:web` is excluded from `v0.1` to preserve offline determinism). A workspace manifest's `trusted_issuers` list maps each authorized `issuer_did` to the exact `allowed_packages` it is permitted to license. Verification `MUST` fail closed with **`UNTRUSTED`** whenever no `trusted_issuers` list is provided or `issuer.did` is not authorized for `grant.package_id`.
-- **Expiry & Version-Range Enforcement:** `grant.version_range` `MUST` be a valid SemVer range expression (`*`, `1.2.3`, `^1.0.0`, `>=1.0.0 <2.0.0`). If `grant.expires_utc` is non-null, `expires_utc` `MUST` be strictly later than `issued_utc`, and verification `MUST` reject any receipt whose `expires_utc` is earlier than the current verification timestamp (`now_utc`).
+- **Authorization and time**. Bind the receipt holder to the workspace owner, the grant to the signed package ID, and the installed version to the granted range. Require `issued_utc <= now_utc` and either no expiry or `now_utc < expires_utc`. The stricter package and receipt redistribution limit applies. A personal commercial grant forbids redistribution through shared or Git-backed routes. A verified document alone cannot establish current possession or authority to publish.
+- **Versions**. Package versions follow SemVer 2.0. Ranges use a restricted npm comparator set, evaluated by python-semanticversion. Accept a lone `*` or up to eight full versions separated by one ASCII space with optional `^`, `~`, `>`, `>=`, `<` or `<=` prefixes. For example, `>=1.0.0 <2.0.0`. Limit the range to 64 characters and exclude commas, OR, abbreviated versions and comparator build metadata. Semantic validation supplements the schema length checks for both ranges and SPDX expressions.
 - **Exact Signed Bytes (Domain-Separated RFC 8785 JCS):**
   1. Parse JSON with **strict duplicate-key rejection** and **strict rejection of `NaN` / `Infinity` / `-Infinity` / floats**.
   2. Deep-copy the receipt and remove `proof.signature`.
@@ -161,6 +170,8 @@ Harmonizer Protocol standardizes two vendor-neutral JSON Schemas so humans own t
 
 Schema: [`schemas/zone-mission-lock.v1.schema.json`](schemas/zone-mission-lock.v1.schema.json) (`schema_version: "harmonizer.zone_mission.v1"`).
 
+M1 checks supplied lock documents. It detects duplicate mission IDs and colliding normalized claims among locks supplied together, without acquiring or verifying live locks. Use full 40- or 64-character lowercase hexadecimal Git object IDs for non-null `base_commit` and `result_commit`. Resolve prior abbreviated IDs from the original repository. The examples use synthetic IDs. A failed criterion requires REJECTED and M1 accepts only cooperative clearance records.
+
 ### 6.1 Operating Modes & Single-Coordinator Locking
 - **Three Modes:** `fast_solo` (zero Zone ceremony; report `"tested"`), `audit_prep` (bounded Zone packet + required independent review), and `campaign_multi_agent` (multi-seat Builder / Auditor / Third-Man coordination).
 - **Single Local Lock Coordinator:** Atomic locks exist **strictly on one local coordinator host** (using an atomic OS lock on the local Zone registry). Cloud mirrors of The Zone (Google Drive, Dropbox, OneDrive via `rclone` or native CLI) are **read-only snapshots** for remote/web seats and `MUST NOT` be treated as distributed lock servers.
@@ -180,11 +191,13 @@ Schema: [`schemas/zone-mission-lock.v1.schema.json`](schemas/zone-mission-lock.v
 
 ## 7. Mandatory Conformance & Companion Semantic Checks
 
-Conformant Harmonizer validators `MUST` execute **all** of the following checks in addition to Draft 2020-12 JSON Schema validation **with format assertion enabled** (never annotation-only), **strict duplicate-key rejection**, and **strict rejection of non-finite JSON numbers (`NaN`, `Infinity`, `-Infinity`)** at parse time:
+Conformant Harmonizer validators `MUST` execute all applicable checks for the supplied document types and scope in addition to Draft 2020-12 JSON Schema validation **with format assertion enabled** (never annotation-only), **strict duplicate-key rejection**, and **strict rejection of non-finite JSON numbers (`NaN`, `Infinity`, `-Infinity`)** at parse time:
 
-1. **Defense-in-Depth Secret & Machine-Path Checks (Zero-Echo Errors & No Crash Leaks):** Scan all strings and object keys (including URLs for `user:pass@` userinfo and MCP `command` arrays) for common secret prefixes (`sk-`, `sk-ant-`, `sk-proj-`, `ghp_`, `gho_`, `github_pat_`, `glpat-`, `xoxb-`, `AKIA`, `AIza`, PEM private-key blocks, Bearer tokens) and hardcoded personal machine paths (case-insensitive `c:\users\`, `/Users/`, `/home/`). **Zero-Echo Invariant:** ALL parse, JSON Schema, secret, and semantic error messages `MUST` report schema-declared field paths and rule names only — masking any non-schema key (such as map keys in `file_sha256`, unknown keys, or duplicate keys) and `MUST NEVER` echo raw user-supplied values. Validators `MUST` stop before running semantic checks whenever JSON Schema validation fails (after still completing the zero-echo secret/path scan) and `MUST NEVER` surface raw exception tracebacks or `KeyError` values containing user input.
-2. **Strict Path Safety:** Enforce §3.1 segment rules across all path fields, apply writable target-path rules (no `.git`, `.ssh`, or `.`) to `agent_targets[].path`, `zone.local_root`, and `zone.onboarding_pack_path`, and confine `${HOME}` targets to allowlisted agent skill directories. Reject duplicate IDs across `projects`, `skill_sources`, `agent_targets`, `mcp_servers`, `trusted_publishers`, and `trusted_issuers`.
-3. **Bidirectional Path-Derived Visibility Firewall:** Enforce §2.1 across projects, skill sources (including `source.path/<skill>`), targets (including `target.path/<skill>`), `zone.local_root`, and `zone.onboarding_pack_path`. Reject undeclared workspace targets (`UNKNOWN`), upward source relabeling, stricter-inside-looser project nesting, any Git/`local-only` overlap in either direction, any `local-only` overlap with a cloud-synced Zone, and any `rank(eff_source) < rank(eff_audience)`.
+The bundled JSON reader bounds files at 4 MiB, depth at 48, collection size at 4,096, strings at 131,072 characters, and each workspace project, target, skill-source and MCP server list at 256 entries. Reject isolated surrogates and integers outside ±(2^53−1). Signed records forbid floats and use RFC 8785 via rfc8785, with canonical padded or unpadded base64url signatures. Companion relationships can only be checked for the files actually supplied.
+
+1. **Defense-in-Depth Secret & Machine-Path Checks (Zero-Echo Errors & No Crash Leaks):** Heuristically scan strings and object keys (including URLs for `user:pass@` userinfo and MCP `command` arrays) for common secret prefixes (`sk-`, `sk-ant-`, `sk-proj-`, `ghp_`, `gho_`, `github_pat_`, `glpat-`, `xoxb-`, `AKIA`, `AIza`, PEM private-key blocks, Bearer tokens) and hardcoded personal machine paths (case-insensitive `c:\users\`, `/Users/`, `/home/`). **Zero-Echo Invariant:** ALL parse, JSON Schema, secret, and semantic error messages `MUST` report schema-declared field paths and rule names only — masking any non-schema key (such as map keys in `file_sha256`, unknown keys, or duplicate keys) and `MUST NEVER` echo raw user-supplied values. Validators `MUST` stop before running semantic checks whenever JSON Schema validation fails (after still completing the zero-echo secret/path scan) and `MUST NEVER` surface raw exception tracebacks or `KeyError` values containing user input.
+2. **Strict Path Safety:** Enforce §3.1 segment rules across all path fields, apply writable target-path rules (no `.git`, `.ssh`, or `.`) to `agent_targets[].path`, `zone.local_root`, and `zone.onboarding_pack_path`, and confine `${HOME}` targets to allowlisted agent skill directories. Reject duplicate IDs within each of `projects`, `skill_sources`, `agent_targets`, `mcp_servers`, `trusted_publishers`, and `trusted_issuers`.
+3. **Bidirectional Path-Derived Visibility Firewall:** Enforce §2.1 across projects, skill sources (including `source.path/<skill>`), targets (including `target.path/<skill>`), `zone.local_root`, and `zone.onboarding_pack_path`. Reject workspace targets with undeclared audiences, upward source relabeling, stricter-inside-looser project nesting, any Git/`local-only` overlap in either direction, any `local-only` overlap with a cloud-synced Zone, and any `rank(eff_source) < rank(eff_audience)`.
 4. **Package & Receipt Cryptography (§4):** Fail closed with **`UNTRUSTED`** whenever `trusted_publishers` (for `skill-package.v1`) or `trusted_issuers` (for `entitlement-receipt.v1`) is omitted or does not authorize the signer for `package_id`. Reject case-colliding `file_sha256` keys and `harmonizer-package.json` self-hashing; verify every `skills[].skill_md_path` and `bundled_scripts[]` entry appears in `file_sha256`; verify skill names match their directory basename; enforce receipt `expires_utc` and SemVer `version_range`; verify Ed25519 signatures over exact domain-separated RFC 8785 JCS bytes (UTF-16 key sort, no floats).
 5. **Identity & Model Exposure (§5.1):** Reject duplicate `seats[].id`, unknown seats in `profile_boundaries.*.authorized_seats`, and any `hosting: "hosted"` seat listed under `model_exposure: "local_model_only"`. Apply strictest-wins precedence across identity boundary and profile files.
 6. **Zone Lock & Review Integrity (§6):** Enforce `<repo_id>/` prefix and case-folded uniqueness on `owned_files`, `git_worktree` presence for any seat with non-empty `owned_files` in `campaign_multi_agent`, `owner_seat in contributors`, `result_commit == target_revision`, non-null `result_commit` for `ready_for_human`, finite numeric `min`/`max` bounds, non-self-clearance, and strict status/clearance/disposition consistency.
