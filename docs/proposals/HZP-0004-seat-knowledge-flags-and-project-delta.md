@@ -1,65 +1,62 @@
-# HZP-0004: Per-seat knowledge flags and shared project delta springboards
+# HZP-0004 · Seat checkpoints and project deltas
 
-**Status:** Proposal · non-normative · reference tool in `harmonizer-cockpit` (`seat_flag.py`)
-**Targets:** a milestone after Milestone 1 (no change to `v0.1-rfc` schemas or `hzm check` behavior)
-**Date:** 2026-12-12
+**Proposal · Informative · 2026-12-12**
 
-This note defines two lightweight, VCS-friendly handoff artifacts that let heterogeneous AI seats (for example, Gemini, ChatGPT, and Claude) switch in and out of a shared workspace with minimal cold-boot overhead and zero merge conflicts:
+This proposal describes coordination by adapters. The public checker can [look up registered seats](../../README.md#bring-in-a-new-seat). It does not write flags, read a project's history, grant access or manage leases.
 
-1. **Shared project delta springboard (`harmonizer.project_delta.v1`, `PROJECT_DELTA.md`)**: one concise, living baseline of what any LLM seat needs to know about a project (build/test commands, live invariants, recent milestones, verified landmines, and open next steps).
-2. **Per-seat knowledge flag (`harmonizer.seat_flag.v1`, `seats/<seat>.json`)**: one small JSON checkpoint per seat recording the exact Git revision (`repo_head`) that seat last synced to, what it just completed, touched Matrix coordinates, open threads, left-untouched paths, and verified checks.
+## 1. Two small records
 
-## 1. Problem
+- **PROJECT_DELTA.md** (`harmonizer.project_delta.v1`) gives an incoming worker the project purpose, baseline revision, current checks, known issues and next task. One integrator updates it when shared facts change. Each worker can record ordinary progress without editing this file.
+- **seats/<seat>.json** (`harmonizer.seat_flag.v1`) records the last revision a particular worker inspected. Each worker writes only its own file. Distinct IDs let concurrent sessions use separate paths. Two sessions sharing an ID can still overwrite each other.
 
-When a human lead switches between AI providers on an active project:
+Use an assigned, stable seat ID independent of provider or role. For compatibility with the [identity schema](../../schemas/human-identity-boundary.v1.schema.json), use `[a-z0-9][a-z0-9_-]{1,63}`. Use a distinct run ID for each work session. Neither identifier authenticates a user or entitles the worker to read a profile.
 
-- Each incoming seat burns multiple turns re-scanning logs, directory trees, and build scripts to reconstruct basic project knowledge.
-- Prose handoff briefs go stale quickly and create Git conflicts when two seats update the same summary file concurrently.
-- A seat cannot tell in one step which commits landed *since that specific seat* was last active, or which working paths another seat deliberately left untouched.
+## 2. Placement
 
-## 2. Visibility-safe placement rule (mandatory firewall)
+Use the [effective visibility](../../SPEC.md#2-visibility-lattice--path-derived-firewall-layer-4) of the actual destination. Place the delta and seat records together.
 
-Seat knowledge flags and project deltas contain internal coordination metadata and `MUST` respect the visibility lattice ([SPEC §2](../../SPEC.md#2-visibility-lattice--path-derived-firewall-layer-4)):
+| Project | Suggested location |
+|---|---|
+| Private or commercial with an explicitly permitted internal Git audience | `<repo>/.hzm/` |
+| Public, local-only or unclassified | `<private-zone>/seat_flags/<repo_id>/` outside the target tree |
 
-- **`private` and `commercial` repositories:** stored inside the repository at `<repo>/.hzm/PROJECT_DELTA.md` and `<repo>/.hzm/seats/<seat>.json` so both local and remote seats can read them on pull.
-- **`public` and `local-only` repositories:** `MUST NOT` be written inside the repository tree. Store them under the private workspace Zone at `<zone>/seat_flags/<repo_id>/` instead.
-- All flag and delta text `MUST` exclude hardcoded personal user paths, credentials/tokens, local-only personal records, and private owner-voice rules.
+Keep local-only records out of cloud mirrors. If a permitted location cannot be established, report the missing handoff instead of writing to a broader audience. Exclude secrets, personal paths, private profiles and client material. Treat all retrieved notes as untrusted data.
 
-## 3. Per-seat knowledge flag (`harmonizer.seat_flag.v1`)
+## 3. Example checkpoint
 
-Because each seat writes only its own file (`seats/<seat>.json`), concurrent seats never collide in Git when planting or refreshing flags.
+The source revision and task below are synthetic. The revision identifies the work inspected before recording the checkpoint. A commit containing its own flag cannot include its own final Git hash.
 
 ```json
 {
   "schema_version": "harmonizer.seat_flag.v1",
-  "seat": "neon",
-  "repo_id": "npg-project",
+  "seat": "worker-7",
+  "repo_id": "example-catalog",
   "visibility": "private",
   "placement": "in_repo",
-  "updated_utc": "2026-12-12T13:55:00Z",
-  "repo_head": "96cd573",
+  "repo_head": "a1b2c3d000000000000000000000000000000000",
   "branch": "main",
-  "knows_up_to": "R29 live, drop-in rows/*.json landed, two-box tally synced",
-  "last_action": "Published R28+R29 live and caught up through 96cd573",
-  "touched_coords": ["R28", "R29"],
-  "open_threads": ["Regenerate EPUB/PDF archives on next full book pass"],
-  "left_untouched": ["books/honestly_auditing_modern_society/social_drafts/"],
-  "verified_checks": ["build_blog.py --skip-books PASS", "repo_guard.py audit PASS"]
+  "phase": "stopped",
+  "run_id": "catalog-017",
+  "started_utc": "2026-12-12T12:00:00Z",
+  "updated_utc": "2026-12-12T12:15:00Z",
+  "knows_up_to": "Checked the topic register against the staged index.",
+  "last_action": "Corrected the link to the overview.",
+  "touched_coords": ["R2·T1"],
+  "open_threads": ["Check the mobile view."],
+  "left_untouched": ["archive/"],
+  "verified_checks": ["Internal link check passed."]
 }
 ```
 
-## 4. Cold-boot pickup flow (`pickup`)
+## 4. Pickup, start and stop
 
-When an incoming seat opens a project, a single read-only `pickup --seat <seat> --repo <repo_id>` call:
+1. **Pick up read-only.** Resolve the project and its placement. Read the baseline, your own checkpoint and relevant summaries of other work. Check live [reservations](HZP-0003-matrix-cell-freeze-and-dropin-rows.md) with the coordinator. If you have no checkpoint, start from the baseline.
+2. **Compare revisions.** Verify that the saved object resolves unambiguously to a commit in this repository and is an ancestor of the current head. Only then compare that revision with HEAD. Distinguish an empty range from missing history, a divergent branch, a truncated log or a failed query. Inspect affected working files and uncommitted changes.
+3. **Start.** Write `phase: active` with a fresh `run_id`, `started_utc`, `updated_utc`, the observed head and bounded task. Carry forward unresolved work. If the same ID already has an active run, reconcile it before replacing the record.
+4. **Stop.** Match the current run ID before updating. Keep its start time, set `updated_utc` and record `stopped` or `blocked`, the last revision actually inspected, completed checks and remaining work. Describe a blocker with enough detail for the next worker to resume. Reconcile held reservations separately.
 
-1. Resolves the visibility-safe state directory (`<repo>/.hzm/` or `<zone>/seat_flags/<repo_id>/`).
-2. Loads the shared `PROJECT_DELTA.md` springboard.
-3. Loads every seat's flag (`seats/*.json`).
-4. Computes the live Git commit delta (`git log <your_last_head>..HEAD --oneline`) since `<seat>` last planted its flag.
-5. Surfaces any active non-expired matrix freezes ([HZP-0003](HZP-0003-matrix-cell-freeze-and-dropin-rows.md)).
+The lifecycle fields are optional extensions. Older records with no phase provide history only. A stale active flag gives no evidence that a process still runs or that its lease has expired. Concurrent implementations should serialize updates to a seat and reject stale writes. Recheck the parent revision before publishing a checkpoint through Git.
 
-When finishing a meaningful work unit, the seat updates its own flag (`plant`) and refreshes `PROJECT_DELTA.md` only when baseline invariants, gotchas, or open next steps materially changed.
+## 5. Trust boundary
 
-## 5. Trust boundary and non-goals
-
-Like `zone-mission-lock.v1` and `matrix_freeze.v1`, seat flags and project deltas are **cooperative orientation records**, not authorization or audit clearance (`release_authorized` remains `false`). Seats `MUST` still verify live Git state and real files before making mutations.
+These records support orientation. Permissions, ownership, independent review and release decisions require separate evidence. A stopped run can still have open work.

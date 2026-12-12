@@ -38,6 +38,7 @@ def _companions(
     skip_disk: bool,
     manifest: Path,
     identity_path: Path | None,
+    seat_ids: list[str],
     profiles: list[Path],
     locks: list[Path],
     now: datetime | None,
@@ -66,6 +67,18 @@ def _companions(
         if not skip_disk and (ws or profiles):
             check_sensitive(identity_path, root, ws, "local-only")
         res.mark("HZM.IDENTITY", before)
+
+    if seat_ids:
+        before = res.counts()
+        # Look up identifiers only in a validated declaration. Never infer seats
+        # from mission roles, host names or previously generated handoff records.
+        if ident is None:
+            res.unknown.append("HZM.SEATS missing identity declaration")
+        elif res.coverage["HZM.IDENTITY"] != "PASS":
+            res.errors.append("HZM.SEATS identity evidence did not pass")
+        elif not set(seat_ids).issubset({s["id"] for s in ident["seats"]}):
+            res.errors.append("HZM.SEATS unregistered seat")
+        res.mark("HZM.SEATS", before)
 
     supplied = set()
     for i, path in enumerate(profiles):
@@ -121,6 +134,7 @@ def run_check(
     workspace_root: Path | None = None,
     skip_disk: bool = False,
     identity_path: Path | None = None,
+    seat_ids: list[str] | None = None,
     zone_lock_paths: list[Path] | None = None,
     profile_paths: list[Path] | None = None,
     now_utc: datetime | None = None,
@@ -136,6 +150,7 @@ def run_check(
             "HZM.DISK",
             "HZM.TRUST",
             "HZM.IDENTITY",
+            "HZM.SEATS",
             "HZM.PROFILE.knowledge_graph",
             "HZM.PROFILE.cognition_profile",
             "HZM.LOCKS",
@@ -179,6 +194,7 @@ def run_check(
             skip_disk,
             manifest_path,
             identity_path,
+            seat_ids or [],
             profile_paths or [],
             zone_lock_paths or [],
             now_utc,
@@ -244,6 +260,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional human-identity-boundary.v1 JSON file to validate alongside the manifest.",
     )
     chk.add_argument(
+        "--seat",
+        action="append",
+        metavar="ID",
+        help="Check registration in the supplied identity (repeatable). Grants no access.",
+    )
+    chk.add_argument(
         "--zone-lock",
         type=Path,
         action="append",
@@ -287,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         workspace_root=args.workspace_root,
         skip_disk=args.skip_disk,
         identity_path=args.identity,
+        seat_ids=args.seat,
         trust_path=args.trust,
         home_root=args.home_root,
         zone_lock_paths=args.zone_lock,

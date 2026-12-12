@@ -25,8 +25,8 @@ Harmonizer Protocol defines a **user-owned, local-first, platform-agnostic contr
 This subsection is informative and adds no requirements. A Harmonizer workspace exists to improve **one shared informational matrix**:
 
 - **Rows** are topics. **Tiers** are resolutions of the same topic, for example a quick take, a long read, a working paper, and a bridge to outside references.
-- Each cell has a stable coordinate (row · tier), a review status, and per-version approval counts from humans and models.
-- Seats coordinate by naming coordinates. Their work changes cells: correcting them, linking them, raising their status, or filling a missing one.
+- Each cell has a coordinate within a given edition (row · tier), a review status, and per-version approval counts from humans and models.
+- Seats can refer to a coordinate within that edition. When row order changes, resolve the source ID and version again. Their work changes cells: correcting them, linking them, raising their status, or filling a missing one.
 
 The visibility lattice (§2) decides which cells and skills may reach which audiences. The manifest and rectifier (§3) instantiate skills into agent targets. The Zone (§6) carries handoffs between seats.
 
@@ -167,6 +167,8 @@ Schema: [`schemas/human-identity-boundary.v1.schema.json`](schemas/human-identit
   - `"local_model_only"` — only seats declared with `hosting: "local"` in `seats` may be listed in `authorized_seats` or read the profile. Listing any `"hosted"` (or unregistered) seat under `"local_model_only"` `MUST` fail validation.
   - `"hosted_model_allowed"` — the human explicitly consented for the listed `authorized_seats` to ingest the profile into their hosted model contexts.
   - **Strictest-Wins Precedence:** When both `human-identity-boundary.v1` and a profile file (`knowledge-graph.v2` or `cognition-profile.v1`) declare `model_exposure`, the stricter setting (`"local_model_only"`) `ALWAYS` wins.
+
+The reference CLI accepts repeated `--seat ID` options. It checks exact ID membership against the validated identity document supplied as the primary input or through `--identity`. Missing identity evidence yields UNKNOWN and an undeclared ID yields FAIL. This optional lookup checks registration only. It leaves the seven existing schemas unchanged.
 
 ### 5.2 Open Portable Human Profile Schemas
 Harmonizer Protocol standardizes two vendor-neutral JSON Schemas so humans own their intellectual calibration across any AI runtime:

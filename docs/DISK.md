@@ -10,6 +10,7 @@ The M1 patch changes the meaning of a successful workspace check. It retains the
 | `hzm check harmonizer.workspace.json --trust ../owner/policy.json --json` | Workspace inspection relative to the manifest directory. Use `--workspace-root` to set a different local root. |
 | `--home-root /absolute/owner/home` | Explicitly supplies the root for allow-listed HOME targets. The tool never infers a home directory or expands arbitrary variables. Omission with HOME targets yields UNKNOWN. |
 | `--identity`, repeatable `--profile` and `--zone-lock` | Check the named files and applicable joins. No automatic traversal of identity pointers. Unrequested companion checks remain NOT_CHECKED. |
+| Repeatable `--seat ID` | Request `HZM.SEATS` coverage for registration in the supplied identity. Every requested ID must be present. Missing identity evidence gives UNKNOWN. No automatic access to profile files. |
 | `status` | PASS exits 0. A conformance error returns FAIL and exits 1. A command-line usage error exits 2. Missing coverage without a known failure returns UNKNOWN and exits 3. In Python, only PASS sets `result.ok`. |
 | `scope` | `static` for the explicit declaration-only mode, `workspace` for local workspace inspection, `document` for other primary documents. |
 | `coverage` | Stable HZM keys for the primary document, trust, projects, sources, targets, Zone and supplied companions. An absent index or NOT_CHECKED carries no affirmative evidence. On an unsafe path the affected traversal can terminate early. |

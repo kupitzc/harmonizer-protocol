@@ -760,3 +760,52 @@ def test_disk_demo_shows_three_distinct_outcomes(tmp_path):
     conflicted = run_check(manifest, workspace_root=root)
     assert conflicted.status == "FAIL"
     assert any("local-only" in x for x in conflicted.errors)
+
+
+def test_dynamic_seat_registration(tmp_path, capsys):
+    identity = load_json_file(VALID_DIR / "human-identity-boundary.json")
+    identity["seats"].append({"id": "worker-472", "hosting": "hosted"})
+    path = tmp_path / "identity.json"
+    original = json.dumps(identity)
+    path.write_text(original, encoding="utf-8")
+    assert run_check(path).coverage["HZM.SEATS"] == "NOT_CHECKED"
+
+    # The identity can be the primary document or a named companion.
+    for params in (
+        [str(path)],
+        [str(VALID_DIR / "workspace-manifest.json"), "--identity", str(path)],
+    ):
+        argv = ["check", *params, "--skip-disk", "--json", "--seat", "worker-472"]
+        assert main([*argv, "--seat", "local-builder"]) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["coverage"]["HZM.SEATS"] == "PASS"
+        assert out["coverage"]["HZM.PROFILE.knowledge_graph"] == "NOT_CHECKED"
+        assert out["release_authorized"] is False
+        assert main([*argv, "--seat", "undeclared-worker"]) == 1
+        raw = capsys.readouterr().out
+        assert "worker-472" not in raw and "undeclared-worker" not in raw
+        assert json.loads(raw)["coverage"]["HZM.SEATS"] == "FAIL"
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_seat_lookup_requires_identity(capsys):
+    lock = VALID_DIR / "zone-mission-lock.json"
+    assert main(["check", str(lock), "--seat", "builder-a", "--json"]) == 3
+    out = json.loads(capsys.readouterr().out)
+    assert out["coverage"]["HZM.SEATS"] == "UNKNOWN"
+    assert out["release_authorized"] is False
+
+
+def test_seat_lookup_rejects_wrong_owner(tmp_path):
+    identity = load_json_file(VALID_DIR / "human-identity-boundary.json")
+    identity["human_did"] = identity["human_did"][:-1] + "A"
+    path = tmp_path / "identity.json"
+    path.write_text(json.dumps(identity), encoding="utf-8")
+    result = run_check(
+        VALID_DIR / "workspace-manifest.json",
+        skip_disk=True,
+        identity_path=path,
+        seat_ids=["builder-a"],
+    )
+    assert result.status == "FAIL"
+    assert result.coverage["HZM.SEATS"] != "PASS"

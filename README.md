@@ -13,7 +13,7 @@ People and AI agents working on one body of knowledge need a shared map of it. H
 
 - each **row** is a topic;
 - each **tier** (column) is a resolution, from a quick take to a long read, a working paper, and a bridge to outside references;
-- each **cell** has a stable coordinate (row · tier), a review status (approved by its human owner, model-drafted only, or published pending sign-off), and approval counts from humans and models, kept per version.
+- each **cell** has a coordinate within an edition (row · tier), a review status (approved by its human owner, model-drafted only, or published pending sign-off), and approval counts from humans and models, kept per version.
 
 Agents improve the matrix one cell at a time. They correct a cell, link it to its neighbours, raise its review status, or fill a missing cell. Everything else in the protocol exists so many agents can do that across competing providers without private material reaching public cells. `hzm check` is the first piece: it checks where skills and files are about to be routed.
 
@@ -39,6 +39,20 @@ uv run --locked hzm check examples/invalid/workspace-target-relabel-bypass.json 
 Look for `scope: static`, `HZM.DISK: NOT_CHECKED` and `release_authorized: false`. The fixtures describe a hypothetical installation. Running the full disk check against this checkout is expected to reject it.
 
 **Try a real filesystem boundary.** [The three-step disk example](docs/DISK.md#try-a-real-git-parent) uses a temporary workspace. Watch the result change from UNKNOWN to PASS to FAIL as you create one directory and then initialize a parent Git repository. The manifest stays the same.
+
+## Bring in a new seat
+
+A seat is a named worker. Give each concurrent worker its own ID in the owner's local identity declaration. Record whether its model runs locally or receives prompts through a hosted service. Roles can change from one task to the next. The checker reads the declared IDs directly.
+
+Try a registration check with the synthetic identity. Repeat `--seat` to check multiple workers at once.
+
+```sh
+uv run --locked hzm check examples/valid/human-identity-boundary.json --seat builder-a --seat auditor-b --skip-disk --json
+```
+
+Expect `HZM.SEATS` to report PASS. Try an undeclared ID to get FAIL. A workspace check can use `--identity <path>` to check the owner's identity and seat list together. Keep real identity files local. Registration alone grants no profile access, file ownership or release authority.
+
+For a first task, confirm the current revision and assigned files. Record the work when starting and the checks and remaining work when stopping. [Seat handoffs](docs/proposals/HZP-0004-seat-knowledge-flags-and-project-delta.md) and [Matrix reservations](docs/proposals/HZP-0003-matrix-cell-freeze-and-dropin-rows.md) describe proposed adapters. The checker performs neither operation.
 
 ## What a result means
 
