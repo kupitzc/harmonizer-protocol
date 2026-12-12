@@ -14,6 +14,8 @@ This is a project working draft. The reference implementation ships one command,
 
 A result applies only to its requested scope. `--skip-disk` reads the named documents and leaves workspace evidence unchecked. A workspace check requires an accessible root. An error gives FAIL (exit 1), incomplete evidence without an error gives UNKNOWN (3) and satisfaction of the selected checks gives PASS (0). Invalid CLI usage exits 2. In every case `release_authorized` is false when a report is produced. [Local evidence and migration](docs/DISK.md) defines the supported trust, Git and filesystem profile. M1 keeps the seven existing schema identifiers and tightens some draft constraints. Pin a revision when checking historical evidence.
 
+An informative future [source-bounded derivative publishing profile](docs/proposals/HZP-0002-source-bounded-derivation.md) separates provenance, citation fidelity, content constraints, and exact-version human review from structural validation. It does not change Milestone 1 checker behavior.
+
 ## 1. Purpose, Scope, and Relationship to Existing Standards
 
 Harmonizer Protocol defines a **user-owned, local-first, platform-agnostic control plane** for coordinating AI agents, skills, tools, repositories, storage, human profiles, and software entitlements across competing AI providers and storefronts.
