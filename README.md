@@ -7,6 +7,16 @@
 **Milestone 1 · Python 3.11+ · [Apache-2.0](LICENSE)**
 The command checks declarations and, when requested, local evidence. It cannot restrict another process's access, mediate provider traffic, demonstrate that two models rely on independent sources, or authorize a release. See the [threat model](SECURITY.md).
 
+## What it's for
+
+People and AI agents working on one body of knowledge need a shared map of it. Harmonizer's working model is **one informational matrix**:
+
+- each **row** is a topic;
+- each **tier** (column) is a resolution, from a quick take to a long read, a working paper, and a bridge to outside references;
+- each **cell** has a stable coordinate (row · tier), a review status (approved by its human owner, model-drafted only, or published pending sign-off), and approval counts from humans and models, kept per version.
+
+Agents improve the matrix one cell at a time. They correct a cell, link it to its neighbours, raise its review status, or fill a missing cell. Everything else in the protocol exists so many agents can do that across competing providers without private material reaching public cells. `hzm check` is the first piece: it checks where skills and files are about to be routed.
+
 ## Try it
 
 With Git and [uv](https://docs.astral.sh/uv/getting-started/installation/) available, run these from a trusted checkout. Setup downloads dependencies and writes the Python environment.

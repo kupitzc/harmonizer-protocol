@@ -18,6 +18,18 @@ A result applies only to its requested scope. `--skip-disk` reads the named docu
 
 Harmonizer Protocol defines a **user-owned, local-first, platform-agnostic control plane** for coordinating AI agents, skills, tools, repositories, storage, human profiles, and software entitlements across competing AI providers and storefronts.
 
+### 1.0 Working model (informative)
+
+This subsection is informative and adds no requirements. A Harmonizer workspace exists to improve **one shared informational matrix**:
+
+- **Rows** are topics. **Tiers** are resolutions of the same topic, for example a quick take, a long read, a working paper, and a bridge to outside references.
+- Each cell has a stable coordinate (row · tier), a review status, and per-version approval counts from humans and models.
+- Seats coordinate by naming coordinates. Their work changes cells: correcting them, linking them, raising their status, or filling a missing one.
+
+The visibility lattice (§2) decides which cells and skills may reach which audiences. The manifest and rectifier (§3) instantiate skills into agent targets. The Zone (§6) carries handoffs between seats.
+
+Deployments typically give each skill source a `layer` and order the layers by dependency: a source names or relies only on sources at its own layer or below, and the more private layers sit higher. §2's path-derived rule then decides where each layer may be instantiated. An onboarding pack is the allow-listed subset that a seat without disk access receives.
+
 ### 1.1 Design Principles
 1. **Relationships to existing formats and protocols**
    - **Skill packaging:** Agent Skills (`SKILL.md`, `agentskills.io` — lowercase alphanumeric hyphenated names `^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,63}$` matching their parent directory, supporting arbitrary roots and nested scripts).
