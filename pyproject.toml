@@ -85,22 +85,6 @@ exclude = ["/cockpit/tools/test_*.py", "**/.hzm/**", "**/.cache/**", "**/__pycac
 "cockpit" = "harmonizer_protocol/cockpit"
 
 [tool.hatch.build.targets.sdist]
-only-include = [
-    "src",
-    "schemas",
-    "cockpit",
-    "docs",
-    "examples",
-    "skills",
-    "tests",
-    "LICENSE",
-    "README.md",
-    "SPEC.md",
-    "SECURITY.md",
-    "CONTRIBUTING.md",
-    "pyproject.toml",
-    "uv.lock",
-]
 # New public files require an explicit release entry.
 include = [
     "/CONTRIBUTING.md",
