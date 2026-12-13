@@ -124,6 +124,8 @@ uv run --locked pytest -q
 uv run --locked ruff check src tests
 ```
 
+Before distributing a build, run `uv build`, then `python tests/test_sdist_hygiene.py <wheel-path> <source-archive-path>` to check both archives against the approved public file list.
+
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Specification](SPEC.md)
 
 Maintained by Colin N. Kupitz. AI tools contributed substantially to drafting, implementation and internal review. The tests and their limits are open to inspection. Everything here is free and open source under Apache-2.0; optional support is welcome at [https://ko-fi.com/kupitzc](https://ko-fi.com/kupitzc).

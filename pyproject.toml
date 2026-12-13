@@ -208,7 +208,7 @@ exclude = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "cockpit/tools"]
 
 [tool.ruff]
 line-length = 100
