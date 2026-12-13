@@ -705,13 +705,13 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--max-age", type=int, default=DEFAULT_MAX_AGE_SEC)
     ps.add_argument("--brief", action="store_true")
 
-    pset = sub.add_parser("set", parents=[common], help="Anchor remaining allocation % from a quick UI check")
+    pset = sub.add_parser("set", parents=[common], help="Anchor remaining allocation from a quick UI check")
     pset.add_argument("--platform", required=True, help="anthropic|openai|google|local_oss (or seat alias)")
     pset.add_argument("--remaining-pct", type=float, required=True)
     pset.add_argument("--reset-utc", help="ISO-8601 UTC reset timestamp")
     pset.add_argument("--reset-in-hours", type=float, help="Hours until window reset")
     pset.add_argument("--window-hours", type=float)
-    pset.add_argument("--pct-per-run", type=float, help="Estimated % burn per headless cross-invoke run")
+    pset.add_argument("--pct-per-run", type=float, help="Estimated percentage points consumed per run")
     pset.add_argument("--note", default="")
 
     pr = sub.add_parser("record-run", parents=[common], help="Record a local run or rate-limit hit")
@@ -730,7 +730,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--platform", required=True)
     pc.add_argument("--floor-pct", type=float, default=DEFAULT_HARD_FLOOR_PCT)
 
-    prst = sub.add_parser("reset", parents=[common], help="Reset a platform anchor to 100% and clear throttle")
+    prst = sub.add_parser("reset", parents=[common], help="Restore full allocation and clear throttle")
     prst.add_argument("--platform", required=True)
     return p
 
