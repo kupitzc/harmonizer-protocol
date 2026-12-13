@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Canonical Harmonizer pathing, channel layout, privacy guards, and atomic I/O helpers.
+
+Single source of truth for where seat flags, campaign records, seat-to-seat channels,
+swarm ledgers, local adapter registries, and run receipts live across private, commercial,
+public, local-only, and global workspace scopes.
+
+Privacy boundary (identical to seat_flag.py):
+- private / commercial projects: <repo>/.hzm/{seats,campaign,channels,swarm}/
+- public / local_only / zone_only / unregistered: <root>/audit_lane/seat_flags/<repo_id>/...
+- workspace-wide (_global): <root>/audit_lane/global_channels/ and global_swarms/
+- machine-local runtime (never committed to repos): <root>/.hzm/{adapters.json,runs/}
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+GLOBAL_REPO_ID = "_global"
+
+SEAT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+REPO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+WINDOWS_RESERVED_RE = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$", re.IGNORECASE)
+
+FORBIDDEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s]+", re.IGNORECASE), "hardcoded personal user path"),
+    (re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^/\s]+"), "hardcoded POSIX home path"),
+    (re.compile(r"local_private", re.IGNORECASE), "local_private path reference"),
+    (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY"), "private key material"),
+    (
+        re.compile(
+            r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})\b"
+        ),
+        "secret token",
+    ),
+]
+
+
+def utc_now_str() -> str:
+    return datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def utc_now_us_str() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def utc_compact_str() -> str:
+    return datetime.now(UTC).replace(microsecond=0).strftime("%Y%m%dT%H%M%SZ")
+
+
+def utc_compact_us_str() -> str:
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
+
+
+def use_utf8_output() -> None:
+    """Prevent Windows cp1252 pipe crashes on UTF-8 symbols."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def discover_root(explicit: str | None = None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    env = os.environ.get("HZM_ROOT")
+    if env:
+        return Path(env).expanduser().resolve()
+    here = Path(__file__).resolve()
+    for cand in (here.parent.parent, Path.cwd().resolve(), *Path.cwd().resolve().parents):
+        if (cand / "projects.json").is_file():
+            return cand
+    for cand in (here.parent.parent, Path.cwd().resolve(), *Path.cwd().resolve().parents):
+        if (cand / "audit_lane").is_dir():
+            return cand
+    return here.parent.parent
+
+
+def clean_seat(value: str) -> str:
+    name = value.lower().strip()
+    if not SEAT_RE.fullmatch(name) or WINDOWS_RESERVED_RE.fullmatch(name):
+        raise ValueError(f"Invalid seat ID: {value!r}")
+    return name
+
+
+def clean_channel(value: str) -> str:
+    name = value.lower().strip()
+    if not CHANNEL_RE.fullmatch(name) or ".." in name or WINDOWS_RESERVED_RE.fullmatch(name):
+        raise ValueError(f"Invalid channel ID: {value!r}")
+    return name
+
+
+def clean_slug(value: str, label: str = "identifier") -> str:
+    name = value.lower().strip()
+    if not SLUG_RE.fullmatch(name) or WINDOWS_RESERVED_RE.fullmatch(name):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return name
+
+
+def dm_channel(seat_a: str, seat_b: str) -> str:
+    a, b = sorted((clean_seat(seat_a), clean_seat(seat_b)))
+    return clean_channel(f"dm--{a}--{b}")
+
+
+def inbox_channel(seat: str) -> str:
+    return clean_channel(f"inbox--{clean_seat(seat)}")
+
+
+def room_channel(topic: str) -> str:
+    return clean_channel(f"room--{clean_slug(topic, 'room topic')}")
+
+
+def swarm_channel(swarm_id: str) -> str:
+    return clean_channel(f"swarm--{clean_slug(swarm_id, 'swarm id')}")
+
+
+def check_safe_text(fields: list[str], *, allow_local_paths: bool = False) -> None:
+    joined = "\n".join(f for f in fields if f)
+    for pat, label in FORBIDDEN_PATTERNS:
+        if allow_local_paths and label in {"hardcoded personal user path", "hardcoded POSIX home path"}:
+            continue
+        if pat.search(joined):
+            raise ValueError(f"Refusing to write record containing {label}.")
+
+
+def load_projects_index(root: Path) -> dict[str, dict[str, Any]]:
+    registry = root / "projects.json"
+    if not registry.is_file():
+        return {}
+    data = json.loads(registry.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
+        raise TypeError("Expected projects.json with a projects list")
+    projects: dict[str, dict[str, Any]] = {}
+    paths: dict[Path, str] = {}
+    for row in data["projects"]:
+        if not isinstance(row, dict):
+            raise TypeError("Invalid project entry")
+        name = str(row.get("id") or "").strip().lower()
+        raw = row.get("path")
+        if not REPO_ID_RE.fullmatch(name) or name in projects or WINDOWS_RESERVED_RE.fullmatch(name):
+            raise ValueError(f"Invalid or duplicate project ID: {name!r}")
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"{name}: missing path in workspace projects.json")
+        path = (root / raw.strip()).resolve()
+        visibility = str(row.get("visibility") or "zone_only").strip().lower()
+        if path in paths and paths[path] != visibility:
+            raise ValueError(f"{name}: conflicting visibility for the same project path")
+        paths[path] = visibility
+        projects[name] = dict(row, path=str(path), visibility=visibility)
+    public = [p for p, v in paths.items() if v == "public"]
+    for key, row in projects.items():
+        if row["visibility"] in ("private", "commercial") and any(
+            Path(row["path"]).is_relative_to(parent) for parent in public
+        ):
+            raise ValueError(f"{key}: private project nested inside a public checkout")
+    return projects
+
+
+def resolve_repo(root: Path, repo_arg: str | None) -> tuple[str, Path, str]:
+    if not repo_arg or repo_arg.strip().lower() == GLOBAL_REPO_ID:
+        return GLOBAL_REPO_ID, root.resolve(), "zone_only"
+    projects = load_projects_index(root)
+    key = repo_arg.strip().lower()
+    candidate = (root / repo_arg).resolve()
+    if key not in projects:
+        key = next((pid for pid, row in projects.items() if Path(row["path"]) == candidate), "")
+    if key:
+        row = projects[key]
+        return key, Path(row["path"]), row["visibility"]
+    if not candidate.is_dir():
+        raise ValueError(f"Unknown project {repo_arg!r}. Check --root and projects.json.")
+    name = re.sub(r"[^a-z0-9._-]+", "-", candidate.name.lower()).strip("-.") or "workspace"
+    digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
+    return f"{name[:48]}-{digest}", candidate, "zone_only"
+
+
+def _reject_symlink_chain(path: Path, stop_at: Path) -> None:
+    cur = path
+    stop = stop_at.resolve()
+    while True:
+        if cur.is_symlink():
+            raise ValueError(f"Refusing redirected symlink path: {cur}")
+        if cur == stop or cur.parent == cur:
+            break
+        cur = cur.parent
+
+
+def hzm_state_dir(root: Path, repo_id: str, repo_path: Path, visibility: str) -> tuple[Path, str]:
+    if repo_id == GLOBAL_REPO_ID:
+        path, placement = root / "audit_lane" / "global_state", "zone_global"
+    elif visibility in ("private", "commercial"):
+        path, placement = repo_path / ".hzm", "in_repo"
+    else:
+        path, placement = root / "audit_lane" / "seat_flags" / repo_id, "zone_private"
+        if path.resolve().is_relative_to(repo_path.resolve()):
+            raise ValueError(
+                "Private Zone would be inside the target. Select an external workspace root."
+            )
+    _reject_symlink_chain(path, root if placement != "in_repo" else repo_path)
+    return path, placement
+
+
+def channels_root(root: Path, repo_id: str, repo_path: Path, visibility: str) -> tuple[Path, str]:
+    if repo_id == GLOBAL_REPO_ID:
+        path, placement = root / "audit_lane" / "global_channels", "zone_global"
+        _reject_symlink_chain(path, root)
+        return path, placement
+    state, placement = hzm_state_dir(root, repo_id, repo_path, visibility)
+    path = state / "channels"
+    _reject_symlink_chain(path, state)
+    return path, placement
+
+
+def swarm_root(root: Path, repo_id: str, repo_path: Path, visibility: str) -> tuple[Path, str]:
+    if repo_id == GLOBAL_REPO_ID:
+        path, placement = root / "audit_lane" / "global_swarms", "zone_global"
+        _reject_symlink_chain(path, root)
+        return path, placement
+    state, placement = hzm_state_dir(root, repo_id, repo_path, visibility)
+    path = state / "swarm"
+    _reject_symlink_chain(path, state)
+    return path, placement
+
+
+def local_runtime_dir(root: Path) -> Path:
+    """Machine-local runtime state (.hzm/adapters.json, .hzm/runs/). Never committed to repos."""
+    path = root / ".hzm"
+    _reject_symlink_chain(path, root)
+    return path
+
+
+def adapters_registry_path(root: Path) -> Path:
+    env = os.environ.get("HZM_ADAPTERS_FILE")
+    if env:
+        return Path(env).expanduser().resolve()
+    return local_runtime_dir(root) / "adapters.json"
+
+
+def runs_dir(root: Path) -> Path:
+    return local_runtime_dir(root) / "runs"
+
+
+def alloc_state_path(root: Path) -> Path:
+    env = os.environ.get("HZM_ALLOC_FILE")
+    if env:
+        return Path(env).expanduser().resolve()
+    return local_runtime_dir(root) / "alloc_state.json"
+
+
+def win_to_wsl_path(path: Path | str) -> str:
+    """Convert a Windows drive path (C:\\mira\\foo) to WSL (/mnt/c/mira/foo); pass POSIX paths through."""
+    text = str(path)
+    if text.startswith("/"):
+        return text
+    m = re.match(r"^([A-Za-z]):[/\\]?(.*)$", text)
+    if not m:
+        return text.replace("\\", "/")
+    drive = m.group(1).lower()
+    rest = m.group(2).replace("\\", "/").lstrip("/")
+    return f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"
+
+
+def create_exclusive_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write an immutable JSON file using O_CREAT | O_EXCL."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically replace a mutable JSON file (cursor, registry, or swarm ledger)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink {path}")
+    text = json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
+def file_lock(lock_path: Path, *, timeout_sec: float = 10.0, stale_sec: float = 60.0) -> Iterator[None]:
+    """Single-host atomic advisory lock via O_CREAT | O_EXCL with stale-lock recovery."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout_sec
+    acquired = False
+    payload = json.dumps({"pid": os.getpid(), "utc": utc_now_str()}).encode("utf-8")
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+                if age > stale_sec:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.02)
+    if not acquired:
+        raise TimeoutError(f"Timed out waiting for lock {lock_path}")
+    try:
+        yield
+    finally:
+        lock_path.unlink(missing_ok=True)

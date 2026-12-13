@@ -1,0 +1,162 @@
+# Seat Channels, Cross-Seat Invocation, Hierarchical Swarms & Allocation Monitoring
+
+**Status:** Open-source Cockpit reference runtime (`cockpit/tools/`, Apache-2.0).
+
+## 1. Public-Standard vs. Private-Cockpit Seam
+
+Following the one-way dependency boundary between [`harmonizer-protocol`](https://github.com/kupitzc/harmonizer-protocol) and `demo-project`:
+
+| Layer | Visibility | What belongs here |
+|---|---|---|
+| **Open Standard** (`harmonizer-protocol`, Apache-2.0 — *untouched until Colin approves a public proposal*) | Public | Declarative message/reply envelope schemas (`seat-message.v1`, copy-paste reply packet) and synthetic examples only. Zero local adapters, zero efficiency/scaling mechanics, zero owner records. |
+| **Cockpit Engine** (`demo-project`, Proprietary) | Private | Canonical path resolver (`hzm_paths.py`), immutable channel bus (`seat_bus.py`), platform-agnostic CLI/WSL/HTTP/mailbox cross-invoker (`cross_invoke.py`), hierarchical swarm governor (`swarm_ctl.py`), durable worktree artifact capture (`worktree_pool.py`), and per-platform Pro allocation monitor (`alloc_watch.py`). |
+
+---
+
+## 2. Clean Pathing Channels (`tools/hzm_paths.py`)
+
+One resolver governs every project and global channel so paths never drift or leak into public checkouts:
+
+```text
+<HZM_ROOT>/
+├── projects.json                        # Registered projects + visibility
+├── .hzm/                                # Machine-local runtime ONLY (gitignored, never pushed)
+│   ├── adapters.json                    # Local CLI/interface bindings per seat
+│   ├── alloc_state.json                 # Per-platform Pro allocation & burn-rate state
+│   └── runs/<run_id>/
+│       ├── request.json / receipt.json  # Normalized invocation envelope & receipt
+│       ├── stdout.log / stderr.log      # Captured adapter streams
+│       └── artifacts/                   # Durable changes.patch + manifest.json (SHA-256 verified)
+├── audit_lane/
+│   ├── global_channels/<channel>/       # Workspace-wide cross-repo channels (_global)
+│   ├── global_swarms/<swarm_id>.json    # Workspace-wide swarm ledgers
+│   └── seat_flags/<repo_id>/            # Public, local_only, and unregistered projects (NEVER in-repo)
+│       ├── seats/<seat>.json
+│       ├── campaign/<id>.json
+│       ├── channels/<channel>/
+│       └── swarm/<swarm_id>.json
+└── <private_or_commercial_repo>/
+    └── .hzm/                            # Git-syncable in-repo state
+        ├── PROJECT_DELTA.md
+        ├── CAMPAIGN.md
+        ├── seats/<seat>.json
+        ├── campaign/<id>.json
+        ├── channels/
+        │   ├── INDEX.md                 # Deterministic derived index (no clock)
+        │   └── <channel>/
+        │       ├── msg_<utc_us>_<from>_<id8>.json   # Immutable write-once (O_CREAT|O_EXCL)
+        │       └── _acks/<seat>.json                # Disjoint per-seat read cursor
+        └── swarm/<swarm_id>.json        # Atomic-locked hierarchical call ledger
+```
+
+**Canonical channel names:**
+- `dm--<seatA>--<seatB>` (alphabetically sorted so `dm--mira--neon` is unique)
+- `inbox--<seat>`
+- `room--<topic>` (default multi-recipient room: `room--general`)
+- `swarm--<swarm_id>` (isolated chatter for one hierarchical swarm)
+
+---
+
+## 3. Direct Seat-to-Seat Bus (`tools/seat_bus.py`)
+
+```powershell
+# Direct message (auto-routes to dm--mira--neon)
+python -B tools/seat_bus.py send --from neon --to mira --repo demo-project `
+  --kind handoff --subject "Pre-seed v1.1 sealed" --body "Ready for review."
+
+# Check unread inbox (also surfaced automatically in `seat_flag.py pickup`)
+python -B tools/seat_bus.py inbox --seat mira --repo demo-project --unread --brief
+
+# Read full causal thread and advance disjoint cursor
+python -B tools/seat_bus.py read --id <msg_id> --repo demo-project --thread
+python -B tools/seat_bus.py ack --seat mira --channel dm--mira--neon --repo demo-project
+
+# Copy-paste bridge for CLI-less web/desktop seats (ChatGPT Web, Claude Web, Gemini Web)
+python -B tools/seat_bus.py export-packet --id <msg_id> --repo demo-project
+python -B tools/seat_bus.py import-packet --repo demo-project --file reply.txt
+```
+
+---
+
+## 4. Platform-Agnostic Cross-Seat Invocation (`tools/cross_invoke.py`)
+
+Every CLI, service, local model, custom command, or web dropbox normalizes through one envelope and receipt (`harmonizer.invoke_receipt.v1`). Prompts travel over `stdin` (never `shell=True`, immune to Windows argv length/quoting bugs).
+
+| Driver | Interface | Launch Read-Only Enforced? | Hosting |
+|---|---|---|---|
+| `claude_cli` | Claude Code (`claude -p --output-format json`) | Yes (`--permission-mode plan`) | `cloud` |
+| `codex_cli` | Native OpenAI Codex (`codex exec -s read-only\|workspace-write`) | Yes (`-s read-only`) | `cloud` |
+| `wsl_codex_cli` | Codex inside WSL (auto `C:\` ↔ `/mnt/c/` translation) | Yes (`-s read-only`) | `cloud` |
+| `agy_cli` | Antigravity CLI (`agy -p --mode plan --sandbox`) | Yes (`--mode plan --sandbox`) | `cloud` |
+| `agy_service` | Antigravity local `ConversationService` HTTP+JSON (async) | Snapshot required for auditor | `cloud` |
+| `gemini_cli` | Google Gemini CLI (`gemini -p "" --output-format json`) | Snapshot required for auditor | `cloud` |
+| `ollama_cli` | Local Ollama (`ollama run <model>`) | Yes (no fs tools) | `local` |
+| `command` | Any future CLI/API wrapper (`cmd_template` argv list) | Explicit `--enforceable-read-only` or snapshot | configurable |
+| `mailbox_bridge` | CLI-less web/desktop seats (posts packet to `seat_bus`) | Yes (human mediated) | `manual` |
+
+```powershell
+# Probe installed local CLIs (zero tokens)
+python -B tools/cross_invoke.py --root <HZM_ROOT> probe --versions
+
+# Dry-run before live invocation
+python -B tools/cross_invoke.py --root <HZM_ROOT> invoke --from neon --to claude `
+  --repo demo-project --role auditor --mode read-only `
+  --authorized-by colin --prompt "Audit tools/seat_bus.py" --dry-run --json
+```
+
+**Built-in hard guards (exit `4` on refusal):**
+1. Live non-mailbox calls require explicit human direction (`--authorized-by` / `HZM_AUTHORIZED_BY`).
+2. `local_only` repos hard-block `hosting=cloud` drivers (must use `hosting=local` such as `ollama_cli`).
+3. `role=auditor` enforces `mode=read-only`, `max_nested=0`, cross-model family disjointness (`caller.model_family != auditor.model_family`), and an enforceable read-only adapter or isolated read-only snapshot.
+4. `HZM_CALL_DEPTH` / `max_depth` and `HZM_ALLOWED_NESTED` propagate through child environments to stop runaway recursion.
+
+---
+
+## 5. Hierarchical Swarm Scaling (`tools/swarm_ctl.py`)
+
+```powershell
+python -B tools/swarm_ctl.py init --swarm hzm-r1 --repo demo-project `
+  --lead neon --authorized-by colin --max-depth 2 --max-children 4 --max-total-runs 12 `
+  --max-concurrency 3 --singletons README.md --objective "Parallel audit & verify"
+
+python -B tools/swarm_ctl.py spawn --swarm hzm-r1 --repo demo-project `
+  --from neon --to claude --role auditor --mode read-only --prompt "Inspect tools/seat_bus.py" --dry-run
+
+python -B tools/swarm_ctl.py tree --swarm hzm-r1 --repo demo-project
+python -B tools/swarm_ctl.py complete --swarm hzm-r1 --repo demo-project --node <node_id> --status completed
+python -B tools/swarm_ctl.py apply --repo demo-project --artifact <artifact_dir>
+python -B tools/swarm_ctl.py halt --swarm hzm-r1 --repo demo-project --by colin --reason "Stop wave"
+```
+
+- **Async job lifetime:** `DISPATCHED_ASYNC` jobs remain counted against `max_concurrency`, hold their worktree, and keep the wave `PENDING` until idempotent `complete` or `reconcile`.
+- **Durable write artifacts:** Before recycling any write worktree, `swarm_ctl` captures both modified tracked files and new untracked files into a SHA-256-verified `changes.patch` + `manifest.json` and checks every touched file against `owned_files` (retaining the worktree dirty if collection fails or a scope violation occurs).
+- **Identical dispatch rules:** Direct `spawn` and `fanout` call the exact same write-scope validator and propagate `owned_files` into the worker envelope.
+
+---
+
+## 6. Per-Platform Pro Allocation Monitor (`tools/alloc_watch.py`)
+
+```powershell
+# Quick status (TTL-cached receipt scan, zero API tokens)
+python -B tools/alloc_watch.py --root <HZM_ROOT> status
+
+# Anchor from a 2-second UI glance (auto-resets to 100% once reset time passes)
+python -B tools/alloc_watch.py --root <HZM_ROOT> set --platform google --remaining-pct 15 --reset-in-hours 3
+
+# Pre-flight check before launching a wave (exit 4 if EXHAUSTED or <= floor)
+python -B tools/alloc_watch.py --root <HZM_ROOT> check --platform google
+```
+
+- `cross_invoke.py` runs `alloc_watch.preflight_check` before live cloud dispatches and automatically marks a platform `EXHAUSTED` whenever a CLI hits a rate-limit / `429` / usage-limit error.
+- `seat_flag.py pickup --brief` prints **zero lines** when platforms are healthy and a single `Alloc [ALERT]: ...` line whenever any platform enters `WARN (<=20%)`, `CRITICAL (<=8%)`, or `EXHAUSTED`.
+
+---
+
+## 7. Known Real-World Platform Walls & How They Are Handled
+
+1. **Web/Desktop-only GUIs (ChatGPT Web, Claude Desktop GUI, Gemini Web) lack local headless ingress:** Handled cleanly via `mailbox_bridge` + `seat_bus.py export-packet / import-packet` rather than fragile GUI scraping.
+2. **Windows vs. WSL Codex auth & filesystem performance:** Native Windows `codex.exe` avoids `/mnt/c` I/O overhead; `mira-wsl` (`wsl_codex_cli`) stays available automatically if native sandbox auth differs from WSL `~/.codex`.
+3. **Headless permission-prompt hangs:** Drivers pass explicit non-interactive flags (`claude -p --permission-mode plan|acceptEdits`, `codex exec -s read-only|workspace-write`, `agy -p --mode plan|accept-edits`) with closed stdin EOF and explicit timeouts.
+4. **No mid-turn injection into a live streaming chat:** Solved by two complementary modes — async `seat_bus` (read at turn boundaries via `seat_flag pickup`) and headless fresh/resumed turns via `cross_invoke`.
+5. **Closed subscription quota meters:** Neither Claude Pro, ChatGPT Pro, nor Google Pro exposes an official local unauthenticated remaining-% endpoint; `alloc_watch` stays honest (`UNKNOWN` until anchored) and combines fast manual UI anchors + auto-reset timers + passive receipt burn counting + automatic `429`/limit-hit tripping.
+6. **Cloud Drive mirrors are not lock servers:** Immutable write-once messages + per-seat `_acks/<seat>.json` cursors need zero distributed locks; single-host OS locks (`O_CREAT | O_EXCL`) govern only local worktrees and swarm spawns.

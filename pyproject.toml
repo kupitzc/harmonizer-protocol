@@ -46,6 +46,32 @@ packages = ["src/harmonizer_protocol"]
 [tool.hatch.build.targets.wheel.force-include]
 "schemas" = "harmonizer_protocol/schemas"
 
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src",
+    "schemas",
+    "cockpit",
+    "docs",
+    "examples",
+    "skills",
+    "tests",
+    "LICENSE",
+    "README.md",
+    "SPEC.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "pyproject.toml",
+    "uv.lock",
+]
+exclude = [
+    ".hzm/**",
+    "**/.hzm/**",
+    ".cache/**",
+    "**/.cache/**",
+    "**/__pycache__/**",
+    "**/*.pyc",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

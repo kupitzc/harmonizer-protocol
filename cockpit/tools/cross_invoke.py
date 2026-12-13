@@ -1,0 +1,1437 @@
+#!/usr/bin/env python3
+"""Platform- and format-agnostic cross-seat invocation engine (harmonizer.invoke_receipt.v1).
+
+Supports heterogeneous CLIs, local models, HTTP services, custom command templates, and
+CLI-less web/desktop seats through one normalized envelope and receipt format.
+
+Built-in drivers:
+  claude_cli     Claude Code CLI (`claude -p --output-format json`)
+  codex_cli      Native OpenAI Codex CLI (`codex exec --json -o <file> -`)
+  wsl_codex_cli  OpenAI Codex CLI inside WSL (auto Windows <-> /mnt/<drive> translation)
+  agy_cli        Antigravity CLI (`agy -p --output-format json`)
+  agy_service    Antigravity local ConversationService HTTP+JSON API
+  gemini_cli     Google Gemini CLI (`gemini -p "" --output-format json`)
+  ollama_cli     Local Ollama CLI (`ollama run <model>`, hosting=local)
+  command        Universal argv template for any future CLI/API wrapper (no shell=True)
+  mailbox_bridge CLI-less / web / desktop seat fallback via seat_bus copy-paste packet
+
+Safety invariants:
+- Explicit human direction required (`--authorized-by <human>` or `HZM_AUTHORIZED_BY`) for live runs.
+- Defaults strictly to `--mode read-only`.
+- Local-only repos (`visibility=local_only`) hard-block cloud/hosted drivers (exit 4).
+- Auditor role (`--role auditor`) enforces read-only, `max_nested=0`, and cross-model family disjointness.
+- Hard depth cap (`HZM_CALL_DEPTH` / `--max-depth`) prevents runaway recursion / ping-pong.
+- All prompts travel over stdin or prompt files — zero `shell=True`, zero Windows argv truncation.
+
+Usage:
+  python -B tools/cross_invoke.py probe [--json]
+  python -B tools/cross_invoke.py register --seat mira --driver wsl_codex_cli --model-family openai ...
+  python -B tools/cross_invoke.py invoke --from neon --to claude --repo my-app \
+      --authorized-by human --mode read-only --prompt "Audit tools/seat_bus.py" [--dry-run] [--json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import alloc_watch
+import seat_bus
+from hzm_paths import (
+    GLOBAL_REPO_ID,
+    adapters_registry_path,
+    atomic_write_json,
+    check_safe_text,
+    clean_channel,
+    clean_seat,
+    discover_root,
+    resolve_repo,
+    runs_dir,
+    use_utf8_output,
+    utc_compact_str,
+    utc_now_str,
+    win_to_wsl_path,
+)
+
+REGISTRY_SCHEMA = "harmonizer.adapter_registry.v1"
+RECEIPT_SCHEMA = "harmonizer.invoke_receipt.v1"
+
+VALID_DRIVERS = (
+    "claude_cli",
+    "codex_cli",
+    "wsl_codex_cli",
+    "agy_cli",
+    "agy_service",
+    "gemini_cli",
+    "ollama_cli",
+    "command",
+    "mailbox_bridge",
+)
+VALID_MODES = ("read-only", "workspace-write")
+VALID_ROLES = ("worker", "builder", "auditor", "third_man", "watchman", "advisor")
+VALID_HOSTINGS = ("cloud", "local", "manual")
+ENFORCEABLE_READ_ONLY_DRIVERS = frozenset(
+    {"claude_cli", "codex_cli", "wsl_codex_cli", "agy_cli", "ollama_cli", "mailbox_bridge"}
+)
+HARD_MAX_DEPTH = 4
+DEFAULT_MAX_DEPTH = 2
+
+
+class PolicyRefusalError(PermissionError):
+    """Raised when an invocation violates human-direction, privacy, audit, or depth rules (exit 4)."""
+
+
+@dataclass
+class AdapterSpec:
+    seat: str
+    driver: str
+    binary: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    model_family: str = "unknown"
+    hosting: str = "cloud"
+    supports_write: bool = True
+    enforceable_read_only: bool = False
+    cmd_template: list[str] = field(default_factory=list)
+    extra_args: list[str] = field(default_factory=list)
+    wsl_distro: str | None = None
+    wsl_binary: str | None = None
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.enforceable_read_only and self.driver in ENFORCEABLE_READ_ONLY_DRIVERS:
+            self.enforceable_read_only = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AdapterSpec:
+        driver = str(data.get("driver") or "")
+        if driver not in VALID_DRIVERS:
+            raise ValueError(f"Unsupported driver {driver!r}; valid: {', '.join(VALID_DRIVERS)}")
+        hosting = str(data.get("hosting") or ("local" if driver == "ollama_cli" else "manual" if driver == "mailbox_bridge" else "cloud"))
+        if hosting not in VALID_HOSTINGS:
+            raise ValueError(f"Unsupported hosting {hosting!r}")
+        default_ero = driver in ENFORCEABLE_READ_ONLY_DRIVERS
+        return cls(
+            seat=clean_seat(str(data["seat"])),
+            driver=driver,
+            binary=str(data["binary"]) if data.get("binary") else None,
+            model=str(data["model"]) if data.get("model") else None,
+            effort=str(data["effort"]) if data.get("effort") else None,
+            model_family=str(data.get("model_family") or "unknown").strip().lower(),
+            hosting=hosting,
+            supports_write=bool(data.get("supports_write", driver not in ("ollama_cli", "mailbox_bridge"))),
+            enforceable_read_only=bool(data.get("enforceable_read_only", default_ero)),
+            cmd_template=[str(x) for x in (data.get("cmd_template") or [])],
+            extra_args=[str(x) for x in (data.get("extra_args") or [])],
+            wsl_distro=str(data["wsl_distro"]) if data.get("wsl_distro") else None,
+            wsl_binary=str(data["wsl_binary"]) if data.get("wsl_binary") else None,
+            notes=str(data.get("notes") or ""),
+        )
+
+
+def _probe_version(cmd: list[str], timeout_sec: float = 4.0) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+        )
+        out = (proc.stdout or proc.stderr or "").strip().splitlines()
+        first = out[0][:120] if out else ""
+        return proc.returncode == 0, first
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)[:120]
+
+
+def _find_binary(names: list[str], extra_paths: list[Path] | None = None) -> str | None:
+    for name in names:
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    for cand in extra_paths or []:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _probe_wsl_binary(binary_name: str = "codex") -> str | None:
+    if platform.system().lower() != "windows":
+        return None
+    wsl = shutil.which("wsl")
+    if not wsl:
+        return None
+    try:
+        proc = subprocess.run(
+            [wsl, "bash", "-lc", f'command -v {binary_name} 2>/dev/null || ls -1 "$HOME/.local/bin/{binary_name}" 2>/dev/null || true'],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+        )
+        line = (proc.stdout or "").strip().splitlines()
+        if proc.returncode == 0 and line and line[0].startswith("/"):
+            return line[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[str, Any]]:
+    """Dynamically detect available local AI CLIs and interfaces on this host without spending tokens."""
+    home = Path.home()
+    local_app = Path(os.environ.get("LOCALAPPDATA", "")) if os.environ.get("LOCALAPPDATA") else None
+
+    claude_bin = _find_binary(["claude", "claude.exe"], [home / ".local" / "bin" / "claude.exe", home / ".local" / "bin" / "claude"])
+    agy_extras = [home / ".local" / "bin" / "agy"]
+    if local_app:
+        agy_extras.insert(0, local_app / "agy" / "bin" / "agy.exe")
+    agy_bin = _find_binary(["agy", "agy.exe"], agy_extras)
+    gemini_bin = _find_binary(["gemini", "gemini.exe"])
+    codex_path_bin = _find_binary(["codex", "codex.exe"])
+    codex_sandbox_bin = _find_binary([], [home / ".codex" / ".sandbox-bin" / "codex.exe"])
+    wsl_codex_bin = _probe_wsl_binary("codex")
+    ollama_extras = [local_app / "Programs" / "Ollama" / "ollama.exe"] if local_app else []
+    ollama_bin = _find_binary(["ollama", "ollama.exe"], ollama_extras)
+    agy_service_ready = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
+
+    discovered: dict[str, dict[str, Any]] = {}
+
+    def record(spec: AdapterSpec, available: bool, version_cmd: list[str] | None = None) -> None:
+        ver = ""
+        if available and check_versions and version_cmd:
+            ok, ver = _probe_version(version_cmd)
+            if not ok and not ver:
+                ver = "probe_failed"
+        discovered[spec.seat] = {
+            **spec.to_dict(),
+            "available": available,
+            "version": ver,
+            "source": "auto_probe",
+        }
+
+    # Claude
+    record(
+        AdapterSpec(
+            seat="claude",
+            driver="claude_cli" if claude_bin else "mailbox_bridge",
+            binary=claude_bin,
+            model_family="anthropic",
+            hosting="cloud" if claude_bin else "manual",
+            supports_write=bool(claude_bin),
+            notes="Claude Code CLI" if claude_bin else "Fallback to seat_bus copy-paste bridge",
+        ),
+        available=bool(claude_bin),
+        version_cmd=[claude_bin, "--version"] if claude_bin else None,
+    )
+
+    # Neon (Antigravity CLI -> Gemini CLI -> mailbox)
+    if agy_bin:
+        record(
+            AdapterSpec(
+                seat="neon",
+                driver="agy_cli",
+                binary=agy_bin,
+                model_family="google",
+                hosting="cloud",
+                supports_write=True,
+                notes="Antigravity CLI (agy -p)" + ("; agy_service also available in-session" if agy_service_ready else ""),
+            ),
+            available=True,
+            version_cmd=[agy_bin, "--version"],
+        )
+    elif gemini_bin:
+        record(
+            AdapterSpec(
+                seat="neon",
+                driver="gemini_cli",
+                binary=gemini_bin,
+                model_family="google",
+                hosting="cloud",
+                supports_write=True,
+                notes="Gemini CLI",
+            ),
+            available=True,
+            version_cmd=[gemini_bin, "--version"],
+        )
+    else:
+        record(
+            AdapterSpec(
+                seat="neon",
+                driver="mailbox_bridge",
+                model_family="google",
+                hosting="manual",
+                supports_write=False,
+                notes="Fallback to seat_bus copy-paste bridge",
+            ),
+            available=False,
+        )
+
+    # Mira (native codex on PATH -> native Windows sandbox-bin -> WSL codex -> mailbox)
+    if codex_path_bin:
+        record(
+            AdapterSpec(
+                seat="mira",
+                driver="codex_cli",
+                binary=codex_path_bin,
+                model_family="openai",
+                hosting="cloud",
+                supports_write=True,
+                notes="Native Codex CLI on PATH",
+            ),
+            available=True,
+            version_cmd=[codex_path_bin, "--version"],
+        )
+    elif codex_sandbox_bin:
+        record(
+            AdapterSpec(
+                seat="mira",
+                driver="codex_cli",
+                binary=codex_sandbox_bin,
+                model_family="openai",
+                hosting="cloud",
+                supports_write=True,
+                notes="Native Windows Codex Desktop CLI" + ("; WSL codex also available via mira-wsl" if wsl_codex_bin else ""),
+            ),
+            available=True,
+            version_cmd=[codex_sandbox_bin, "--version"],
+        )
+    elif wsl_codex_bin:
+        record(
+            AdapterSpec(
+                seat="mira",
+                driver="wsl_codex_cli",
+                binary=shutil.which("wsl"),
+                wsl_binary=wsl_codex_bin,
+                model_family="openai",
+                hosting="cloud",
+                supports_write=True,
+                notes="Codex CLI via WSL bridge",
+            ),
+            available=True,
+            version_cmd=[shutil.which("wsl") or "wsl", "--exec", wsl_codex_bin, "--version"],
+        )
+    else:
+        record(
+            AdapterSpec(
+                seat="mira",
+                driver="mailbox_bridge",
+                model_family="openai",
+                hosting="manual",
+                supports_write=False,
+                notes="Fallback to seat_bus copy-paste bridge",
+            ),
+            available=False,
+        )
+
+    # Optional aliases: agy-service, mira-wsl, gemini, local/pip, web-mira
+    if agy_service_ready:
+        record(
+            AdapterSpec(
+                seat="neon-service",
+                driver="agy_service",
+                model_family="google",
+                hosting="cloud",
+                supports_write=True,
+                notes="Antigravity local ConversationService HTTP+JSON (async)",
+            ),
+            available=True,
+        )
+    if wsl_codex_bin and discovered["mira"]["driver"] != "wsl_codex_cli":
+        record(
+            AdapterSpec(
+                seat="mira-wsl",
+                driver="wsl_codex_cli",
+                binary=shutil.which("wsl"),
+                wsl_binary=wsl_codex_bin,
+                model_family="openai",
+                hosting="cloud",
+                supports_write=True,
+                notes="Codex CLI via WSL bridge (fallback if native Windows sandbox auth differs)",
+            ),
+            available=True,
+            version_cmd=[shutil.which("wsl") or "wsl", "--exec", wsl_codex_bin, "--version"],
+        )
+    if gemini_bin:
+        record(
+            AdapterSpec(
+                seat="gemini",
+                driver="gemini_cli",
+                binary=gemini_bin,
+                model_family="google",
+                hosting="cloud",
+                supports_write=True,
+                notes="Google Gemini CLI",
+            ),
+            available=True,
+            version_cmd=[gemini_bin, "--version"],
+        )
+    record(
+        AdapterSpec(
+            seat="local",
+            driver="ollama_cli" if ollama_bin else "mailbox_bridge",
+            binary=ollama_bin,
+            model="qwen3:8b",
+            model_family="local_oss",
+            hosting="local" if ollama_bin else "manual",
+            supports_write=False,
+            notes="100% local Ollama model (safe for local_only shards)" if ollama_bin else "Ollama not found",
+        ),
+        available=bool(ollama_bin),
+        version_cmd=[ollama_bin, "--version"] if ollama_bin else None,
+    )
+    record(
+        AdapterSpec(
+            seat="web-mira",
+            driver="mailbox_bridge",
+            model_family="openai",
+            hosting="manual",
+            supports_write=False,
+            notes="Manual copy-paste packet bridge for ChatGPT Web / Desktop",
+        ),
+        available=True,
+    )
+    return discovered
+
+
+def load_custom_adapters(root: Path) -> dict[str, AdapterSpec]:
+    reg_path = adapters_registry_path(root)
+    if not reg_path.is_file():
+        return {}
+    data = json.loads(reg_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != REGISTRY_SCHEMA:
+        raise ValueError(f"Malformed adapter registry: {reg_path}")
+    raw = data.get("adapters") or {}
+    if not isinstance(raw, dict):
+        raise TypeError("adapters must be a JSON object")
+    return {clean_seat(k): AdapterSpec.from_dict({**v, "seat": k}) for k, v in raw.items()}
+
+
+def register_adapter(root: Path, spec: AdapterSpec) -> dict[str, Any]:
+    reg_path = adapters_registry_path(root)
+    existing = load_custom_adapters(root) if reg_path.is_file() else {}
+    existing[spec.seat] = spec
+    payload = {
+        "schema_version": REGISTRY_SCHEMA,
+        "updated_utc": utc_now_str(),
+        "adapters": {k: v.to_dict() for k, v in sorted(existing.items())},
+    }
+    atomic_write_json(reg_path, payload)
+    return {
+        "schema_version": REGISTRY_SCHEMA,
+        "status": "PASS",
+        "action": "register",
+        "path": str(reg_path),
+        "adapter": spec.to_dict(),
+    }
+
+
+def resolve_adapter(root: Path, seat: str, *, driver_override: str | None = None, model_override: str | None = None) -> AdapterSpec:
+    target = clean_seat(seat)
+    custom = load_custom_adapters(root)
+    if target in custom:
+        spec = custom[target]
+    else:
+        probed = auto_discover_adapters(check_versions=False)
+        if target in probed:
+            spec = AdapterSpec.from_dict(probed[target])
+        elif target.startswith("mira"):
+            spec = AdapterSpec.from_dict({**probed["mira"], "seat": target})
+        elif target.startswith("claude"):
+            spec = AdapterSpec.from_dict({**probed["claude"], "seat": target})
+        elif target.startswith("neon"):
+            spec = AdapterSpec.from_dict({**probed["neon"], "seat": target})
+        elif target.startswith(("pip", "local")):
+            spec = AdapterSpec.from_dict({**probed["local"], "seat": target})
+        else:
+            spec = AdapterSpec(
+                seat=target,
+                driver="mailbox_bridge",
+                model_family="unknown",
+                hosting="manual",
+                supports_write=False,
+                notes="Unregistered seat; using platform-agnostic mailbox_bridge",
+            )
+    if driver_override:
+        if driver_override not in VALID_DRIVERS:
+            raise ValueError(f"Unknown driver {driver_override!r}")
+        spec = AdapterSpec(**{**spec.to_dict(), "driver": driver_override})
+    if model_override:
+        spec = AdapterSpec(**{**spec.to_dict(), "model": model_override})
+    return spec
+
+
+def _caller_model_family(root: Path, from_seat: str) -> str:
+    try:
+        return resolve_adapter(root, from_seat).model_family
+    except (OSError, ValueError, TypeError, KeyError):
+        return "unknown"
+
+
+def build_prompt_envelope(
+    *,
+    from_seat: str,
+    to_seat: str,
+    repo_id: str,
+    role: str,
+    mode: str,
+    authorized_by: str,
+    prompt: str,
+    channel: str,
+    request_msg_id: str | None,
+    swarm_id: str | None,
+    depth: int,
+    max_depth: int,
+    max_nested: int,
+    owned_files: list[str],
+    coords: list[str],
+    refs: list[str],
+) -> str:
+    """Compact structured header wrapping the task prompt so any interface/CLI gets exact context."""
+    lines = [
+        "[HARMONIZER CROSS-INVOKE ENVELOPE]",
+        f"from={from_seat} | to={to_seat} | role={role} | mode={mode} | repo={repo_id}",
+        f"authorized_by={authorized_by} | channel={channel} | depth={depth}/{max_depth} | max_nested={max_nested}",
+    ]
+    if request_msg_id:
+        lines.append(f"reply_to={request_msg_id}")
+    if swarm_id:
+        lines.append(f"swarm_id={swarm_id}")
+    if owned_files:
+        lines.append(f"owned_files={', '.join(owned_files)}")
+    if coords:
+        lines.append(f"coords={', '.join(coords)}")
+    if refs:
+        lines.append(f"refs={', '.join(refs)}")
+    if role == "auditor":
+        lines.append("constraint=READ-ONLY INDEPENDENT AUDIT: do not edit files; report findings and unchecked scope.")
+    elif mode == "read-only":
+        lines.append("constraint=READ-ONLY: inspect and respond without mutating workspace files.")
+    elif mode == "workspace-write" and owned_files:
+        lines.append(f"constraint=WRITE-SCOPED: modify ONLY declared owned_files ({', '.join(owned_files)}).")
+    lines.extend(["--- TASK ---", prompt.strip()])
+    return "\n".join(lines) + "\n"
+
+
+def build_driver_command(
+    spec: AdapterSpec,
+    *,
+    cwd: Path,
+    mode: str,
+    prompt_file: Path,
+    output_file: Path,
+    session_id: str | None = None,
+    timeout_sec: int = 300,
+    add_dirs: list[Path] | None = None,
+) -> tuple[list[str], str]:
+    """Build explicit argv list (NEVER shell=True) and prompt delivery mode ('stdin' or 'file')."""
+    drv = spec.driver
+    extra_dirs = add_dirs or []
+
+    if drv == "claude_cli":
+        binary = spec.binary or _find_binary(["claude", "claude.exe"])
+        if not binary:
+            raise RuntimeError("claude_cli binary not found; run probe or register --binary")
+        perm = "plan" if mode == "read-only" else "acceptEdits"
+        cmd = [binary, "-p", "--output-format", "json", "--permission-mode", perm]
+        if spec.model:
+            cmd.extend(["--model", spec.model])
+        if spec.effort:
+            cmd.extend(["--effort", spec.effort])
+        if session_id:
+            cmd.extend(["--resume", session_id])
+        else:
+            cmd.append("--no-session-persistence")
+        for d in extra_dirs:
+            cmd.extend(["--add-dir", str(d)])
+        cmd.extend(spec.extra_args)
+        return cmd, "stdin"
+
+    if drv == "codex_cli":
+        binary = spec.binary or _find_binary(["codex", "codex.exe"])
+        if not binary:
+            raise RuntimeError("codex_cli binary not found; run probe or register --binary")
+        sandbox = "read-only" if mode == "read-only" else "workspace-write"
+        cmd = [
+            binary,
+            "exec",
+            "-s",
+            sandbox,
+            "-C",
+            str(cwd),
+            "--json",
+            "-o",
+            str(output_file),
+            "--skip-git-repo-check",
+            "--ephemeral",
+        ]
+        if spec.model:
+            cmd.extend(["-m", spec.model])
+        for d in extra_dirs:
+            cmd.extend(["--add-dir", str(d)])
+        cmd.extend(spec.extra_args)
+        cmd.append("-")
+        return cmd, "stdin"
+
+    if drv == "wsl_codex_cli":
+        wsl_exe = spec.binary or shutil.which("wsl")
+        wsl_codex = spec.wsl_binary or _probe_wsl_binary("codex")
+        if not wsl_exe or not wsl_codex:
+            raise RuntimeError("wsl_codex_cli requires wsl and codex inside WSL")
+        sandbox = "read-only" if mode == "read-only" else "workspace-write"
+        cmd = [wsl_exe]
+        if spec.wsl_distro:
+            cmd.extend(["-d", spec.wsl_distro])
+        cmd.extend(
+            [
+                "--exec",
+                wsl_codex,
+                "exec",
+                "-s",
+                sandbox,
+                "-C",
+                win_to_wsl_path(cwd),
+                "--json",
+                "-o",
+                win_to_wsl_path(output_file),
+                "--skip-git-repo-check",
+                "--ephemeral",
+            ]
+        )
+        if spec.model:
+            cmd.extend(["-m", spec.model])
+        for d in extra_dirs:
+            cmd.extend(["--add-dir", win_to_wsl_path(d)])
+        cmd.extend(spec.extra_args)
+        cmd.append("-")
+        return cmd, "stdin"
+
+    if drv == "agy_cli":
+        binary = spec.binary or _find_binary(["agy", "agy.exe"])
+        if not binary:
+            raise RuntimeError("agy_cli binary not found; run probe or register --binary")
+        agy_mode = "plan" if mode == "read-only" else "accept-edits"
+        cmd = [binary, "-p", "--output-format", "json", "--mode", agy_mode, "--print-timeout", f"{int(timeout_sec)}s"]
+        if mode == "read-only":
+            cmd.append("--sandbox")
+        if spec.model:
+            cmd.extend(["--model", spec.model])
+        if spec.effort:
+            cmd.extend(["--effort", spec.effort])
+        if session_id:
+            cmd.extend(["--conversation", session_id])
+        for d in extra_dirs:
+            cmd.extend(["--add-dir", str(d)])
+        cmd.extend(spec.extra_args)
+        return cmd, "stdin"
+
+    if drv == "gemini_cli":
+        binary = spec.binary or _find_binary(["gemini", "gemini.exe"])
+        if not binary:
+            raise RuntimeError("gemini_cli binary not found; run probe or register --binary")
+        cmd = [binary, "-p", "", "--output-format", "json"]
+        if spec.model:
+            cmd.extend(["-m", spec.model])
+        cmd.extend(spec.extra_args)
+        return cmd, "stdin"
+
+    if drv == "ollama_cli":
+        binary = spec.binary or _find_binary(["ollama", "ollama.exe"])
+        if not binary:
+            raise RuntimeError("ollama_cli binary not found")
+        model = spec.model or "qwen3:8b"
+        return [binary, "run", model, *spec.extra_args], "stdin"
+
+    if drv == "command":
+        if not spec.cmd_template:
+            raise ValueError("command driver requires a non-empty cmd_template")
+        subs = {
+            "python": sys.executable,
+            "cwd": str(cwd),
+            "prompt_file": str(prompt_file),
+            "output_file": str(output_file),
+            "mode": mode,
+            "model": spec.model or "",
+            "seat": spec.seat,
+        }
+        cmd = []
+        for tok in spec.cmd_template:
+            out_tok = tok
+            for k, v in subs.items():
+                out_tok = out_tok.replace("{" + k + "}", v)
+            cmd.append(out_tok)
+        cmd.extend(spec.extra_args)
+        return cmd, "stdin"
+
+    raise ValueError(f"Driver {drv!r} does not use subprocess argv")
+
+
+def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[str, str | None, dict[str, Any]]:
+    """Normalize heterogeneous CLI outputs into (reply_text, remote_session_id, meta)."""
+    meta: dict[str, Any] = {}
+    session_id: str | None = None
+
+    if output_file.is_file():
+        file_text = output_file.read_text(encoding="utf-8", errors="replace").strip()
+        if file_text:
+            # Codex JSONL stdout may still carry thread_id metadata
+            for line in stdout.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                    if isinstance(ev, dict):
+                        sid = ev.get("thread_id") or ev.get("session_id")
+                        if isinstance(sid, str):
+                            session_id = sid
+                except json.JSONDecodeError:
+                    continue
+            return file_text, session_id, meta
+
+    raw = stdout.strip()
+    if not raw:
+        return "", None, meta
+
+    if driver in ("claude_cli", "agy_cli", "gemini_cli", "command"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                sid = obj.get("session_id") or obj.get("conversationId") or obj.get("conversation_id") or obj.get("handle")
+                if isinstance(sid, str):
+                    session_id = sid
+                for key in ("total_cost_usd", "is_error", "duration_ms", "num_turns", "model", "async", "handle"):
+                    if key in obj:
+                        meta[key] = obj[key]
+                for text_key in ("result", "response", "text", "output", "message"):
+                    val = obj.get(text_key)
+                    if isinstance(val, str):
+                        return val.strip(), session_id, meta
+                if obj.get("async") is True:
+                    return f"Accepted async job {session_id or '(pending)'}", session_id, meta
+        except json.JSONDecodeError:
+            pass
+
+    if driver in ("codex_cli", "wsl_codex_cli"):
+        texts: list[str] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            sid = ev.get("thread_id") or ev.get("session_id")
+            if isinstance(sid, str):
+                session_id = sid
+            item = ev.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                texts.append(item["text"].strip())
+            elif isinstance(ev.get("text"), str) and ev.get("type") in ("message", "result", "final"):
+                texts.append(ev["text"].strip())
+        if texts:
+            return "\n\n".join(texts), session_id, meta
+
+    return raw, session_id, meta
+
+
+def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[str, str | None, dict[str, Any]]:
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if not addr or not csrf:
+        raise RuntimeError("agy_service requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN in environment")
+    body: dict[str, Any] = {
+        "title": title[:100],
+        "tags": ["hzm-cross-invoke", f"seat:{spec.seat}"],
+        "prompt": [{"text": prompt}],
+    }
+    if spec.model:
+        body["model"] = spec.model
+    proj = os.environ.get("ANTIGRAVITY_PROJECT_ID")
+    if proj:
+        body["projectId"] = proj
+    req = urllib.request.Request(
+        f"http://{addr}/product.v1.ConversationService/CreateConversation",
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"ConversationService request failed: {exc}") from exc
+    conv = parsed.get("conversation") if isinstance(parsed, dict) else None
+    conv_id = conv.get("id") if isinstance(conv, dict) else None
+    run_state = ((conv or {}).get("state") or {}).get("runState") if isinstance(conv, dict) else None
+    return (
+        f"Dispatched Antigravity conversation {conv_id or '(unknown)'} (state={run_state or 'unknown'})",
+        conv_id,
+        {"run_state": run_state},
+    )
+
+
+def query_agy_service_status(conversation_id: str) -> dict[str, Any]:
+    """Check status of a previously dispatched Antigravity ConversationService job."""
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if not addr or not csrf:
+        return {"reachable": False, "run_state": None, "summary": "ConversationService env unavailable"}
+    req = urllib.request.Request(
+        f"http://{addr}/product.v1.ConversationService/GetConversation",
+        data=json.dumps({"conversationId": conversation_id}).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        return {"reachable": False, "run_state": None, "summary": str(exc)}
+    state = (parsed.get("state") or {}) if isinstance(parsed, dict) else {}
+    return {
+        "reachable": True,
+        "run_state": state.get("runState"),
+        "summary": state.get("summary") or "",
+    }
+
+
+def invoke_seat(
+    root: Path,
+    *,
+    from_seat: str,
+    to_seat: str,
+    repo_arg: str | None,
+    prompt: str,
+    subject: str | None = None,
+    mode: str = "read-only",
+    role: str = "worker",
+    authorized_by: str | None = None,
+    channel: str | None = None,
+    driver_override: str | None = None,
+    model_override: str | None = None,
+    cwd_override: Path | None = None,
+    session_id: str | None = None,
+    timeout_sec: int = 300,
+    swarm_id: str | None = None,
+    parent_run_id: str | None = None,
+    depth: int | None = None,
+    max_depth: int | None = None,
+    max_nested: int = 0,
+    owned_files: list[str] | None = None,
+    isolated_readonly_snapshot: bool = False,
+    coords: list[str] | None = None,
+    refs: list[str] | None = None,
+    post_to_bus: bool = True,
+    dry_run: bool = False,
+    ignore_alloc: bool = False,
+) -> dict[str, Any]:
+    caller = clean_seat(from_seat)
+    target = clean_seat(to_seat)
+    if mode not in VALID_MODES:
+        raise ValueError(f"Invalid mode {mode!r}; expected one of {', '.join(VALID_MODES)}")
+    if role not in VALID_ROLES:
+        raise ValueError(f"Invalid role {role!r}; expected one of {', '.join(VALID_ROLES)}")
+    if not prompt.strip():
+        raise ValueError("Invocation prompt must be non-empty")
+
+    # 1. Resolve repo visibility & privacy boundaries
+    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    eff_cwd = cwd_override.resolve() if cwd_override else repo_path
+    if not eff_cwd.is_dir():
+        raise ValueError(f"Working directory does not exist: {eff_cwd}")
+
+    # 2. Enforce depth and nesting ceilings
+    env_depth = int(os.environ.get("HZM_CALL_DEPTH", "0"))
+    eff_depth = env_depth + 1 if depth is None else int(depth)
+    env_max_depth = int(os.environ.get("HZM_MAX_DEPTH", str(DEFAULT_MAX_DEPTH)))
+    eff_max_depth = min(HARD_MAX_DEPTH, env_max_depth if max_depth is None else int(max_depth))
+    env_allowed_nested = os.environ.get("HZM_ALLOWED_NESTED")
+    if env_allowed_nested is not None and int(env_allowed_nested) <= 0 and not dry_run:
+        raise PolicyRefusalError("Nested cross-invocation is disabled for this worker (HZM_ALLOWED_NESTED=0).")
+    if eff_depth > eff_max_depth:
+        raise PolicyRefusalError(
+            f"Call depth {eff_depth} exceeds max_depth={eff_max_depth} (anti-recursion circuit breaker)."
+        )
+
+    # 3. Resolve adapter spec
+    spec = resolve_adapter(root, target, driver_override=driver_override, model_override=model_override)
+
+    # 4. Human-direction authorization gate (mandatory for live non-mailbox runs)
+    auth = (authorized_by or os.environ.get("HZM_AUTHORIZED_BY") or "").strip()
+    if not auth and not dry_run and spec.driver != "mailbox_bridge":
+        raise PolicyRefusalError(
+            "Live cross-seat invocation requires explicit human direction (--authorized-by <name> or HZM_AUTHORIZED_BY)."
+        )
+    auth_label = auth or "(dry-run-unauthorized)"
+
+    # 5. Privacy & local-only firewall
+    if vis == "local_only" and spec.hosting == "cloud":
+        raise PolicyRefusalError(
+            f"Privacy firewall: repo {repo_id!r} is local_only; refusing cloud driver {spec.driver!r} for seat {target!r}. "
+            "Route local_only shards to a hosting='local' adapter (e.g. ollama_cli)."
+        )
+    if vis == "public" and "private-voice" in prompt.lower():
+        raise PolicyRefusalError("Privacy firewall: refusing to pass private voice reference on a public repo.")
+    check_safe_text([subject or "", prompt, *(coords or []), *(refs or [])], allow_local_paths=(vis == "local_only"))
+
+    # 6. Auditor role hard invariants (BEAST_MODE_SWARM_PROTOCOL)
+    if role == "auditor":
+        if mode != "read-only":
+            raise PolicyRefusalError("Auditor role must run in mode='read-only'.")
+        if max_nested != 0:
+            raise PolicyRefusalError("Auditor role must enforce max_nested=0.")
+        if target == caller:
+            raise PolicyRefusalError("Auditor seat cannot equal caller seat (no self-audit).")
+        if not spec.enforceable_read_only and not isolated_readonly_snapshot:
+            raise PolicyRefusalError(
+                f"Adapter {target!r} ({spec.driver}) does not enforce read-only isolation at launch. "
+                "Use an enforceable read-only adapter or run inside an isolated read-only snapshot."
+            )
+        caller_family = _caller_model_family(root, caller)
+        if caller_family != "unknown" and spec.model_family != "unknown" and caller_family == spec.model_family:
+            raise PolicyRefusalError(
+                f"Cross-model audit disjointness violated: caller {caller!r} and auditor {target!r} "
+                f"share model_family={caller_family!r}."
+            )
+
+    if mode == "workspace-write" and not spec.supports_write:
+        raise PolicyRefusalError(f"Adapter for seat {target!r} ({spec.driver}) does not support workspace-write mode.")
+
+    # 7. Prepare deterministic run ID, channel, and envelope
+    run_id = f"run_{utc_compact_str()}_{caller}_to_{target}_{uuid.uuid4().hex[:8]}"
+
+    # 7b. Per-platform atomic allocation reservation BEFORE live dispatch (prevents concurrent over-commit)
+    alloc_warning: str | None = None
+    alloc_reserved = False
+    if not dry_run and not ignore_alloc and spec.driver != "mailbox_bridge" and spec.model_family != "unknown":
+        resv = alloc_watch.reserve_run(root, platform=spec.model_family, run_id=run_id)
+        if resv["decision"] == "BLOCK":
+            raise PolicyRefusalError(f"Allocation guard blocked {target!r}: {resv['reason']}")
+        alloc_reserved = bool(resv.get("reserved"))
+        if resv["decision"] == "WARN":
+            alloc_warning = resv["reason"]
+    ch_name = clean_channel(channel) if channel else (
+        f"swarm--{swarm_id}" if swarm_id else f"dm--{'--'.join(sorted((caller, target)))}"
+    )
+    eff_subject = (subject or f"{role}: {prompt.strip().splitlines()[0][:72]}").strip()
+    owned_list = [str(f).strip() for f in (owned_files or []) if str(f).strip()]
+    coords_list = list(coords or [])
+    refs_list = list(refs or [])
+
+    run_dir = runs_dir(root) / run_id
+    prompt_file = run_dir / "prompt.txt"
+    output_file = run_dir / "last_message.txt"
+
+    cmd_preview: list[str] | None = None
+    if spec.driver not in ("agy_service", "mailbox_bridge"):
+        cmd_preview, _ = build_driver_command(
+            spec,
+            cwd=eff_cwd,
+            mode=mode,
+            prompt_file=prompt_file,
+            output_file=output_file,
+            session_id=session_id,
+            timeout_sec=timeout_sec,
+        )
+
+    envelope_text = build_prompt_envelope(
+        from_seat=caller,
+        to_seat=target,
+        repo_id=repo_id,
+        role=role,
+        mode=mode,
+        authorized_by=auth_label,
+        prompt=prompt,
+        channel=ch_name,
+        request_msg_id=None,
+        swarm_id=swarm_id,
+        depth=eff_depth,
+        max_depth=eff_max_depth,
+        max_nested=max_nested,
+        owned_files=owned_list,
+        coords=coords_list,
+        refs=refs_list,
+    )
+
+    if dry_run:
+        return {
+            "schema_version": RECEIPT_SCHEMA,
+            "status": "DRY_RUN",
+            "run_id": run_id,
+            "from_seat": caller,
+            "to_seat": target,
+            "repo_id": repo_id,
+            "visibility": vis,
+            "cwd": str(eff_cwd),
+            "role": role,
+            "mode": mode,
+            "owned_files": owned_list,
+            "isolated_readonly_snapshot": isolated_readonly_snapshot,
+            "authorized_by": auth_label,
+            "channel": ch_name,
+            "depth": eff_depth,
+            "max_depth": eff_max_depth,
+            "max_nested": max_nested,
+            "adapter": spec.to_dict(),
+            "planned_cmd": cmd_preview,
+            "envelope_preview": envelope_text,
+            "timestamp_utc": utc_now_str(),
+        }
+
+    # 8. Live dispatch: write request to seat_bus first (if enabled) so reply threads cleanly
+    request_msg_id: str | None = None
+    if post_to_bus:
+        req_kind = "audit_request" if role == "auditor" else "request"
+        sent = seat_bus.send_message(
+            root,
+            repo_arg=repo_id,
+            from_seat=caller,
+            to_seats=[target],
+            subject=eff_subject,
+            body=prompt,
+            channel=ch_name,
+            kind=req_kind,
+            swarm_id=swarm_id,
+            parent_run_id=parent_run_id,
+            depth=eff_depth,
+            coords=coords_list,
+            refs=refs_list,
+            allow_local_paths=(vis == "local_only"),
+        )
+        request_msg_id = sent["message"]["id"]
+
+    envelope_text = build_prompt_envelope(
+        from_seat=caller,
+        to_seat=target,
+        repo_id=repo_id,
+        role=role,
+        mode=mode,
+        authorized_by=auth_label,
+        prompt=prompt,
+        channel=ch_name,
+        request_msg_id=request_msg_id,
+        swarm_id=swarm_id,
+        depth=eff_depth,
+        max_depth=eff_max_depth,
+        max_nested=max_nested,
+        owned_files=owned_list,
+        coords=coords_list,
+        refs=refs_list,
+    )
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    prompt_file.write_text(envelope_text, encoding="utf-8", newline="\n")
+    request_record = {
+        "schema_version": RECEIPT_SCHEMA,
+        "run_id": run_id,
+        "from_seat": caller,
+        "to_seat": target,
+        "repo_id": repo_id,
+        "visibility": vis,
+        "cwd": str(eff_cwd),
+        "role": role,
+        "mode": mode,
+        "authorized_by": auth_label,
+        "channel": ch_name,
+        "request_msg_id": request_msg_id,
+        "swarm_id": swarm_id,
+        "parent_run_id": parent_run_id,
+        "depth": eff_depth,
+        "max_depth": eff_max_depth,
+        "max_nested": max_nested,
+        "adapter": spec.to_dict(),
+        "started_utc": utc_now_str(),
+    }
+    atomic_write_json(run_dir / "request.json", request_record)
+
+    t0 = time.monotonic()
+    status = "COMPLETED"
+    exit_code: int | None = 0
+    reply_text = ""
+    remote_session_id: str | None = None
+    driver_meta: dict[str, Any] = {}
+    packet_text: str | None = None
+    error_text = ""
+
+    if spec.driver == "mailbox_bridge":
+        status = "QUEUED_MANUAL"
+        if request_msg_id:
+            packet_text = seat_bus.export_packet(root, repo_arg=repo_id, msg_id=request_msg_id, channel=ch_name)
+        else:
+            packet_text = envelope_text
+        reply_text = f"Queued manual bridge packet for {target} on channel {ch_name}."
+    elif spec.driver == "agy_service":
+        try:
+            reply_text, remote_session_id, driver_meta = _dispatch_agy_service(envelope_text, spec, eff_subject)
+            status = "DISPATCHED_ASYNC"
+        except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+            status = "FAILED"
+            exit_code = 1
+            error_text = str(exc)
+    else:
+        assert cmd_preview is not None
+        child_env = os.environ.copy()
+        child_env.update(
+            {
+                "HZM_ROOT": str(root),
+                "HZM_SEAT": target,
+                "HZM_CALL_DEPTH": str(eff_depth),
+                "HZM_MAX_DEPTH": str(eff_max_depth),
+                "HZM_ALLOWED_NESTED": str(max_nested),
+                "HZM_PARENT_RUN_ID": run_id,
+                "HZM_AUTHORIZED_BY": auth_label,
+            }
+        )
+        if swarm_id:
+            child_env["HZM_SWARM_ID"] = swarm_id
+        try:
+            proc = subprocess.run(
+                cmd_preview,
+                input=envelope_text,
+                cwd=str(eff_cwd),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+                encoding="utf-8",
+                errors="replace",
+            )
+            exit_code = proc.returncode
+            (run_dir / "stdout.log").write_text(proc.stdout or "", encoding="utf-8", newline="\n")
+            (run_dir / "stderr.log").write_text(proc.stderr or "", encoding="utf-8", newline="\n")
+            reply_text, remote_session_id, driver_meta = parse_driver_output(spec.driver, proc.stdout or "", output_file)
+            if proc.returncode != 0:
+                status = "FAILED"
+                error_text = ((proc.stderr or proc.stdout or "").strip())[-1200:]
+            elif driver_meta.get("async") is True:
+                status = "DISPATCHED_ASYNC"
+        except subprocess.TimeoutExpired as exc:
+            status = "TIMEOUT"
+            exit_code = 124
+            error_text = f"Timed out after {timeout_sec}s: {exc}"
+        except OSError as exc:
+            status = "FAILED"
+            exit_code = 1
+            error_text = str(exc)
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+    # 8b. Idempotently settle per-platform allocation reservation & auto-detect rate-limit hits
+    if (alloc_reserved or (spec.driver != "mailbox_bridge" and spec.model_family != "unknown")) and status != "DISPATCHED_ASYNC":
+        raw_cost = driver_meta.get("total_cost_usd")
+        cost_val: float | None = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
+        rl_hit = status != "COMPLETED" and alloc_watch.detect_rate_limit_text(f"{error_text}\n{reply_text}")
+        alloc_watch.settle_run(
+            root,
+            platform=spec.model_family,
+            run_id=run_id,
+            cost_usd=cost_val,
+            rate_limited=rl_hit,
+            detail=error_text[:200] if rl_hit else "",
+        )
+
+    # 9. Post completed response back into seat_bus thread (unless queued manual or disabled)
+    reply_msg_id: str | None = None
+    if post_to_bus and status in ("COMPLETED", "FAILED", "TIMEOUT") and (reply_text or error_text):
+        reply_kind = "audit_verdict" if (role == "auditor" and status == "COMPLETED") else ("escalation" if status != "COMPLETED" else "reply")
+        body_to_post = reply_text if status == "COMPLETED" else f"[{status} exit={exit_code}]\n{error_text}"
+        # Redact any accidental personal user path from raw CLI stderr before posting to Git-tracked channel
+        safe_body = _redact_for_channel(body_to_post) if vis in ("private", "commercial") else body_to_post
+        posted = seat_bus.send_message(
+            root,
+            repo_arg=repo_id,
+            from_seat=target,
+            to_seats=[caller],
+            subject=f"Re: {eff_subject}",
+            body=safe_body,
+            channel=ch_name,
+            kind=reply_kind,
+            reply_to=request_msg_id,
+            swarm_id=swarm_id,
+            parent_run_id=run_id,
+            depth=eff_depth,
+            coords=coords_list,
+            refs=[f".hzm/runs/{run_id}/receipt.json"] if vis != "public" else [],
+            allow_local_paths=(vis == "local_only"),
+        )
+        reply_msg_id = posted["message"]["id"]
+
+    receipt: dict[str, Any] = {
+        "schema_version": RECEIPT_SCHEMA,
+        "status": status,
+        "run_id": run_id,
+        "from_seat": caller,
+        "to_seat": target,
+        "repo_id": repo_id,
+        "visibility": vis,
+        "cwd": str(eff_cwd),
+        "role": role,
+        "mode": mode,
+        "owned_files": owned_list,
+        "isolated_readonly_snapshot": isolated_readonly_snapshot,
+        "authorized_by": auth_label,
+        "channel": ch_name,
+        "request_msg_id": request_msg_id,
+        "reply_msg_id": reply_msg_id,
+        "swarm_id": swarm_id,
+        "parent_run_id": parent_run_id,
+        "depth": eff_depth,
+        "max_depth": eff_max_depth,
+        "max_nested": max_nested,
+        "driver": spec.driver,
+        "model": spec.model,
+        "model_family": spec.model_family,
+        "hosting": spec.hosting,
+        "exit_code": exit_code,
+        "elapsed_ms": elapsed_ms,
+        "remote_session_id": remote_session_id,
+        "provider_handle": remote_session_id,
+        "driver_meta": driver_meta,
+        "alloc_warning": alloc_warning,
+        "reply_text": reply_text,
+        "error": error_text,
+        "packet_text": packet_text,
+        "receipt_path": str(run_dir / "receipt.json"),
+        "finished_utc": utc_now_str(),
+    }
+    atomic_write_json(run_dir / "receipt.json", receipt)
+    return receipt
+
+
+def _redact_for_channel(text: str) -> str:
+    import re
+
+    cleaned = re.sub(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s]+", "<USER_HOME>", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^/\s]+", "<USER_HOME>", cleaned)
+    cleaned = re.sub(r"local_private", "<LOCAL_PRIVATE>", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})\b",
+        "<REDACTED_TOKEN>",
+        cleaned,
+    )
+    cleaned = re.sub(r"BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY", "BEGIN <REDACTED_KEY>", cleaned)
+    return cleaned
+
+
+def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return code
+    if payload.get("status") == "FAIL":
+        print(f"[FAIL] {payload.get('error')}", file=sys.stderr)
+        return code
+    if payload.get("action") == "probe":
+        print(f"Harmonizer Cross-Invoke Probe ({platform.system()} {platform.release()}):")
+        for seat, info in sorted(payload["adapters"].items()):
+            avail = "READY" if info.get("available") else "FALLBACK"
+            ver = f" ({info['version']})" if info.get("version") else ""
+            print(
+                f"  - {seat:12s} [{avail:8s}] driver={info['driver']:14s} "
+                f"family={info['model_family']:10s} hosting={info['hosting']:6s}{ver}"
+            )
+            if info.get("notes"):
+                print(f"      {info['notes']}")
+        return code
+    if payload.get("action") == "register":
+        a = payload["adapter"]
+        print(f"[REGISTERED] seat={a['seat']} driver={a['driver']} family={a['model_family']} -> {payload['path']}")
+        return code
+    st = payload.get("status")
+    print(
+        f"[{st}] {payload.get('run_id')} | {payload.get('from_seat')} -> {payload.get('to_seat')} "
+        f"({payload.get('driver') or payload.get('adapter', {}).get('driver')}, mode={payload.get('mode')}, "
+        f"depth={payload.get('depth')}/{payload.get('max_depth')})"
+    )
+    if st == "DRY_RUN":
+        print(f"  planned_cmd: {payload.get('planned_cmd')}")
+    elif st == "QUEUED_MANUAL" and payload.get("packet_text"):
+        print(payload["packet_text"])
+    elif payload.get("reply_text"):
+        print("--- REPLY ---")
+        print(payload["reply_text"][:2000])
+    if payload.get("error"):
+        print(f"  error: {payload['error']}", file=sys.stderr)
+    return code
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Harmonizer platform-agnostic cross-seat invocation engine.")
+    p.add_argument("--root", help="Workspace root containing projects.json")
+    p.add_argument("--json", action="store_true")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--root", default=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pp = sub.add_parser("probe", parents=[common], help="Discover installed local AI CLIs and registered adapters")
+    pp.add_argument("--versions", action="store_true", help="Run --version checks on discovered CLIs (zero tokens)")
+
+    pr = sub.add_parser("register", parents=[common], help="Register or override a seat adapter in .hzm/adapters.json")
+    pr.add_argument("--seat", required=True)
+    pr.add_argument("--driver", required=True, choices=VALID_DRIVERS)
+    pr.add_argument("--binary")
+    pr.add_argument("--model")
+    pr.add_argument("--effort")
+    pr.add_argument("--model-family", default="unknown")
+    pr.add_argument("--hosting", choices=VALID_HOSTINGS)
+    pr.add_argument("--read-only-only", action="store_true")
+    pr.add_argument("--enforceable-read-only", action="store_true", help="Mark custom command driver as enforcing read-only isolation")
+    pr.add_argument("--cmd-template", nargs="+", help="Argv template tokens for driver=command")
+    pr.add_argument("--extra-args", nargs="*", default=[])
+    pr.add_argument("--wsl-distro")
+    pr.add_argument("--wsl-binary")
+    pr.add_argument("--notes", default="")
+
+    pi = sub.add_parser("invoke", parents=[common], help="Invoke a target seat through its registered/discovered adapter")
+    pi.add_argument("--from", dest="from_seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT"))
+    pi.add_argument("--to", dest="to_seat", required=True)
+    pi.add_argument("--repo", default=GLOBAL_REPO_ID)
+    pi.add_argument("--subject")
+    prompt_grp = pi.add_mutually_exclusive_group(required=True)
+    prompt_grp.add_argument("--prompt")
+    prompt_grp.add_argument("--prompt-file")
+    pi.add_argument("--mode", default="read-only", choices=VALID_MODES)
+    pi.add_argument("--role", default="worker", choices=VALID_ROLES)
+    pi.add_argument("--authorized-by", help="Human directing this invocation (required for live non-mailbox calls)")
+    pi.add_argument("--channel")
+    pi.add_argument("--driver", choices=VALID_DRIVERS)
+    pi.add_argument("--model")
+    pi.add_argument("--cwd", type=Path)
+    pi.add_argument("--session-id")
+    pi.add_argument("--timeout", type=int, default=300)
+    pi.add_argument("--swarm", dest="swarm_id")
+    pi.add_argument("--parent-run")
+    pi.add_argument("--max-depth", type=int)
+    pi.add_argument("--max-nested", type=int, default=0)
+    pi.add_argument("--owned-files", nargs="*")
+    pi.add_argument("--readonly-snapshot", action="store_true", help="Caller affirms execution runs inside an isolated read-only snapshot")
+    pi.add_argument("--coords", nargs="*")
+    pi.add_argument("--refs", nargs="*")
+    pi.add_argument("--no-bus", action="store_true")
+    pi.add_argument("--dry-run", action="store_true")
+    pi.add_argument("--ignore-alloc", action="store_true", help="Bypass per-platform allocation floor check")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    use_utf8_output()
+    args = build_parser().parse_args(argv)
+    root = discover_root(args.root)
+    try:
+        if args.cmd == "probe":
+            discovered = auto_discover_adapters(check_versions=args.versions)
+            custom = load_custom_adapters(root)
+            merged = dict(discovered)
+            for seat, spec in custom.items():
+                merged[seat] = {**spec.to_dict(), "available": True, "version": "", "source": "registry"}
+            return _emit(
+                {
+                    "schema_version": REGISTRY_SCHEMA,
+                    "status": "PASS",
+                    "action": "probe",
+                    "registry_path": str(adapters_registry_path(root)),
+                    "adapters": merged,
+                },
+                args.json,
+            )
+        if args.cmd == "register":
+            spec = AdapterSpec.from_dict(
+                {
+                    "seat": args.seat,
+                    "driver": args.driver,
+                    "binary": args.binary,
+                    "model": args.model,
+                    "effort": args.effort,
+                    "model_family": args.model_family,
+                    "hosting": args.hosting,
+                    "supports_write": not args.read_only_only and args.driver not in ("ollama_cli", "mailbox_bridge"),
+                    "enforceable_read_only": args.enforceable_read_only or (args.driver in ENFORCEABLE_READ_ONLY_DRIVERS),
+                    "cmd_template": args.cmd_template or [],
+                    "extra_args": args.extra_args or [],
+                    "wsl_distro": args.wsl_distro,
+                    "wsl_binary": args.wsl_binary,
+                    "notes": args.notes,
+                }
+            )
+            return _emit(register_adapter(root, spec), args.json)
+        if args.cmd == "invoke":
+            prompt_text = (
+                sys.stdin.read()
+                if args.prompt_file == "-"
+                else Path(args.prompt_file).read_text(encoding="utf-8")
+                if args.prompt_file
+                else args.prompt
+            )
+            res = invoke_seat(
+                root,
+                from_seat=args.from_seat,
+                to_seat=args.to_seat,
+                repo_arg=args.repo,
+                prompt=prompt_text,
+                subject=args.subject,
+                mode=args.mode,
+                role=args.role,
+                authorized_by=args.authorized_by,
+                channel=args.channel,
+                driver_override=args.driver,
+                model_override=args.model,
+                cwd_override=args.cwd,
+                session_id=args.session_id,
+                timeout_sec=args.timeout,
+                swarm_id=args.swarm_id,
+                parent_run_id=args.parent_run,
+                max_depth=args.max_depth,
+                max_nested=args.max_nested,
+                owned_files=args.owned_files,
+                isolated_readonly_snapshot=args.readonly_snapshot,
+                coords=args.coords,
+                refs=args.refs,
+                post_to_bus=not args.no_bus,
+                dry_run=args.dry_run,
+                ignore_alloc=args.ignore_alloc,
+            )
+            code = 0 if res["status"] in ("COMPLETED", "DRY_RUN", "QUEUED_MANUAL", "DISPATCHED_ASYNC") else 1
+            return _emit(res, args.json, code=code)
+        raise ValueError(f"Unknown command: {args.cmd}")
+    except PolicyRefusalError as exc:
+        return _emit({"status": "FAIL", "error": str(exc), "code": "POLICY_REFUSAL"}, args.json, code=4)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, json.JSONDecodeError) as exc:
+        return _emit({"status": "FAIL", "error": str(exc)}, args.json, code=1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

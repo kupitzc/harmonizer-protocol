@@ -1,0 +1,36 @@
+{
+  "schema_version": "harmonizer.guarded_run.v1",
+  "name": "hzm-channels-swarm",
+  "nodes": [
+    {
+      "id": "test-channels-invoke-swarm-alloc",
+      "cmd": [
+        "{python}",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--color=no",
+        "tools/test_hzm_paths.py",
+        "tools/test_seat_bus.py",
+        "tools/test_cross_invoke.py",
+        "tools/test_swarm_ctl.py",
+        "tools/test_alloc_watch.py"
+      ],
+      "guards": [
+        {
+          "type": "exit_code",
+          "expected": 0
+        },
+        {
+          "type": "stdout_regex",
+          "pattern": "\\b[1-9][0-9]* passed\\b"
+        }
+      ],
+      "on_pass": "DONE",
+      "on_fail": "ESCALATE"
+    }
+  ]
+}

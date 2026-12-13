@@ -1,0 +1,32 @@
+{
+  "schema_version": "harmonizer.guarded_run.v1",
+  "name": "hzm-matrix-leases",
+  "nodes": [
+    {
+      "id": "test-matrix-leases",
+      "cmd": [
+        "{python}",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--color=no",
+        "tools/test_matrix_freeze.py"
+      ],
+      "guards": [
+        {
+          "type": "exit_code",
+          "expected": 0
+        },
+        {
+          "type": "stdout_regex",
+          "pattern": "\\b[1-9][0-9]* passed\\b"
+        }
+      ],
+      "on_pass": "DONE",
+      "on_fail": "ESCALATE"
+    }
+  ]
+}

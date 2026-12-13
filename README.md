@@ -68,8 +68,39 @@ For a first task, confirm the current revision and assigned files. Record the wo
 ## What ships
 
 - [Seven JSON Schemas](schemas/) and [valid and adversarial fixtures](examples/) covering workspaces, packages, grants, locks, identity and two profile types.
-- A [read-only checker](src/harmonizer_protocol/) for structure, cross-field policy, supplied signatures and bounded local inspection. It performs no sync, command execution or cloud calls. Python and installation tools may write caches.
-- A [project draft](SPEC.md) using the label `v0.1-rfc`. The draft also describes possible future tools. No provider adapters, login broker, signing service, remote lock manager, automatic rectification or write command ships here. This is an early implementation without standards-body endorsement.
+- A [read-only checker](src/harmonizer_protocol/) (`hzm check`) for structure, cross-field policy, supplied signatures and bounded local inspection. It performs no sync, command execution or cloud calls.
+- **Open-Source Human AI Cockpit (`cockpit/`, Apache-2.0 — Free Forever):**
+  - Entry skill ([`cockpit/SKILL.md`](cockpit/SKILL.md)), first-run rehearsal ([`cockpit/FIRST_RUN.md`](cockpit/FIRST_RUN.md)), optional personal setup ([`cockpit/ONBOARDING.md`](cockpit/ONBOARDING.md)), and all 11 modular workflow skills (`harmonizer`, `owl-factory`, `knowledge-mapper`, `codify-your-cognition`, `responsible-co-cognition`, `scientific-audit`, `scientific-voice`, `hypothesis-workshop`, `preregistration-review`, `claims-and-writing`, `reproducible-handoff`).
+  - Full zero-dependency Python 3.11+ multi-seat coordination runtime ([`cockpit/tools/`](cockpit/tools/), guide: [`docs/SEAT_CHANNELS_AND_CROSS_INVOKE.md`](docs/SEAT_CHANNELS_AND_CROSS_INVOKE.md)):
+    - `seat_flag.py` & `campaign.py` — per-seat knowledge checkpoints, project pickup, and Matrix campaign plans
+    - `seat_bus.py` & `hzm_paths.py` — immutable direct seat-to-seat channels (`dm--a--b`, `room--*`, `swarm--*`) + copy-paste bridge for web/desktop seats
+    - `cross_invoke.py` — platform- and CLI-agnostic cross-seat invocation (`claude`, `codex`, WSL `codex`, `agy`, `gemini`, local `ollama`, custom command templates, or manual mailbox bridge) with human authorization, local-only privacy firewall, and cross-model auditor enforcement
+    - `swarm_ctl.py` & `worktree_pool.py` — bounded hierarchical sub-agent scaling (`max_depth`, `max_children`, `max_total_runs`, `max_concurrency`), async job lifecycle, durable patch capture before worktree recycling, and pre-warmed isolated Git worktrees
+    - `alloc_watch.py` — lightweight, zero-token per-platform Pro allocation anchor, atomic run reservation, and auto-429 guard
+    - `matrix_freeze.py`, `guarded_run.py`, `where.py`, `code_map.py`, `handoff.py`, `demo.py`
+- A [project draft](SPEC.md) using the label `v0.1-rfc`. This is an open community standard without standards-body endorsement.
+
+### Try the Open-Source Cockpit locally
+
+```sh
+# 1. Run the synthetic two-editor handoff rehearsal (zero setup, pure stdlib)
+python -B cockpit/tools/demo.py
+
+# 2. Probe locally installed AI CLIs (Claude Code, Codex, Antigravity, Ollama, etc. — zero tokens)
+python -B cockpit/tools/cross_invoke.py probe --versions
+
+# 3. Run the Cockpit tool test suite
+uv run --locked pytest -q cockpit/tools
+```
+
+## Distribution & Companion Commons
+
+- **Agensi Skill Distribution (Free / Open-Source):** [Human AI Cockpit on Agensi](https://www.agensi.io/skills/human-ai-cockpit) *(transitioning to free open-source distribution)* · [Functionalism on Agensi](https://www.agensi.io/skills/functionalism-build-work-you-can-check)
+- **Companion Initiative — True Digital Commons (`tdc.bridge.v1`):** Extending the same open-standard, border-preserving discipline across broader open-source ecosystems (PyTorch / ONNX ↔ Java / .NET / Rust, Apache Arrow IPC, MCP / A2A).
+
+## Optional Support (100% Opt-In, Always)
+
+Everything in this repository—protocol, conformance checker, workflow skills, and full local Cockpit runtime—is **100% free and open source under [Apache-2.0](LICENSE)** with zero paywalls or gated features. If Harmonizer or the Human AI Cockpit saves you time or helps your team ship cleaner work, optional donations are welcome at [https://ko-fi.com/kupitzc](https://ko-fi.com/kupitzc) — strictly opt-in, always.
 
 ## Relationship to existing standards
 
@@ -93,4 +124,4 @@ uv run --locked ruff check src tests
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Specification](SPEC.md)
 
-Maintained by Colin N. Kupitz. AI tools contributed substantially to drafting, implementation and internal review. The tests and their limits are open to inspection. The author has a commercial interest in related tools. This repository can be used on its own.
+Maintained by Colin N. Kupitz. AI tools contributed substantially to drafting, implementation and internal review. The tests and their limits are open to inspection. Everything here is free and open source under Apache-2.0; optional support is welcome at [https://ko-fi.com/kupitzc](https://ko-fi.com/kupitzc).

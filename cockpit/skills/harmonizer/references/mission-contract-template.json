@@ -1,0 +1,23 @@
+{
+  "schema_version": "harmonizer.mission.v1",
+  "mission_id": "PROJECT__MODULE__R01",
+  "status": "intake",
+  "owner_seat": "builder",
+  "owner_thread": "builder-session-01",
+  "repo_path": "path/to/repo",
+  "git_branch": "main",
+  "git_worktree": null,
+  "base_commit": "0000000",
+  "result_commit": null,
+  "owned_files": [
+    "src/module.py",
+    "tests/test_module.py"
+  ],
+  "shared_files": [],
+  "summary": "Short 1-line description of owned scope and exit condition",
+  "updated_utc": "2026-01-01T00:00:00Z",
+  "repo_id": "team-repository-id",
+  "grant_id": null,
+  "coordinator": "named-coordinator",
+  "integrator": "named-integrator"
+}

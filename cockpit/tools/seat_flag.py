@@ -1,0 +1,921 @@
+#!/usr/bin/env python3
+"""Project pickup and per-seat run checkpoints for a shared Harmonizer workspace.
+
+Use pickup before a write. Start and stop update only this seat. Public,
+local-only and unclassified projects keep flags in the private workspace Zone.
+These records do not reserve files or grant release authority. Pickup also
+summarizes the project's campaign plan (campaign.py) when it has one.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+FLAG_SCHEMA = "harmonizer.seat_flag.v1"
+DELTA_SCHEMA = "harmonizer.project_delta.v1"
+
+COMMIT_RE = re.compile(r"[a-fA-F0-9]{4,64}")
+SEAT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+REPO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+FORBIDDEN_PATTERNS = [
+    (re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s]+", re.IGNORECASE), "hardcoded personal user path"),
+    (re.compile(r"local_private", re.IGNORECASE), "local_private path reference"),
+    (re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY"), "private key material"),
+    (
+        re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,})\b"),
+        "secret token",
+    ),
+]
+
+
+def utc_now_str() -> str:
+    return datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def discover_root(explicit: str | None = None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    env = os.environ.get("HZM_ROOT")
+    if env:
+        return Path(env).expanduser().resolve()
+    here = Path(__file__).resolve()
+    for cand in (here.parent.parent, Path.cwd().resolve(), *Path.cwd().resolve().parents):
+        if (cand / "projects.json").is_file():
+            return cand
+    for cand in (here.parent.parent, Path.cwd().resolve(), *Path.cwd().resolve().parents):
+        if (cand / "audit_lane").is_dir():
+            return cand
+    return here.parent.parent
+
+
+def load_projects_index(root: Path) -> dict[str, dict]:
+    registry = root / "projects.json"
+    if not registry.is_file():
+        return {}
+    data = json.loads(registry.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
+        raise TypeError("Expected projects.json with a projects list")
+    projects = {}
+    paths = {}
+    for row in data["projects"]:
+        if not isinstance(row, dict):
+            raise TypeError("Invalid project entry")
+        name = str(row.get("id") or "").strip().lower()
+        raw = row.get("path")
+        if (
+            not REPO_ID_RE.fullmatch(name)
+            or name in projects
+            or bool(re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", name))
+        ):
+            raise ValueError(f"Invalid or duplicate project ID: {name!r}")
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"{name}: missing path in workspace projects.json")
+        path = (root / raw.strip()).resolve()
+        if ".human-ai-cockpit" in path.as_posix().lower().split("/"):
+            raise ValueError("Personal notebooks cannot be projects")
+        visibility = str(row.get("visibility") or "zone_only").strip().lower()
+        if path in paths and paths[path] != visibility:
+            raise ValueError(f"{name}: conflicting visibility for the same project path")
+        paths[path] = visibility
+        projects[name] = dict(row, path=str(path), visibility=visibility)
+    # A private child inside a public or unclassified checkout cannot safely commit its own flags.
+    public = [p for p, v in paths.items() if v not in ("private", "commercial")]
+    for key, row in projects.items():
+        if row["visibility"] in ("private", "commercial") and any(
+            Path(row["path"]).is_relative_to(parent) for parent in public
+        ):
+            raise ValueError(f"{key}: private project nested inside a public or unclassified checkout")
+    return projects
+
+
+def resolve_repo(root: Path, repo_arg: str) -> tuple[str, Path, str]:
+    projects = load_projects_index(root)
+    key = repo_arg.strip().lower()
+    candidate = (root / repo_arg).resolve()
+    if ".human-ai-cockpit" in candidate.as_posix().lower().split("/"):
+        raise ValueError("Personal notebooks cannot be projects")
+    if key not in projects:
+        key = next((pid for pid, row in projects.items() if Path(row["path"]) == candidate), "")
+    if key:
+        row = projects[key]
+        return key, Path(row["path"]), row["visibility"]
+    if not candidate.is_dir():
+        raise ValueError(f"Unknown project {repo_arg!r}. Check --root and projects.json.")
+    # Unregistered paths are never evidence that a checkout is private.
+    name = re.sub(r"[^a-z0-9._-]+", "-", candidate.name.lower()).strip("-.") or "workspace"
+    digest = hashlib.sha256(str(candidate).encode()).hexdigest()[:12]
+    return f"{name[:48]}-{digest}", candidate, "zone_only"
+
+
+def hzm_state_dir(root: Path, repo_id: str, repo_path: Path, visibility: str) -> tuple[Path, str]:
+    if visibility in ("private", "commercial"):
+        path, placement = repo_path / ".hzm", "in_repo"
+    else:
+        path, placement = root / "audit_lane" / "seat_flags" / repo_id, "zone_private"
+        if path.resolve().is_relative_to(repo_path.resolve()):
+            raise ValueError(
+                "Private Zone would be inside the target. Select an external workspace root."
+            )
+    seats = path / "seats"
+    if seats.resolve() != seats:
+        raise ValueError("Refusing a redirected seat directory")
+    return path, placement
+
+
+def _utc(text: str) -> datetime:
+    if not isinstance(text, str):
+        raise TypeError("Expected a UTC timestamp")
+    when = datetime.fromisoformat(text)
+    if when.tzinfo is None or when.utcoffset() != UTC.utcoffset(None):
+        raise ValueError("A UTC timestamp is required")
+    return when
+
+
+def _seat(value: str) -> str:
+    name = value.lower().strip()
+    if not SEAT_RE.fullmatch(name) or bool(
+        re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", name)
+    ):
+        raise ValueError(f"Invalid seat ID: {value!r}")
+    return name
+
+
+def _check_safe_text(fields: list[str]) -> None:
+    joined = "\n".join(fields)
+    for pat, label in FORBIDDEN_PATTERNS:
+        if pat.search(joined):
+            raise ValueError(f"Refusing to write seat flag containing {label}.")
+
+
+def _git_stdout(repo_path: Path | None, args: list[str]) -> str | None:
+    if not repo_path or not (repo_path / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_path), *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return None
+
+
+def git_head_info(repo_path: Path | None) -> tuple[str | None, str | None]:
+    head = _git_stdout(repo_path, ["rev-parse", "--short", "HEAD"])
+    branch = _git_stdout(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    return head, branch
+
+
+def history(
+    repo: Path, previous: str | None, live: str | None, limit: int = 20
+) -> tuple[str, list[str]]:
+    """Resolve old short/full IDs and distinguish missing history from a clean pickup."""
+    if not previous:
+        return "no_checkpoint", []
+    if not live or not isinstance(previous, str) or not COMMIT_RE.fullmatch(previous):
+        return "unavailable", []
+    old = _git_stdout(repo, ["rev-parse", "--verify", previous + "^{commit}"])
+    current = _git_stdout(repo, ["rev-parse", "--verify", live + "^{commit}"])
+    if not old or not current:
+        return "unavailable", []
+    if old == current:
+        return "current", []
+    common = _git_stdout(repo, ["merge-base", old, current])
+    if not common:
+        return "unavailable", []
+    if common != old:
+        return "diverged", []
+    # A stop receipt points at its parent. Ignore commits which only update seat flags.
+    records = _git_stdout(
+        repo,
+        [
+            "log",
+            "--oneline",
+            f"-n{limit + 1}",
+            f"{old}..{current}",
+            "--",
+            ".",
+            ":(exclude).hzm/seats/**",
+        ],
+    )
+    if records is None:
+        return "unavailable", []
+    lines = records.splitlines()
+    if not lines:
+        return "flags_only", []
+    return ("truncated" if len(lines) > limit else "behind"), lines[:limit]
+
+
+def _read_flag(path: Path, repo_id: str) -> dict:
+    if path.is_symlink():
+        raise ValueError(f"Redirected flag {path.name}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(data, dict)
+        or data.get("schema_version") != FLAG_SCHEMA
+        or data.get("repo_id") != repo_id
+        or data.get("seat") != path.stem
+        or not SEAT_RE.fullmatch(path.stem)
+    ):
+        raise ValueError(f"Wrong schema or identity in {path.name}")
+    if any(
+        data.get(k) is not None and not isinstance(data[k], str)
+        for k in (
+            "repo_head",
+            "updated_utc",
+            "last_action",
+            "knows_up_to",
+            "run_id",
+            "task",
+            "delta_sha256",
+        )
+    ):
+        raise ValueError(f"Invalid field in {path.name}")
+    for key in ("open_threads", "left_untouched", "verified_checks", "touched_coords"):
+        items = data.get(key, [])
+        if not isinstance(items, list) or any(not isinstance(i, str) for i in items):
+            raise ValueError(f"Invalid {key} in {path.name}")
+    if data.get("phase") == "active" and not (data.get("run_id") and data.get("started_utc")):
+        raise ValueError(f"Incomplete active run in {path.name}")
+    if data.get("phase") not in (None, "active", "stopped", "blocked"):
+        raise ValueError(f"Unknown phase in {path.name}")
+    return data
+
+
+def load_seat_flags(state_dir: Path, repo_id: str) -> dict[str, dict]:
+    return {
+        path.stem: _read_flag(path, repo_id) for path in sorted((state_dir / "seats").glob("*.json"))
+    }
+
+
+def _store(flag_path: Path, record: dict, previous: dict) -> None:
+    """Serialize local transitions per seat. Remote writers must also check the Git head."""
+    lock = flag_path.with_suffix(".lock")
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise ValueError(f"Seat update in progress. Inspect {lock} if interrupted.") from None
+    try:
+        current = _read_flag(flag_path, record["repo_id"]) if flag_path.exists() else {}
+        if current != previous or flag_path.is_symlink():
+            raise ValueError("Seat changed during update. Run pickup again.")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=flag_path.parent, prefix=".seat-", delete=False
+        ) as f:
+            tmp = Path(f.name)
+            try:
+                json.dump(record, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            except (OSError, UnicodeError, ValueError, TypeError):
+                f.close()
+                tmp.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(tmp, flag_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    finally:
+        lock.rmdir()
+
+
+def cmd_plant(args: argparse.Namespace, root: Path) -> int:
+    seat = _seat(args.seat)
+    repo_id, repo_path, vis = resolve_repo(root, args.repo)
+    if not repo_path.is_dir():
+        raise ValueError(f"{repo_id} is missing. Check the workspace mapping.")
+    state_dir, placement = hzm_state_dir(root, repo_id, repo_path, vis)
+    target = state_dir / "seats" / f"{seat}.json"
+    previous = _read_flag(target, repo_id) if target.exists() else {}
+    active = previous.get("phase") == "active"
+    if args.cmd == "stop":
+        if not active or previous.get("run_id") != args.run_id:
+            raise ValueError("No matching active run. Check pickup before closing a seat.")
+    elif active:
+        raise ValueError("Seat already active. Resume that run or use a distinct seat ID.")
+    head, branch = git_head_info(repo_path)
+    head = args.head or head
+    branch = args.branch or branch
+    if head and not COMMIT_RE.fullmatch(head):
+        raise ValueError("Expected a hexadecimal Git commit ID")
+    stamp = args.as_of or utc_now_str()
+    now = _utc(stamp)
+    if previous.get("updated_utc") and _utc(previous["updated_utc"]) > now:
+        raise ValueError("Checkpoint time precedes the previous flag")
+    if args.cmd == "stop" and args.blocked and not args.open:
+        raise ValueError("Record a blocker and next step with --open")
+    if not args.knows.strip():
+        raise ValueError("Supply a task or checkpoint summary")
+    delta_file = state_dir / "PROJECT_DELTA.md"
+    delta_sha = _delta_sha256(delta_file) if delta_file.is_file() and not delta_file.is_symlink() else None
+    record = {
+        "schema_version": FLAG_SCHEMA,
+        "seat": seat,
+        "repo_id": repo_id,
+        "visibility": vis,
+        "placement": placement,
+        "updated_utc": stamp,
+        "repo_head": head,
+        "branch": branch,
+        "delta_sha256": delta_sha,
+        "knows_up_to": args.knows.strip(),
+        "last_action": (args.last_action or "").strip(),
+        "touched_coords": args.coords or [],
+        "open_threads": args.open or [],
+        "left_untouched": args.untouched or [],
+        "verified_checks": args.checks or [],
+    }
+    if args.cmd == "start":
+        record.update(
+            phase="active",
+            run_id=uuid.uuid4().hex,
+            started_utc=stamp,
+            task=args.knows.strip(),
+            last_action="Started " + args.knows.strip(),
+            knows_up_to=previous.get("knows_up_to", ""),
+            previous_head=previous.get("repo_head"),
+            open_threads=args.open if args.open is not None else previous.get("open_threads", []),
+        )
+    elif args.cmd == "stop":
+        record.update(
+            phase="blocked" if args.blocked else "stopped",
+            run_id=args.run_id,
+            started_utc=previous.get("started_utc"),
+            task=previous.get("task", ""),
+            start_head=previous.get("repo_head"),
+            last_action=record["last_action"] or record["knows_up_to"],
+        )
+        for attr, field in (
+            ("coords", "touched_coords"),
+            ("open", "open_threads"),
+            ("untouched", "left_untouched"),
+        ):
+            if getattr(args, attr) is None:
+                record[field] = previous.get(field, [])
+    _check_safe_text(
+        [str(v) for v in record.values() if not isinstance(v, list)]
+        + [i for v in record.values() if isinstance(v, list) for i in v]
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _store(target, record, previous)
+    return _emit(
+        {"status": "PASS", "action": "planted", "path": str(target), "flag": record}, args.json, 0
+    )
+
+
+def _delta_sha256(delta_path: Path) -> str | None:
+    if not delta_path.is_file() or delta_path.is_symlink():
+        return None
+    return hashlib.sha256(delta_path.read_bytes()).hexdigest()[:12]
+
+
+def _delta_digest(text: str, max_chars: int = 800) -> str:
+    """Compact bounded digest of PROJECT_DELTA.md for new or behind seats in --brief mode.
+
+    Keeps the header/status lines, the Carry forward section, and up to 2 recent bullets from
+    What changed (or the leading lines if unstructured), strictly capped at max_chars.
+    """
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").splitlines()]
+    out: list[str] = []
+    section = "head"
+    changed_bullets = 0
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("## "):
+            hdr = s[3:].strip().lower()
+            if "carry forward" in hdr:
+                section = "carry"
+                out.append(ln)
+            elif "what changed" in hdr:
+                section = "changed"
+                out.append(ln)
+            else:
+                section = "other"
+            continue
+        if not s:
+            continue
+        if section == "head":
+            if len(out) < 3:
+                out.append(ln)
+        elif section == "carry":
+            out.append(ln)
+        elif section == "changed" and s.startswith("- ") and changed_bullets < 2:
+            out.append(ln if len(ln) <= 220 else ln[:217].rstrip() + "...")
+            changed_bullets += 1
+    digest = "\n".join(out).strip()
+    if not digest:
+        digest = text.strip()
+    if len(digest) > max_chars:
+        digest = digest[: max_chars - 3].rstrip() + "..."
+    return digest
+
+
+def _norm_coord(coord: str) -> str:
+    return coord.strip().replace(".", "·").upper()
+
+
+def _coord_overlaps(scope: str, filters: list[str]) -> bool:
+    s = _norm_coord(scope)
+    if s.startswith("SINGLETON:"):
+        return True
+    for raw in filters:
+        f = _norm_coord(raw)
+        if not f:
+            continue
+        if s == f or s.startswith(f + "·") or f.startswith(s + "·"):
+            return True
+    return False
+
+
+def _filter_campaign(camp: dict | None, filters: list[str]) -> tuple[dict | None, int]:
+    if not camp or camp.get("error") or not filters:
+        return camp, 0
+    filtered = dict(camp)
+    omitted = 0
+    for key in ("review_wanted", "up_for_grabs", "blocked", "stale"):
+        rows = camp.get(key)
+        if not isinstance(rows, list):
+            continue
+        kept = []
+        for row in rows:
+            scopes = row.get("scopes") if isinstance(row, dict) else None
+            line = row.get("line", "") if isinstance(row, dict) else str(row)
+            if isinstance(scopes, list) and scopes:
+                match = any(_coord_overlaps(sc, filters) for sc in scopes)
+            else:
+                match = any(_norm_coord(f) in _norm_coord(line) for f in filters)
+            if match:
+                kept.append(row)
+            else:
+                omitted += 1
+        filtered[key] = kept
+    return filtered, omitted
+
+
+def _entry_points(repo: Path) -> list[str]:
+    """Return existing repo-local starting documents, in expected reading order."""
+    names = ["AGENTS.md", "COLD_START.md", "README.md"]
+    return [n for n in names if (repo / n).is_file() and not (repo / n).is_symlink()]
+
+
+def _campaign_summary(
+    root: Path, repo_id: str, repo: Path, vis: str, state: Path, placement: str, seat: str, brief: bool
+) -> dict | None:
+    """Campaign plan next to the delta. An unreadable plan never blocks a pickup."""
+    if not (state / "campaign").is_dir():
+        return None
+    try:
+        import campaign
+    except ImportError:
+        return None
+    try:
+        ctx = campaign.context_for(root, repo_id, repo, vis, state, placement)
+        return campaign.pickup_summary(root, ctx, seat, brief=brief)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {"error": str(exc)}
+
+
+def _inbox_summary(
+    root: Path, repo_id: str, repo: Path, vis: str, seat: str, brief: bool
+) -> dict | None:
+    try:
+        import seat_bus
+    except ImportError:
+        return None
+    try:
+        return seat_bus.pickup_unread_summary(root, repo_id, repo, vis, seat, brief=brief)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {"error": str(exc)}
+
+
+def _alloc_summary(root: Path, brief: bool) -> dict | None:
+    try:
+        import alloc_watch
+    except ImportError:
+        return None
+    try:
+        return alloc_watch.pickup_alloc_summary(root, brief=brief)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {"error": str(exc)}
+
+
+def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
+    seat = _seat(args.seat)
+    repo_id, repo, vis = resolve_repo(root, args.repo)
+    state, placement = hzm_state_dir(root, repo_id, repo, vis)
+    delta = state / "PROJECT_DELTA.md"
+    if delta.is_symlink():
+        raise ValueError("Redirected project delta")
+    flags = load_seat_flags(state, repo_id)
+    live, branch = git_head_info(repo)
+    mine = flags.pop(seat, None)
+    previous = (mine or {}).get("repo_head")
+    commit_limit = getattr(args, "commit_limit", None)
+    if commit_limit is None:
+        commit_limit = 5 if args.brief else 20
+    commit_limit = max(0, int(commit_limit))
+    relation, commits = history(repo, previous, live, limit=commit_limit) if commit_limit else (history(repo, previous, live, limit=1)[0], [])
+
+    filter_coords = list(getattr(args, "coord", None) or [])
+    full_delta = bool(getattr(args, "full_delta", False))
+    delta_text = delta.read_text(encoding="utf-8") if delta.is_file() else None
+    delta_sha = _delta_sha256(delta) if delta_text is not None else None
+    if delta_text is None:
+        delta_state = "missing"
+    elif mine is None:
+        delta_state = "unseen"
+    elif mine.get("delta_sha256") and mine.get("delta_sha256") == delta_sha:
+        delta_state = "unchanged"
+    else:
+        delta_state = "updated"
+
+    # Mirror the lease tool's location override and half-open time interval.
+    freeze_dir = root / (os.environ.get("HZM_FREEZE_DIR") or "audit_lane/matrix_freezes")
+    all_freezes = []
+    now = datetime.now(UTC)
+    for lease in sorted((freeze_dir / "leases").glob("*.json")):
+        info = json.loads(lease.read_text(encoding="utf-8"))
+        if not isinstance(info, dict) or info.get("schema_version") != "harmonizer.matrix_freeze.v1":
+            raise ValueError(f"Malformed lease {lease.name}. Check freeze status.")
+        if (
+            not isinstance(info.get("scopes"), list)
+            or not info["scopes"]
+            or not all(isinstance(scope, str) for scope in info["scopes"])
+            or _utc(info["expires_utc"]) <= _utc(info["created_utc"])
+        ):
+            raise ValueError(f"Invalid lease {lease.name}. Check freeze status.")
+        if _utc(info["created_utc"]) <= now < _utc(info["expires_utc"]):
+            all_freezes.append({k: info.get(k) for k in ("seat", "scopes", "expires_utc", "note")})
+    if filter_coords:
+        freezes = [
+            fr for fr in all_freezes if any(_coord_overlaps(sc, filter_coords) for sc in fr["scopes"])
+        ]
+    else:
+        freezes = all_freezes
+    omitted_freezes = len(all_freezes) - len(freezes)
+
+    others = flags
+    if filter_coords:
+        others = {
+            k: v
+            for k, v in others.items()
+            if any(_coord_overlaps(sc, filter_coords) for sc in (v.get("touched_coords") or []))
+            or (not args.brief and v.get("phase") in {"active", "blocked"})
+        }
+    if args.brief:
+        others = {
+            k: {
+                key: v.get(key)
+                for key in ("phase", "last_action", "updated_utc", "open_threads", "touched_coords")
+            }
+            for k, v in others.items()
+            if v.get("phase") in {"active", "blocked"}
+            or (filter_coords and any(_coord_overlaps(sc, filter_coords) for sc in (v.get("touched_coords") or [])))
+        }
+
+    # Relational delta sizing:
+    # - Returning seat whose flag already matches delta_sha256 skips re-inlining the full delta
+    #   unless --full-delta is explicitly passed.
+    # - In --brief mode, brand-new ("unseen") or behind ("updated") seats receive a bounded
+    #   springboard digest inline so they orient in one turn instead of opening a multi-KB delta.
+    if delta_text is not None and not args.brief and (full_delta or delta_state != "unchanged"):
+        delta_excerpt = delta_text
+    else:
+        delta_excerpt = None
+    delta_digest = (
+        _delta_digest(delta_text)
+        if delta_text is not None and args.brief and delta_state in {"unseen", "updated"}
+        else None
+    )
+
+    camp_raw = _campaign_summary(root, repo_id, repo, vis, state, placement, seat, args.brief)
+    camp, omitted_campaign = _filter_campaign(camp_raw, filter_coords)
+    inbox_summary = _inbox_summary(root, repo_id, repo, vis, seat, args.brief)
+    alloc_summary = _alloc_summary(root, args.brief)
+
+    payload = {
+        "schema_version": FLAG_SCHEMA,
+        "status": "PASS",
+        "action": "pickup",
+        "seat": seat,
+        "repo_id": repo_id,
+        "visibility": vis,
+        "placement": placement,
+        "live_head": live,
+        "live_branch": branch,
+        "history": relation,
+        "checkout_present": repo.is_dir(),
+        "entry_points": _entry_points(repo),
+        "project_delta_path": str(delta) if delta_text is not None else None,
+        "delta_sha256": delta_sha,
+        "delta_state": delta_state,
+        "project_delta_excerpt": delta_excerpt,
+        "delta_digest": delta_digest,
+        "your_last_flag": mine,
+        "commits_since_your_flag": commits,
+        "commit_limit": commit_limit,
+        "other_seat_flags": others,
+        "omitted_seats": len(flags) - len(others),
+        "active_matrix_freezes": freezes,
+        "omitted_freezes": omitted_freezes,
+        "filter_coords": filter_coords,
+        "campaign": camp,
+        "omitted_campaign": omitted_campaign,
+        "inbox": inbox_summary,
+        "alloc": alloc_summary,
+    }
+    payload["approx_tokens"] = len(json.dumps(payload, ensure_ascii=False)) // 4
+    return _emit(payload, args.json, 0)
+
+
+def cmd_status(args: argparse.Namespace, root: Path) -> int:
+    summary = []
+    projects = load_projects_index(root)
+    if not (root / "projects.json").is_file():
+        raise ValueError("Missing workspace projects.json. Set --root to the workspace directory.")
+    for pid, entry in sorted(projects.items()):
+        vis = entry["visibility"]
+        repo = Path(entry["path"])
+        # Workspace roots can also be listed as local-only project containers.
+        # Never try to write a flag inside such a root or hide unrelated seats.
+        if vis not in ("private", "commercial") and root.is_relative_to(repo):
+            continue
+        state, placement = hzm_state_dir(root, pid, repo, vis)
+        flags = load_seat_flags(state, pid)
+        has_delta = (state / "PROJECT_DELTA.md").is_file()
+        if not flags and not has_delta:
+            continue
+        live, _ = git_head_info(repo)
+        seats, cache = {}, {}
+        for seat, flag in flags.items():
+            head = flag.get("repo_head")
+            if head not in cache:
+                cache[head] = history(repo, head, live, 1)[0]
+            relation = cache[head]
+            seats[seat] = {
+                "repo_head": head,
+                "updated_utc": flag.get("updated_utc"),
+                "phase": flag.get("phase", "checkpoint"),
+                "history": relation,
+                "behind": relation in {"behind", "truncated"},
+                "knows_up_to": flag.get("knows_up_to", ""),
+            }
+        summary.append(
+            {
+                "repo_id": pid,
+                "visibility": vis,
+                "placement": placement,
+                "live_head": live,
+                "has_project_delta": has_delta,
+                "seats": seats,
+            }
+        )
+    return _emit({"status": "PASS", "action": "status", "repos": summary}, args.json, 0)
+
+
+def _emit(payload: dict, as_json: bool, code: int) -> int:
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return code
+    if payload.get("status") == "FAIL":
+        print(f"[FAIL] {payload.get('error')}", file=sys.stderr)
+        return code
+    action = payload.get("action")
+    if action == "planted":
+        f = payload["flag"]
+        print(
+            f"[PLANTED] {f['seat']} @ {f['repo_id']} ({f.get('repo_head') or 'no-git'}) "
+            f"-> {payload['path']} " + (f"{f['phase']} {f['run_id']}" if "run_id" in f else "")
+        )
+        return code
+    if action == "pickup":
+        print(
+            f"=== PICKUP: seat={payload['seat']} | repo={payload['repo_id']} "
+            f"| live={payload.get('live_branch') or '-'}@{payload.get('live_head') or '-'} "
+            f"({payload['placement']}) ==="
+        )
+        print(
+            f"History: {payload['history']}. Entry points: {', '.join(payload['entry_points']) or 'none'}"
+        )
+        if not payload["checkout_present"]:
+            print("Missing local checkout. Check projects.json and the workspace root.")
+        mine = payload.get("your_last_flag")
+        if mine:
+            if mine.get("run_id"):
+                print(
+                    f"Run {mine['run_id']} [{mine.get('phase')}]: {mine.get('task') or mine.get('last_action')}"
+                )
+            if mine.get("open_threads"):
+                print("Open: " + ", ".join(mine["open_threads"]))
+            print(
+                f"Your last flag ({mine.get('updated_utc')} @ {mine.get('repo_head')}): {mine.get('knows_up_to')}"
+            )
+        else:
+            print("Your last flag: (none yet)")
+        commits = payload.get("commits_since_your_flag") or []
+        if commits:
+            trunc = " (truncated; pass --commit-limit N for more)" if payload["history"] == "truncated" else ""
+            print(f"Commits since your last flag ({len(commits)}){trunc}:")
+            for c in commits:
+                print(f"  + {c}")
+        elif payload["history"] == "current":
+            print("Commits since your last flag: 0 (you are at HEAD)")
+        others = payload.get("other_seat_flags") or {}
+        if others:
+            print("Other seats:")
+            for s, f in others.items():
+                print(
+                    f"  - {s} [{f.get('phase', 'checkpoint')}] ({f.get('updated_utc')} @ {f.get('repo_head')}): {f.get('last_action') or f.get('knows_up_to')}"
+                )
+                if f.get("open_threads"):
+                    print(f"      open: {'; '.join(f['open_threads'])}")
+                if f.get("left_untouched"):
+                    print(f"      untouched: {', '.join(f['left_untouched'])}")
+        omissions = []
+        if payload.get("omitted_seats"):
+            omissions.append(f"{payload['omitted_seats']} seat(s)")
+        if payload.get("omitted_freezes"):
+            omissions.append(f"{payload['omitted_freezes']} non-overlapping freeze(s)")
+        if payload.get("omitted_campaign"):
+            omissions.append(f"{payload['omitted_campaign']} non-overlapping campaign item(s)")
+        if omissions:
+            scope_note = f" for {','.join(payload['filter_coords'])}" if payload.get("filter_coords") else ""
+            print(f"Omitted{scope_note}: {', '.join(omissions)}. Use full pickup to read all.")
+        freezes = payload.get("active_matrix_freezes") or []
+        if freezes:
+            print(f"Active matrix freezes ({len(freezes)}):")
+            for fr in freezes:
+                print(f"  * {fr['seat']}: {', '.join(fr['scopes'])} (until {fr['expires_utc']})")
+        camp = payload.get("campaign")
+        if camp and camp.get("error"):
+            print(f"Campaign plan unreadable: {camp['error']}")
+        elif camp:
+            print(f"Campaign: {camp['headline']}")
+            for label, key in (
+                ("yours", "yours"),
+                ("review wanted (you may read)", "review_wanted"),
+                ("up for grabs", "up_for_grabs"),
+                ("blocked", "blocked"),
+                ("stale claims", "stale"),
+            ):
+                if camp.get(key):
+                    print(f"  {label}:")
+                    for row in camp[key]:
+                        print(f"    {row['line']}")
+                    if key == "up_for_grabs" and camp.get("up_for_grabs_more"):
+                        print(f"    … {camp['up_for_grabs_more']} more")
+            print(f"  Grid and claims: {camp['command']}" + (f" · board {camp['board']}" if camp.get("board") else ""))
+        inbox = payload.get("inbox")
+        if inbox and inbox.get("error"):
+            print(f"Seat inbox unreadable: {inbox['error']}")
+        elif inbox and inbox.get("unread_total"):
+            print(f"Unread seat messages ({inbox['unread_total']}):")
+            for item in inbox.get("items") or []:
+                print(
+                    f"  * {item['id']} [{item['channel']} · {item['kind']}/{item['priority']}] "
+                    f"{item['from_seat']}: {item['subject']}"
+                )
+            if inbox.get("omitted"):
+                print(f"  … {inbox['omitted']} more")
+            if inbox.get("command"):
+                print(f"  Read inbox: {inbox['command']}")
+        alloc = payload.get("alloc")
+        if alloc and alloc.get("error"):
+            print(f"Alloc monitor unreadable: {alloc['error']}")
+        elif alloc and alloc.get("summary_line"):
+            tag = " [ALERT]" if alloc.get("alerts") else ""
+            print(f"Alloc{tag}: {alloc['summary_line']}")
+        if payload.get("project_delta_path"):
+            dstate = payload.get("delta_state") or "unknown"
+            dsha = payload.get("delta_sha256") or "-"
+            print(f"Shared springboard: {payload['project_delta_path']} ({dstate} @ {dsha})")
+            if payload.get("delta_digest"):
+                print("--- PROJECT_DELTA digest ---")
+                print(payload["delta_digest"])
+                return code
+            if payload["project_delta_excerpt"] is None:
+                return code
+            print("--- PROJECT_DELTA.md ---")
+            print((payload.get("project_delta_excerpt") or "").strip())
+        else:
+            print("Shared springboard: (none yet — create PROJECT_DELTA.md)")
+        return code
+    if action == "status":
+        repos = payload.get("repos", [])
+        print(f"Planted seat flags across {len(repos)} repo(s):")
+        for r in repos:
+            delta_tag = "PROJECT_DELTA" if r["has_project_delta"] else "no-delta"
+            print(
+                f"- {r['repo_id']} ({r['visibility']}/{r['placement']}, HEAD={r.get('live_head') or '-'}, {delta_tag})"
+            )
+            for s, info in r["seats"].items():
+                drift = f" [{info['phase']} / {info['history']}]"
+                print(
+                    f"    {s:8s} @ {info.get('repo_head') or '-':8s}{drift} | {info.get('knows_up_to')}"
+                )
+        return code
+    return code
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Harmonizer seat checkpoints and project pickup.")
+    p.add_argument("--root", help="Workspace root containing projects.json")
+    p.add_argument("--json", action="store_true")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--root", default=argparse.SUPPRESS)
+    target = argparse.ArgumentParser(add_help=False, parents=[common])
+    target.add_argument(
+        "--seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT")
+    )
+    target.add_argument("--repo", required=True, help="Project ID from projects.json or repository path")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for cmd, help_text in (
+        ("plant", "Write a standalone checkpoint"),
+        ("start", "Announce work and return a run ID"),
+        ("stop", "Close the matching active run"),
+    ):
+        pp = sub.add_parser(cmd, parents=[target], help=help_text)
+        if cmd == "start":
+            pp.add_argument("--task", dest="knows", required=True)
+        else:
+            pp.add_argument("--knows", required=True, help="One-line result or checkpoint")
+            pp.add_argument("--last-action", help="Last action taken")
+            pp.add_argument("--checks", nargs="*", help="Verified checks on this revision")
+        if cmd == "stop":
+            pp.add_argument("--run-id", required=True)
+            pp.add_argument("--blocked", action="store_true")
+        pp.set_defaults(last_action=None, checks=None)
+        pp.add_argument("--coords", nargs="*", help="Affected Matrix coordinates")
+        pp.add_argument("--open", nargs="*", help="Remaining work. Pass without values to clear.")
+        pp.add_argument("--untouched", nargs="*", help="Out-of-scope paths")
+        pp.add_argument("--head", help="Explicit commit hash")
+        pp.add_argument("--branch", help="Explicit branch name")
+        pp.add_argument("--as-of", help="Explicit UTC timestamp")
+    pk = sub.add_parser("pickup", parents=[target], help="Inspect handoff without writing")
+    pk.add_argument(
+        "--brief",
+        action="store_true",
+        help="Compact pickup: bounded delta digest if unseen/updated, 5-commit cap, active/blocked peers only",
+    )
+    pk.add_argument(
+        "--coord",
+        nargs="+",
+        help="Scope pickup to matching Matrix coordinates (always keeps SINGLETON:* freezes)",
+    )
+    pk.add_argument(
+        "--commit-limit",
+        type=int,
+        help="Max commits to show since last flag (default: 5 with --brief, 20 otherwise)",
+    )
+    pk.add_argument(
+        "--full-delta",
+        action="store_true",
+        help="Reprint full PROJECT_DELTA.md even when unchanged since your last flag",
+    )
+    sub.add_parser("status", parents=[common], help="List checkpoints and Git history status")
+    return p
+
+
+def _use_utf8_output() -> None:
+    """Print UTF-8 so a delta or flag containing a symbol such as "≠" cannot
+    crash pickup on a console or pipe with a narrower default (Windows cp1252)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    _use_utf8_output()
+    args = build_parser().parse_args(argv)
+    handlers = {"pickup": cmd_pickup, "status": cmd_status}
+    try:
+        return handlers.get(args.cmd, cmd_plant)(args, discover_root(args.root))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return _emit({"status": "FAIL", "error": str(exc)}, args.json, 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Unit tests for Harmonizer seat knowledge flags & PROJECT_DELTA pickup (seat_flag.py)."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import seat_flag as sf
+
+
+def _run(root: Path, argv: list[str]) -> tuple[int, dict]:
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = sf.main(["--root", str(root), "--json", *argv])
+    return code, json.loads(buf.getvalue())
+
+
+def _init_git(repo: Path) -> str:
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "initial"], check=True)
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], text=True
+    ).strip()
+
+
+def test_private_in_repo_and_public_zone_firewall(tmp_path: Path) -> None:
+    priv = tmp_path / "priv_repo"
+    pub = tmp_path / "pub_repo"
+    priv.mkdir()
+    pub.mkdir()
+    h1 = _init_git(priv)
+    _init_git(pub)
+
+    (tmp_path / "projects.json").write_text(
+        json.dumps(
+            {
+                "projects": [
+                    {"id": "priv-repo", "path": "priv_repo", "visibility": "private"},
+                    {"id": "pub-repo", "path": "pub_repo", "visibility": "public"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Private repo plants inside <repo>/.hzm/seats/<seat>.json
+    c1, p1 = _run(
+        tmp_path,
+        [
+            "plant",
+            "--seat",
+            "neon",
+            "--repo",
+            "priv-repo",
+            "--knows",
+            "synced to initial",
+            "--last-action",
+            "init",
+        ],
+    )
+    assert c1 == 0
+    assert p1["flag"]["placement"] == "in_repo"
+    assert p1["flag"]["repo_head"] == h1
+    assert (priv / ".hzm" / "seats" / "neon.json").is_file()
+
+    # Public repo MUST NOT write inside pub_repo; goes to audit_lane/seat_flags/pub-repo/
+    c2, p2 = _run(
+        tmp_path,
+        [
+            "plant",
+            "--seat",
+            "neon",
+            "--repo",
+            "pub-repo",
+            "--knows",
+            "checked public site",
+        ],
+    )
+    assert c2 == 0
+    assert p2["flag"]["placement"] == "zone_private"
+    assert not (pub / ".hzm").exists()
+    assert (tmp_path / "audit_lane" / "seat_flags" / "pub-repo" / "seats" / "neon.json").is_file()
+
+
+def test_pickup_reports_commit_delta_and_other_seats(tmp_path: Path) -> None:
+    priv = tmp_path / "priv_repo"
+    priv.mkdir()
+    _init_git(priv)
+    (tmp_path / "projects.json").write_text(
+        json.dumps({"projects": [{"id": "priv-repo", "path": "priv_repo", "visibility": "private"}]}),
+        encoding="utf-8",
+    )
+
+    # Neon plants flag at commit 1
+    _run(tmp_path, ["plant", "--seat", "neon", "--repo", "priv-repo", "--knows", "at commit 1"])
+
+    # Mira makes commit 2 and plants her own flag (disjoint file!)
+    (priv / "note.md").write_text("mira update\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(priv), "add", "note.md"], check=True)
+    subprocess.run(["git", "-C", str(priv), "commit", "-q", "-m", "mira shipped feature X"], check=True)
+    (priv / ".hzm" / "PROJECT_DELTA.md").write_text("# Shared delta\nBaseline info.\n", encoding="utf-8")
+    _run(
+        tmp_path,
+        [
+            "plant",
+            "--seat",
+            "mira",
+            "--repo",
+            "priv-repo",
+            "--knows",
+            "shipped feature X",
+            "--open",
+            "needs neon review",
+        ],
+    )
+
+    # Neon picks up -> sees commit delta, Mira's open thread, and PROJECT_DELTA.md!
+    c, pk = _run(tmp_path, ["pickup", "--seat", "neon", "--repo", "priv-repo"])
+    assert c == 0
+    assert any("mira shipped feature X" in line for line in pk["commits_since_your_flag"])
+    assert "mira" in pk["other_seat_flags"]
+    assert pk["other_seat_flags"]["mira"]["open_threads"] == ["needs neon review"]
+    assert "Baseline info." in pk["project_delta_excerpt"]
+
+
+def test_forbidden_personal_path_rejected(tmp_path: Path) -> None:
+    priv = tmp_path / "priv_repo"
+    priv.mkdir()
+    (tmp_path / "projects.json").write_text(
+        json.dumps({"projects": [{"id": "priv-repo", "path": "priv_repo", "visibility": "private"}]}),
+        encoding="utf-8",
+    )
+    c, p = _run(
+        tmp_path,
+        [
+            "plant",
+            "--seat",
+            "neon",
+            "--repo",
+            "priv-repo",
+            "--knows",
+            "read C:/Users/alice/secret.txt",
+        ],
+    )
+    assert c == 1 and p["status"] == "FAIL"
+
+
+def _workspace(root: Path, visibility="private"):
+    repo = root / "fixture"
+    repo.mkdir()
+    _init_git(repo)
+    project = {"id": "sample", "path": "fixture"}
+    if visibility is not None:
+        project["visibility"] = visibility
+    (root / "projects.json").write_text(json.dumps({"projects": [project]}), encoding="utf-8")
+    return repo
+
+
+def test_first_worker_lifecycle_and_stale_finish(tmp_path, monkeypatch):
+    repo = _workspace(tmp_path)
+    monkeypatch.setenv("HZM_SEAT", "new-seat-15")
+    common = ["--repo", "sample"]
+    _, pickup = _run(tmp_path, ["pickup", *common])
+    assert pickup["history"] == "no_checkpoint" and not (repo / ".hzm").exists()
+    assert "README.md" in pickup["entry_points"]
+    code, started = _run(tmp_path, ["start", *common, "--task", "Cross-check", "--open", "Paper"])
+    assert code == 0 and started["flag"]["phase"] == "active"
+    token = started["flag"]["run_id"]
+    f = repo / ".hzm/seats/new-seat-15.json"
+    before = f.read_bytes()
+    for cmd in [
+        ["start", "--task", "Overlap"],
+        ["plant", "--knows", "Overwrite"],
+        ["stop", "--run-id", "older", "--knows", "Wrong session"],
+    ]:
+        code, _ = _run(tmp_path, [*cmd, *common])
+        assert code == 1 and f.read_bytes() == before
+    stop = ["stop", *common, "--run-id", token, "--knows", "Reviewed", "--checks", "pytest"]
+    code, result = _run(tmp_path, stop)
+    assert code == 0 and result["flag"]["phase"] == "stopped"
+    assert result["flag"]["open_threads"] == ["Paper"]
+    _, second = _run(tmp_path, ["start", *common, "--task", "Another run"])
+    assert _run(tmp_path, stop)[0] == 1
+    token2 = second["flag"]["run_id"]
+    code, res = _run(
+        tmp_path,
+        [
+            "stop",
+            *common,
+            "--run-id",
+            token2,
+            "--knows",
+            "Waiting",
+            "--blocked",
+            "--open",
+            "Fetch missing source",
+        ],
+    )
+    assert code == 0 and res["flag"]["phase"] == "blocked"
+
+
+def test_pickup_brief_and_history_only_receipts(tmp_path):
+    repo = _workspace(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    head = git("rev-parse", "HEAD")
+    _, _f = _run(
+        tmp_path, ["plant", "--repo", "sample", "--seat", "worker", "--knows", "Base", "--head", head]
+    )
+    assert sf.history(repo, head, head[:8])[0] == "current"
+    git("add", ".hzm")
+    git("commit", "-m", "Only a receipt")
+    assert sf.history(repo, head, git("rev-parse", "HEAD"))[0] == "flags_only"
+    assert sf.history(repo, "abcdef123456", head)[0] == "unavailable"
+    assert sf.history(repo, git("rev-parse", "HEAD"), head)[0] == "diverged"
+    for i in range(3):
+        (repo / "note").write_text(str(i))
+        git("add", "note")
+        git("commit", "-m", f"change {i}")
+    relation, entries = sf.history(repo, head, git("rev-parse", "HEAD"), 2)
+    assert relation == "truncated" and len(entries) == 2
+    _run(tmp_path, ["start", "--repo", "sample", "--seat", "current-worker", "--task", "Current"])
+    _, pk = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "newcomer", "--brief"])
+    assert pk["omitted_seats"] == 1 and set(pk["other_seat_flags"]) == {"current-worker"}
+    assert _run(tmp_path, ["status"])[1]["repos"][0]["seats"]["worker"]["behind"]
+
+
+def test_no_registry_visibility_defaults_to_zone(tmp_path):
+    repo = _workspace(tmp_path, None)
+    code, res = _run(tmp_path, ["start", "--repo", "sample", "--seat", "newcomer", "--task", "Inspect"])
+    assert code == 0 and res["flag"]["placement"] == "zone_private"
+    assert not (repo / ".hzm").exists()
+    for bad in ["--help", "../bad", "nul"]:
+        assert (
+            _run(tmp_path, ["start", "--repo", "sample", "--seat=" + bad, "--task", "Inspect"])[0] == 1
+        )
+
+
+def test_invalid_and_redirected_state_is_never_overwritten(tmp_path):
+    repo = _workspace(tmp_path)
+    path = repo / ".hzm/seats"
+    path.mkdir(parents=True)
+    flag = path / "newcomer.json"
+    flag.write_text('{"seat":"other"}')
+    cmd = ["start", "--repo", "sample", "--seat", "newcomer", "--task", "Check"]
+    assert _run(tmp_path, cmd)[0] == 1 and flag.read_text() == '{"seat":"other"}'
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"projects": [{"id": "../unsafe", "path": "fixture"}]}))
+    assert _run(tmp_path, cmd)[0] == 1
+    registry.write_text("{")
+    assert _run(tmp_path, ["status"])[0] == 1
+
+
+def test_reserved_state_and_text_fields(tmp_path):
+    repo = _workspace(tmp_path)
+    cmd = ["plant", "--repo", "sample", "--seat", "worker", "--knows", "OK"]
+    for arg in [["--branch", "C:/Users/Example/test"], ["--head=-invalid"], ["--as-of", "bad-time"]]:
+        assert _run(tmp_path, cmd + arg)[0] == 1
+    lock = repo / ".hzm/seats/worker.lock"
+    lock.mkdir(parents=True)
+    assert _run(tmp_path, cmd)[0] == 1
+    assert lock.exists() and not (lock.parent / "worker.json").exists()
+
+
+def test_private_child_of_public_project_is_rejected(tmp_path):
+    public = _workspace(tmp_path, "public")
+    (public / "child").mkdir()
+    registry = tmp_path / "projects.json"
+    data = json.loads(registry.read_text(encoding="utf-8"))
+    data["projects"].append({"id": "child", "visibility": "private", "path": "fixture/child"})
+    registry.write_text(json.dumps(data), encoding="utf-8")
+    code, _ = _run(tmp_path, ["start", "--repo", "child", "--seat", "new", "--task", "Inspect"])
+    assert code == 1 and not (public / "child/.hzm").exists()
+
+
+def test_redirected_directory_is_rejected(tmp_path):
+    import pytest
+
+    repo = _workspace(tmp_path)
+    try:
+        (repo / ".hzm").symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("No local symlink support")
+    code, _ = _run(tmp_path, ["plant", "--repo", "sample", "--seat", "new", "--knows", "Base"])
+    assert code == 1 and not (tmp_path / "seats").exists()
+
+
+def test_pickup_prints_non_ascii_delta_on_a_cp1252_stream(tmp_path, monkeypatch):
+    priv = tmp_path / "priv_repo"
+    priv.mkdir()
+    _init_git(priv)
+    (tmp_path / "projects.json").write_text(
+        json.dumps({"projects": [{"id": "priv-repo", "path": "priv_repo", "visibility": "private"}]}),
+        encoding="utf-8",
+    )
+    (priv / ".hzm").mkdir(exist_ok=True)
+    (priv / ".hzm" / "PROJECT_DELTA.md").write_text("# Delta\nA flag is not a check: map \u2260 source.\n", encoding="utf-8")
+    raw = io.BytesIO()
+    narrow = io.TextIOWrapper(raw, encoding="cp1252", newline="\n")
+    monkeypatch.setattr(sys, "stdout", narrow)
+    code = sf.main(["--root", str(tmp_path), "pickup", "--seat", "neon", "--repo", "priv-repo"])
+    narrow.flush()
+    assert code == 0
+    assert "map \u2260 source." in raw.getvalue().decode("utf-8")
+
+
+def test_relational_delta_fingerprint_and_brief_digest(tmp_path):
+    repo = _workspace(tmp_path)
+    (repo / ".hzm").mkdir(exist_ok=True)
+    big_delta = (
+        "# Project Delta · sample\n"
+        "`schema_version: harmonizer.project_delta.v1`\n\n"
+        "## What changed\n"
+        "- Milestone 2 latest ship.\n"
+        "- Milestone 1 earlier ship.\n"
+        + "".join(f"- Historical item {i}: " + ("x" * 180) + "\n" for i in range(25))
+        + "\n## Carry forward\n"
+        "- Keep private drafts out of public repo.\n"
+    )
+    (repo / ".hzm" / "PROJECT_DELTA.md").write_text(big_delta, encoding="utf-8")
+
+    # 1. Brand-new seat in --brief gets bounded digest inline (no need to read full 5KB delta)
+    c_new, pk_new = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "newcomer", "--brief"])
+    assert c_new == 0
+    assert pk_new["delta_state"] == "unseen"
+    assert pk_new["project_delta_excerpt"] is None
+    assert pk_new["delta_digest"] is not None
+    assert len(pk_new["delta_digest"]) <= 800
+    assert "Carry forward" in pk_new["delta_digest"]
+    assert "Milestone 2 latest ship." in pk_new["delta_digest"]
+
+    # 2. Seat plants -> delta_sha256 is recorded; subsequent full pickup skips unchanged delta!
+    c_pl, pl = _run(tmp_path, ["plant", "--repo", "sample", "--seat", "neon", "--knows", "synced"])
+    assert c_pl == 0 and pl["flag"]["delta_sha256"] == pk_new["delta_sha256"]
+    _, pk_ret = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon"])
+    assert pk_ret["delta_state"] == "unchanged"
+    assert pk_ret["project_delta_excerpt"] is None
+    assert pk_ret["approx_tokens"] < len(big_delta) // 4
+
+    # --full-delta explicitly reprints even when unchanged
+    _, pk_full = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--full-delta"])
+    assert pk_full["delta_state"] == "unchanged"
+    assert pk_full["project_delta_excerpt"] == big_delta
+
+    # 3. Updating PROJECT_DELTA flips delta_state to "updated"
+    (repo / ".hzm" / "PROJECT_DELTA.md").write_text(big_delta + "- New carry note.\n", encoding="utf-8")
+    _, pk_upd = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--brief"])
+    assert pk_upd["delta_state"] == "updated"
+    assert pk_upd["delta_digest"] is not None
+
+
+def test_relational_coord_scoping_and_brief_commit_cap(tmp_path):
+    repo = _workspace(tmp_path)
+    _run(tmp_path, ["plant", "--repo", "sample", "--seat", "neon", "--knows", "base", "--coords", "R34"])
+    _run(tmp_path, ["plant", "--repo", "sample", "--seat", "claude", "--knows", "r34 work", "--coords", "R34·T2"])
+    _run(tmp_path, ["plant", "--repo", "sample", "--seat", "mira", "--knows", "r36 work", "--coords", "R36·T3"])
+
+    # Add 7 commits so --brief (default cap 5) truncates cleanly
+    for i in range(7):
+        (repo / "log.txt").write_text(f"step {i}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "log.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", f"commit {i}"], check=True)
+
+    # Plant 3 active freezes: matching R34·T2, unrelated R36·T3, and global SINGLETON:public_site
+    leases = tmp_path / "audit_lane" / "matrix_freezes" / "leases"
+    leases.mkdir(parents=True)
+    for name, seat, scopes in [
+        ("f1.json", "claude", ["R34·T2"]),
+        ("f2.json", "mira", ["R36·T3"]),
+        ("f3.json", "mira", ["SINGLETON:public_site"]),
+    ]:
+        (leases / name).write_text(
+            json.dumps(
+                {
+                    "schema_version": "harmonizer.matrix_freeze.v1",
+                    "seat": seat,
+                    "scopes": scopes,
+                    "created_utc": "2020-01-01T00:00:00Z",
+                    "expires_utc": "2099-01-01T00:00:00Z",
+                    "note": "test",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    c, pk = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--brief", "--coord", "R34"])
+    assert c == 0
+    assert pk["history"] == "truncated"
+    assert len(pk["commits_since_your_flag"]) == 5
+    # Keeps matching R34·T2 peer (claude), omits unrelated R36 peer (mira)
+    assert set(pk["other_seat_flags"]) == {"claude"}
+    assert pk["omitted_seats"] == 1
+    # Keeps matching R34·T2 freeze + global SINGLETON:public_site, omits unrelated R36·T3 freeze
+    kept_scopes = {sc for fr in pk["active_matrix_freezes"] for sc in fr["scopes"]}
+    assert kept_scopes == {"R34·T2", "SINGLETON:public_site"}
+    assert pk["omitted_freezes"] == 1

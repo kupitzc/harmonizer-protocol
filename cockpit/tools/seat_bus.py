@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""Platform- and format-agnostic direct seat-to-seat communication channels (harmonizer.seat_message.v1).
+
+Design goals:
+- Immutable write-once message files (one JSON per message, O_CREAT | O_EXCL) so concurrent
+  seats and Git clones never collide on a shared log file.
+- Disjoint per-seat read cursors (_acks/<seat>.json) so returning seats skip already-read
+  messages and keep pickup token cost low.
+- Automatic public/private/local-only firewall via hzm_paths (never writes inside public repos).
+- Copy-paste packet export/import bridge so web/desktop seats with zero CLI access participate
+  in the exact same channel threads as local CLI agents.
+
+Usage:
+  python -B tools/seat_bus.py send --from neon --to mira --repo my-app --subject "..." --body "..."
+  python -B tools/seat_bus.py inbox --seat mira --repo my-app [--unread] [--brief] [--json]
+  python -B tools/seat_bus.py read --id <msg_id> --repo my-app [--thread] [--json]
+  python -B tools/seat_bus.py ack --seat mira --channel dm--mira--neon --repo my-app [--up-to <msg_id>]
+  python -B tools/seat_bus.py channels --repo my-app [--seat mira] [--json]
+  python -B tools/seat_bus.py export-packet --id <msg_id> --repo my-app
+  python -B tools/seat_bus.py import-packet --repo my-app [--file reply.txt] [--json]
+  python -B tools/seat_bus.py render --repo my-app
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from hzm_paths import (
+    GLOBAL_REPO_ID,
+    atomic_write_json,
+    channels_root,
+    check_safe_text,
+    clean_channel,
+    clean_seat,
+    clean_slug,
+    create_exclusive_json,
+    discover_root,
+    dm_channel,
+    inbox_channel,
+    resolve_repo,
+    room_channel,
+    swarm_channel,
+    use_utf8_output,
+    utc_now_str,
+)
+
+MSG_SCHEMA = "harmonizer.seat_message.v1"
+ACK_SCHEMA = "harmonizer.seat_ack.v1"
+REPLY_PACKET_SCHEMA = "harmonizer.seat_reply_packet.v1"
+
+VALID_KINDS = (
+    "note",
+    "request",
+    "handoff",
+    "reply",
+    "audit_request",
+    "audit_verdict",
+    "escalation",
+    "directive",
+    "system",
+)
+VALID_PRIORITIES = ("low", "normal", "high", "urgent")
+
+PACKET_BEGIN = "--- BEGIN HZM PACKET ---"
+PACKET_END = "--- END HZM PACKET ---"
+JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def _body_sha256(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _resolve_channel_name(
+    *,
+    explicit_channel: str | None,
+    from_seat: str,
+    to_seats: list[str],
+    swarm_id: str | None = None,
+) -> str:
+    if explicit_channel:
+        return clean_channel(explicit_channel)
+    if swarm_id:
+        return swarm_channel(swarm_id)
+    if len(to_seats) == 1 and to_seats[0] != "all":
+        return dm_channel(from_seat, to_seats[0])
+    return room_channel("general")
+
+
+def _validate_message(data: dict[str, Any], path: Path) -> dict[str, Any]:
+    if not isinstance(data, dict) or data.get("schema_version") != MSG_SCHEMA:
+        raise ValueError(f"Malformed message schema in {path.name}")
+    for key in ("id", "channel", "repo_id", "created_utc", "from_seat", "kind", "subject", "body"):
+        if not isinstance(data.get(key), str):
+            raise TypeError(f"Missing/invalid {key!r} in {path.name}")
+    if not isinstance(data.get("to_seats"), list) or not all(isinstance(s, str) for s in data["to_seats"]):
+        raise TypeError(f"Invalid to_seats in {path.name}")
+    expected_sha = _body_sha256(data["body"])
+    if data.get("body_sha256") and data["body_sha256"] != expected_sha:
+        raise ValueError(f"Body SHA-256 mismatch in {path.name}")
+    return data
+
+
+def _read_channel_messages(ch_dir: Path) -> list[dict[str, Any]]:
+    if not ch_dir.is_dir():
+        return []
+    messages: list[dict[str, Any]] = []
+    for path in sorted(ch_dir.glob("msg_*.json")):
+        if path.is_symlink():
+            raise ValueError(f"Refusing symlinked message file: {path.name}")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        messages.append(_validate_message(data, path))
+    messages.sort(key=lambda m: (m["created_utc"], m["id"]))
+    return messages
+
+
+def _ack_path(ch_dir: Path, seat: str) -> Path:
+    return ch_dir / "_acks" / f"{clean_seat(seat)}.json"
+
+
+def _read_ack(ch_dir: Path, seat: str) -> dict[str, Any] | None:
+    p = _ack_path(ch_dir, seat)
+    if not p.is_file():
+        return None
+    if p.is_symlink():
+        raise ValueError(f"Refusing symlinked ack cursor: {p.name}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != ACK_SCHEMA:
+        raise ValueError(f"Malformed ack cursor: {p.name}")
+    return data
+
+
+def _is_addressed_to(msg: dict[str, Any], seat: str, *, include_self: bool = False) -> bool:
+    if not include_self and msg["from_seat"] == seat:
+        return False
+    if seat in msg["to_seats"] or "all" in msg["to_seats"]:
+        return True
+    ch = msg["channel"]
+    if ch == inbox_channel(seat):
+        return True
+    if ch.startswith("dm--"):
+        parts = ch.split("--")[1:]
+        if seat in parts:
+            return True
+    return False
+
+
+def _is_unread(msg: dict[str, Any], ack: dict[str, Any] | None) -> bool:
+    if ack is None:
+        return True
+    last_utc = str(ack.get("last_read_utc") or "")
+    last_id = str(ack.get("last_read_id") or "")
+    if not last_utc and not last_id:
+        return True
+    return (msg["created_utc"], msg["id"]) > (last_utc, last_id)
+
+
+def _find_message(ch_root: Path, msg_id: str, channel: str | None = None) -> tuple[Path, dict[str, Any]]:
+    search_dirs = [ch_root / clean_channel(channel)] if channel else sorted(
+        p for p in ch_root.iterdir() if p.is_dir() and not p.name.startswith("_")
+    ) if ch_root.is_dir() else []
+    for ch_dir in search_dirs:
+        if not ch_dir.is_dir():
+            continue
+        direct = ch_dir / f"msg_{msg_id.removeprefix('m_')}.json"
+        if direct.is_file():
+            data = json.loads(direct.read_text(encoding="utf-8"))
+            return direct, _validate_message(data, direct)
+        for path in sorted(ch_dir.glob("msg_*.json")):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("id") == msg_id:
+                return path, _validate_message(data, path)
+    raise ValueError(f"Message {msg_id!r} not found")
+
+
+def send_message(
+    root: Path,
+    *,
+    repo_arg: str | None,
+    from_seat: str,
+    to_seats: list[str],
+    subject: str,
+    body: str,
+    channel: str | None = None,
+    kind: str = "note",
+    priority: str = "normal",
+    reply_to: str | None = None,
+    swarm_id: str | None = None,
+    parent_run_id: str | None = None,
+    depth: int = 0,
+    coords: list[str] | None = None,
+    refs: list[str] | None = None,
+    requires_human_clearance: bool = False,
+    allow_local_paths: bool = False,
+) -> dict[str, Any]:
+    sender = clean_seat(from_seat)
+    recipients = [clean_seat(s) for s in to_seats]
+    if not recipients:
+        raise ValueError("At least one recipient (--to) is required")
+    if kind not in VALID_KINDS:
+        raise ValueError(f"Invalid kind {kind!r}; expected one of {', '.join(VALID_KINDS)}")
+    if priority not in VALID_PRIORITIES:
+        raise ValueError(f"Invalid priority {priority!r}; expected one of {', '.join(VALID_PRIORITIES)}")
+    if not subject.strip():
+        raise ValueError("Message subject must be non-empty")
+
+    coords_list = [c.strip() for c in (coords or []) if c.strip()]
+    refs_list = [r.strip() for r in (refs or []) if r.strip()]
+    check_safe_text([subject, body, *coords_list, *refs_list], allow_local_paths=allow_local_paths)
+
+    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    ch_root, placement = channels_root(root, repo_id, repo_path, vis)
+
+    thread_id: str | None = None
+    parent_utc: str | None = None
+    resolved_channel = channel
+    if reply_to:
+        _, parent_msg = _find_message(ch_root, reply_to, channel=channel)
+        thread_id = str(parent_msg.get("thread_id") or parent_msg["id"])
+        parent_utc = str(parent_msg.get("created_utc") or "")
+        if not resolved_channel:
+            resolved_channel = parent_msg["channel"]
+        if not swarm_id and parent_msg.get("swarm_id"):
+            swarm_id = str(parent_msg["swarm_id"])
+
+    ch_name = _resolve_channel_name(
+        explicit_channel=resolved_channel,
+        from_seat=sender,
+        to_seats=recipients,
+        swarm_id=swarm_id,
+    )
+    ch_dir = ch_root / ch_name
+    ch_dir.mkdir(parents=True, exist_ok=True)
+
+    now_dt = datetime.now(UTC)
+    if parent_utc:
+        p_dt = datetime.fromisoformat(parent_utc)
+        if p_dt.tzinfo is None:
+            p_dt = p_dt.replace(tzinfo=UTC)
+        if now_dt <= p_dt:
+            now_dt = p_dt + timedelta(microseconds=1)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    now_compact = now_dt.strftime("%Y%m%dT%H%M%S_%fZ")
+    short_id = uuid.uuid4().hex[:8]
+    msg_id = f"m_{now_compact}_{sender}_{short_id}"
+    payload: dict[str, Any] = {
+        "schema_version": MSG_SCHEMA,
+        "id": msg_id,
+        "channel": ch_name,
+        "repo_id": repo_id,
+        "placement": placement,
+        "created_utc": now_iso,
+        "from_seat": sender,
+        "to_seats": recipients,
+        "kind": kind,
+        "priority": priority,
+        "subject": subject.strip(),
+        "body": body,
+        "body_sha256": _body_sha256(body),
+        "reply_to": reply_to,
+        "thread_id": thread_id or msg_id,
+        "swarm_id": clean_slug(swarm_id, "swarm id") if swarm_id else None,
+        "parent_run_id": parent_run_id,
+        "depth": int(depth),
+        "coords": coords_list,
+        "refs": refs_list,
+        "requires_human_clearance": bool(requires_human_clearance),
+    }
+    msg_path = ch_dir / f"msg_{now_compact}_{sender}_{short_id}.json"
+    create_exclusive_json(msg_path, payload)
+    return {
+        "schema_version": MSG_SCHEMA,
+        "status": "PASS",
+        "action": "send",
+        "path": str(msg_path),
+        "placement": placement,
+        "message": payload,
+    }
+
+
+def list_inbox(
+    root: Path,
+    *,
+    repo_arg: str | None,
+    seat: str,
+    unread_only: bool = False,
+    channel: str | None = None,
+    limit: int = 20,
+    include_self: bool = False,
+    include_global: bool = False,
+) -> dict[str, Any]:
+    target = clean_seat(seat)
+    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    scopes: list[tuple[str, Path, str]] = []
+    ch_root, placement = channels_root(root, repo_id, repo_path, vis)
+    scopes.append((repo_id, ch_root, placement))
+    if include_global and repo_id != GLOBAL_REPO_ID:
+        g_root, g_place = channels_root(root, GLOBAL_REPO_ID, root, "zone_only")
+        scopes.append((GLOBAL_REPO_ID, g_root, g_place))
+
+    matched: list[dict[str, Any]] = []
+    unread_total = 0
+    for sc_repo, sc_root, _ in scopes:
+        if not sc_root.is_dir():
+            continue
+        ch_dirs = (
+            [sc_root / clean_channel(channel)]
+            if channel
+            else sorted(p for p in sc_root.iterdir() if p.is_dir() and not p.name.startswith("_"))
+        )
+        for ch_dir in ch_dirs:
+            if not ch_dir.is_dir():
+                continue
+            ack = _read_ack(ch_dir, target)
+            for msg in _read_channel_messages(ch_dir):
+                if not _is_addressed_to(msg, target, include_self=include_self):
+                    continue
+                unread = _is_unread(msg, ack)
+                if unread:
+                    unread_total += 1
+                if unread_only and not unread:
+                    continue
+                matched.append({**msg, "unread": unread, "_scope_repo": sc_repo})
+
+    matched.sort(key=lambda m: (m["created_utc"], m["id"]))
+    total_matched = len(matched)
+    sliced = matched[-limit:] if limit > 0 else matched
+    for m in sliced:
+        m.pop("_scope_repo", None)
+    return {
+        "schema_version": MSG_SCHEMA,
+        "status": "PASS",
+        "action": "inbox",
+        "seat": target,
+        "repo_id": repo_id,
+        "placement": placement,
+        "unread_only": unread_only,
+        "unread_total": unread_total,
+        "matched_total": total_matched,
+        "messages": sliced,
+    }
+
+
+def pickup_unread_summary(
+    root: Path,
+    repo_id: str,
+    repo_path: Path,
+    visibility: str,
+    seat: str,
+    *,
+    brief: bool = False,
+) -> dict[str, Any] | None:
+    """Lightweight summary hook consumed by seat_flag.py pickup."""
+    ch_root, _ = channels_root(root, repo_id, repo_path, visibility)
+    if not ch_root.is_dir():
+        return None
+    res = list_inbox(
+        root,
+        repo_arg=repo_id,
+        seat=seat,
+        unread_only=True,
+        limit=5 if brief else 10,
+        include_self=False,
+        include_global=False,
+    )
+    if res["unread_total"] == 0:
+        return {"unread_total": 0, "items": []}
+    items = [
+        {
+            "id": m["id"],
+            "channel": m["channel"],
+            "from_seat": m["from_seat"],
+            "kind": m["kind"],
+            "priority": m["priority"],
+            "subject": m["subject"],
+            "created_utc": m["created_utc"],
+            "coords": m.get("coords") or [],
+        }
+        for m in res["messages"]
+    ]
+    return {
+        "unread_total": res["unread_total"],
+        "shown": len(items),
+        "omitted": max(0, res["unread_total"] - len(items)),
+        "items": items,
+        "command": f"python -B tools/seat_bus.py inbox --seat {seat} --repo {repo_id} --unread",
+    }
+
+
+def read_message_or_thread(
+    root: Path,
+    *,
+    repo_arg: str | None,
+    msg_id: str,
+    channel: str | None = None,
+    thread: bool = False,
+) -> dict[str, Any]:
+    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    ch_root, placement = channels_root(root, repo_id, repo_path, vis)
+    msg_path, msg = _find_message(ch_root, msg_id, channel=channel)
+    if not thread:
+        return {
+            "schema_version": MSG_SCHEMA,
+            "status": "PASS",
+            "action": "read",
+            "repo_id": repo_id,
+            "placement": placement,
+            "path": str(msg_path),
+            "message": msg,
+        }
+    tid = msg.get("thread_id") or msg["id"]
+    ch_dir = msg_path.parent
+    thread_msgs = [m for m in _read_channel_messages(ch_dir) if (m.get("thread_id") or m["id"]) == tid]
+    return {
+        "schema_version": MSG_SCHEMA,
+        "status": "PASS",
+        "action": "thread",
+        "repo_id": repo_id,
+        "placement": placement,
+        "channel": msg["channel"],
+        "thread_id": tid,
+        "messages": thread_msgs,
+    }
+
+
+def ack_channel(
+    root: Path,
+    *,
+    repo_arg: str | None,
+    seat: str,
+    channel: str,
+    up_to_id: str | None = None,
+) -> dict[str, Any]:
+    target = clean_seat(seat)
+    ch_name = clean_channel(channel)
+    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    ch_root, placement = channels_root(root, repo_id, repo_path, vis)
+    ch_dir = ch_root / ch_name
+    if not ch_dir.is_dir():
+        raise ValueError(f"Channel {ch_name!r} does not exist under {repo_id}")
+    msgs = _read_channel_messages(ch_dir)
+    if not msgs:
+        raise ValueError(f"Channel {ch_name!r} has no messages to acknowledge")
+    if up_to_id:
+        match = next((m for m in msgs if m["id"] == up_to_id), None)
+        if match is None:
+            raise ValueError(f"Message {up_to_id!r} not found in channel {ch_name!r}")
+        marker = match
+    else:
+        marker = msgs[-1]
+    cursor = {
+        "schema_version": ACK_SCHEMA,
+        "seat": target,
+        "repo_id": repo_id,
+        "channel": ch_name,
+        "last_read_id": marker["id"],
+        "last_read_utc": marker["created_utc"],
+        "updated_utc": utc_now_str(),
+    }
+    p = _ack_path(ch_dir, target)
+    atomic_write_json(p, cursor)
+    return {
+        "schema_version": ACK_SCHEMA,
+        "status": "PASS",
+        "action": "ack",
+        "placement": placement,
+        "path": str(p),
+        "cursor": cursor,
+    }
+
+
+def list_channels(root: Path, *, repo_arg: str | None, seat: str | None = None) -> dict[str, Any]:
+    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    ch_root, placement = channels_root(root, repo_id, repo_path, vis)
+    target = clean_seat(seat) if seat else None
+    rows: list[dict[str, Any]] = []
+    if ch_root.is_dir():
+        for ch_dir in sorted(p for p in ch_root.iterdir() if p.is_dir() and not p.name.startswith("_")):
+            msgs = _read_channel_messages(ch_dir)
+            latest = msgs[-1] if msgs else None
+            unread = None
+            if target is not None:
+                ack = _read_ack(ch_dir, target)
+                unread = sum(1 for m in msgs if _is_addressed_to(m, target) and _is_unread(m, ack))
+            rows.append(
+                {
+                    "channel": ch_dir.name,
+                    "count": len(msgs),
+                    "unread": unread,
+                    "latest_id": latest["id"] if latest else None,
+                    "latest_utc": latest["created_utc"] if latest else None,
+                    "latest_from": latest["from_seat"] if latest else None,
+                    "latest_subject": latest["subject"] if latest else None,
+                }
+            )
+    return {
+        "schema_version": MSG_SCHEMA,
+        "status": "PASS",
+        "action": "channels",
+        "repo_id": repo_id,
+        "placement": placement,
+        "channels": rows,
+    }
+
+
+def export_packet(root: Path, *, repo_arg: str | None, msg_id: str, channel: str | None = None) -> str:
+    """Format-agnostic copy-paste bridge packet for web/desktop seats with no local CLI."""
+    rec = read_message_or_thread(root, repo_arg=repo_arg, msg_id=msg_id, channel=channel, thread=False)
+    m = rec["message"]
+    reply_template = {
+        "schema_version": REPLY_PACKET_SCHEMA,
+        "reply_to": m["id"],
+        "repo_id": m["repo_id"],
+        "channel": m["channel"],
+        "from_seat": m["to_seats"][0] if m["to_seats"] else "<your_seat>",
+        "to_seats": [m["from_seat"]],
+        "kind": "audit_verdict" if m["kind"] == "audit_request" else "reply",
+        "subject": f"Re: {m['subject']}",
+        "body": "<your concise response here>",
+        "coords": m.get("coords") or [],
+        "refs": [],
+    }
+    lines = [
+        PACKET_BEGIN,
+        f"ID: {m['id']}",
+        f"Repo: {m['repo_id']} | Channel: {m['channel']} | Kind: {m['kind']} | Priority: {m['priority']}",
+        f"From: {m['from_seat']} -> To: {', '.join(m['to_seats'])} | UTC: {m['created_utc']}",
+        f"Subject: {m['subject']}",
+    ]
+    if m.get("coords"):
+        lines.append(f"Coords: {', '.join(m['coords'])}")
+    if m.get("refs"):
+        lines.append(f"Refs: {', '.join(m['refs'])}")
+    lines.extend(
+        [
+            f"Body-SHA256: {m['body_sha256']}",
+            "",
+            m["body"],
+            "",
+            "To reply via the bridge, include this JSON block in your answer:",
+            "```json",
+            json.dumps(reply_template, indent=2, ensure_ascii=False),
+            "```",
+            PACKET_END,
+        ]
+    )
+    return "\n".join(lines)
+
+
+def import_packet(root: Path, *, repo_arg: str | None, raw_text: str) -> dict[str, Any]:
+    """Parse a pasted reply JSON (bare or fenced inside prose) and post it onto seat_bus."""
+    text = raw_text.strip()
+    candidate: str | None = None
+    if text.startswith("{"):
+        candidate = text
+    else:
+        matches = JSON_FENCE_RE.findall(text)
+        for m in reversed(matches):
+            try:
+                parsed = json.loads(m)
+                if isinstance(parsed, dict) and parsed.get("schema_version") == REPLY_PACKET_SCHEMA:
+                    candidate = m
+                    break
+            except json.JSONDecodeError:
+                continue
+        if candidate is None and matches:
+            candidate = matches[-1]
+    if not candidate:
+        raise ValueError("No valid JSON reply packet found in input")
+    data = json.loads(candidate)
+    if not isinstance(data, dict) or data.get("schema_version") != REPLY_PACKET_SCHEMA:
+        raise ValueError(f"Expected schema_version {REPLY_PACKET_SCHEMA!r}")
+    effective_repo = repo_arg or data.get("repo_id")
+    return send_message(
+        root,
+        repo_arg=effective_repo,
+        from_seat=str(data["from_seat"]),
+        to_seats=[str(s) for s in data["to_seats"]],
+        subject=str(data["subject"]),
+        body=str(data["body"]),
+        channel=data.get("channel"),
+        kind=str(data.get("kind") or "reply"),
+        priority=str(data.get("priority") or "normal"),
+        reply_to=data.get("reply_to"),
+        coords=[str(c) for c in (data.get("coords") or [])],
+        refs=[str(r) for r in (data.get("refs") or [])],
+    )
+
+
+def render_index(root: Path, *, repo_arg: str | None) -> dict[str, Any]:
+    """Render deterministic channels/INDEX.md (reads no clock, merges cleanly)."""
+    summary = list_channels(root, repo_arg=repo_arg)
+    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    ch_root, placement = channels_root(root, repo_id, repo_path, vis)
+    ch_root.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"# Seat channels · {repo_id}",
+        "",
+        "Derived index from immutable `msg_*.json` records. Regenerate with `python -B tools/seat_bus.py render`.",
+        "",
+        "| Channel | Messages | Latest UTC | From | Subject |",
+        "|---|---:|---|---|---|",
+    ]
+    for row in summary["channels"]:
+        subj = (row["latest_subject"] or "").replace("|", "\\|")
+        lines.append(
+            f"| `{row['channel']}` | {row['count']} | `{row['latest_utc'] or '-'}` "
+            f"| `{row['latest_from'] or '-'}` | {subj} |"
+        )
+    if not summary["channels"]:
+        lines.append("| _(none yet)_ | 0 | `-` | `-` | — |")
+    lines.append("")
+    out_path = ch_root / "INDEX.md"
+    out_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    return {
+        "schema_version": MSG_SCHEMA,
+        "status": "PASS",
+        "action": "render",
+        "repo_id": repo_id,
+        "placement": placement,
+        "path": str(out_path),
+        "channel_count": len(summary["channels"]),
+    }
+
+
+def _emit(payload: dict[str, Any], as_json: bool, brief: bool = False, code: int = 0) -> int:
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return code
+    if payload.get("status") == "FAIL":
+        print(f"[FAIL] {payload.get('error')}", file=sys.stderr)
+        return code
+    action = payload.get("action")
+    if action == "send":
+        m = payload["message"]
+        print(
+            f"[SENT] {m['id']} | {m['from_seat']} -> {','.join(m['to_seats'])} "
+            f"[{m['channel']} · {m['kind']}] | {m['subject']}"
+        )
+    elif action == "inbox":
+        msgs = payload["messages"]
+        print(
+            f"=== INBOX: seat={payload['seat']} | repo={payload['repo_id']} "
+            f"| unread={payload['unread_total']} (showing {len(msgs)}/{payload['matched_total']}) ==="
+        )
+        for m in msgs:
+            mark = "*" if m.get("unread") else " "
+            print(
+                f" {mark} {m['id']} [{m['channel']} · {m['kind']}/{m['priority']}] "
+                f"{m['from_seat']} -> {','.join(m['to_seats'])}: {m['subject']}"
+            )
+            if not brief:
+                preview = m["body"].strip().splitlines()[0] if m["body"].strip() else ""
+                if preview:
+                    print(f"     {preview[:160]}")
+    elif action == "read":
+        m = payload["message"]
+        print(f"=== {m['id']} [{m['channel']} · {m['kind']}/{m['priority']}] ===")
+        print(f"From: {m['from_seat']} -> To: {', '.join(m['to_seats'])} | UTC: {m['created_utc']}")
+        print(f"Subject: {m['subject']}")
+        if m.get("refs"):
+            print(f"Refs: {', '.join(m['refs'])}")
+        print("---")
+        print(m["body"])
+    elif action == "thread":
+        print(f"=== THREAD {payload['thread_id']} ({payload['channel']}, {len(payload['messages'])} msgs) ===")
+        for m in payload["messages"]:
+            print(f"[{m['created_utc']}] {m['from_seat']} ({m['kind']}): {m['subject']}")
+            print(m["body"].strip())
+            print("---")
+    elif action == "ack":
+        c = payload["cursor"]
+        print(f"[ACK] {c['seat']} @ {c['channel']} up to {c['last_read_id']}")
+    elif action == "channels":
+        print(f"Channels for {payload['repo_id']} ({payload['placement']}):")
+        for r in payload["channels"]:
+            u = f" unread={r['unread']}" if r["unread"] is not None else ""
+            print(f"  - {r['channel']} ({r['count']} msgs{u}) | {r['latest_from'] or '-'}: {r['latest_subject'] or ''}")
+    elif action == "render":
+        print(f"[RENDERED] {payload['path']} ({payload['channel_count']} channel(s))")
+    return code
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Harmonizer direct seat-to-seat communication bus.")
+    p.add_argument("--root", help="Workspace root containing projects.json")
+    p.add_argument("--json", action="store_true")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--root", default=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--repo", default=GLOBAL_REPO_ID, help="Project ID, path, or _global")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    ps = sub.add_parser("send", parents=[common], help="Send an immutable message to one or more seats")
+    ps.add_argument("--from", dest="from_seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT"))
+    ps.add_argument("--to", dest="to_seats", nargs="+", required=True)
+    ps.add_argument("--channel", help="Explicit channel ID (defaults to dm--a--b or room--general)")
+    ps.add_argument("--kind", default="note", choices=VALID_KINDS)
+    ps.add_argument("--priority", default="normal", choices=VALID_PRIORITIES)
+    ps.add_argument("--subject", required=True)
+    body_grp = ps.add_mutually_exclusive_group(required=True)
+    body_grp.add_argument("--body", help="Message body text")
+    body_grp.add_argument("--body-file", help="Read message body from UTF-8 file (or '-' for stdin)")
+    ps.add_argument("--reply-to", help="Parent message ID")
+    ps.add_argument("--swarm", dest="swarm_id", help="Swarm ID to route into swarm--<id>")
+    ps.add_argument("--coords", nargs="*", help="Related Matrix coordinates")
+    ps.add_argument("--refs", nargs="*", help="Repo-relative paths or URLs")
+    ps.add_argument("--requires-human-clearance", action="store_true")
+
+    pi = sub.add_parser("inbox", parents=[common], help="List messages addressed to a seat")
+    pi.add_argument("--seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT"))
+    pi.add_argument("--unread", action="store_true", help="Show unread messages only")
+    pi.add_argument("--channel", help="Filter to a single channel")
+    pi.add_argument("--limit", type=int, default=20)
+    pi.add_argument("--include-self", action="store_true")
+    pi.add_argument("--include-global", action="store_true")
+    pi.add_argument("--brief", action="store_true")
+
+    pr = sub.add_parser("read", parents=[common], help="Read a message or full thread")
+    pr.add_argument("--id", dest="msg_id", required=True)
+    pr.add_argument("--channel")
+    pr.add_argument("--thread", action="store_true")
+
+    pa = sub.add_parser("ack", parents=[common], help="Advance a seat's read cursor for a channel")
+    pa.add_argument("--seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT"))
+    pa.add_argument("--channel", required=True)
+    pa.add_argument("--up-to", dest="up_to_id")
+
+    pc = sub.add_parser("channels", parents=[common], help="List channels in scope")
+    pc.add_argument("--seat", help="Optional seat ID to compute unread counts")
+
+    pe = sub.add_parser("export-packet", parents=[common], help="Export a copy-paste packet for CLI-less/web seats")
+    pe.add_argument("--id", dest="msg_id", required=True)
+    pe.add_argument("--channel")
+
+    pim = sub.add_parser("import-packet", parents=[common], help="Import a pasted reply packet into seat_bus")
+    pim.add_argument("--file", help="File containing pasted reply (defaults to stdin)")
+
+    sub.add_parser("render", parents=[common], help="Render deterministic channels/INDEX.md")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    use_utf8_output()
+    args = build_parser().parse_args(argv)
+    root = discover_root(args.root)
+    try:
+        if args.cmd == "send":
+            if args.body_file:
+                body = (
+                    sys.stdin.read()
+                    if args.body_file == "-"
+                    else Path(args.body_file).read_text(encoding="utf-8")
+                )
+            else:
+                body = args.body
+            res = send_message(
+                root,
+                repo_arg=args.repo,
+                from_seat=args.from_seat,
+                to_seats=args.to_seats,
+                subject=args.subject,
+                body=body,
+                channel=args.channel,
+                kind=args.kind,
+                priority=args.priority,
+                reply_to=args.reply_to,
+                swarm_id=args.swarm_id,
+                coords=args.coords,
+                refs=args.refs,
+                requires_human_clearance=args.requires_human_clearance,
+            )
+            return _emit(res, args.json)
+        if args.cmd == "inbox":
+            res = list_inbox(
+                root,
+                repo_arg=args.repo,
+                seat=args.seat,
+                unread_only=args.unread,
+                channel=args.channel,
+                limit=args.limit,
+                include_self=args.include_self,
+                include_global=args.include_global,
+            )
+            return _emit(res, args.json, brief=args.brief)
+        if args.cmd == "read":
+            res = read_message_or_thread(
+                root, repo_arg=args.repo, msg_id=args.msg_id, channel=args.channel, thread=args.thread
+            )
+            return _emit(res, args.json)
+        if args.cmd == "ack":
+            res = ack_channel(
+                root, repo_arg=args.repo, seat=args.seat, channel=args.channel, up_to_id=args.up_to_id
+            )
+            return _emit(res, args.json)
+        if args.cmd == "channels":
+            res = list_channels(root, repo_arg=args.repo, seat=args.seat)
+            return _emit(res, args.json)
+        if args.cmd == "export-packet":
+            print(export_packet(root, repo_arg=args.repo, msg_id=args.msg_id, channel=args.channel))
+            return 0
+        if args.cmd == "import-packet":
+            raw = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
+            res = import_packet(root, repo_arg=args.repo, raw_text=raw)
+            return _emit(res, args.json)
+        if args.cmd == "render":
+            res = render_index(root, repo_arg=args.repo)
+            return _emit(res, args.json)
+        raise ValueError(f"Unknown command: {args.cmd}")
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+        return _emit({"status": "FAIL", "error": str(exc)}, args.json, code=1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
