@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "harmonizer-protocol"
-version = "0.1.0a6"
+version = "0.1.0a6.post1"
 description = "Open specification, Draft 2020-12 JSON Schemas, real Ed25519 test vectors, and read-only hzm check conformance CLI for the Harmonizer Protocol."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -41,6 +41,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
+dev-mode-dirs = ["src"]
 # New public files require an explicit release entry.
 include = [
     "/cockpit/tools/alloc_watch.py",
@@ -106,6 +107,7 @@ include = [
     "/tests/test_personal.py",
     "/tools/pack_cockpit.py",
     "/CONTRIBUTING.md",
+    "/OPEN_SOURCE.md",
     "/LICENSE",
     "/README.md",
     "/SECURITY.md",

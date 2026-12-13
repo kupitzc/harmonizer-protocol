@@ -2,7 +2,7 @@
 
 [Open project index](https://github.com/kupitzc/harmonizer-protocol/blob/main/OPEN_SOURCE.md) · [Contributing](CONTRIBUTING.md)
 
-**[Download the Human AI Cockpit](https://github.com/kupitzc/harmonizer-protocol/releases/tag/v0.1.0a6)** or clone this repository. To see what crosses between two editors, run `python -B cockpit/tools/demo.py` with Python 3.11 or newer. The example works offline with synthetic data and requires no provider account.
+**[Download the Human AI Cockpit](https://github.com/kupitzc/harmonizer-protocol/releases/tag/v0.1.0a6.post1)** or clone this repository. To see what crosses between two editors, run `python -B cockpit/tools/demo.py` with Python 3.11 or newer. The example works offline with synthetic data and requires no provider account.
 
 The [campaign guide](docs/CAMPAIGNS.md) shows how to claim work, hand off a revision, and commission a separate review. The [Functionalism skill](skills/functionalism/SKILL.md) gives the underlying method for checking a result. For a browser demonstration, open [the handoff example](examples/cockpit-preview/index.html) from a local copy.
 

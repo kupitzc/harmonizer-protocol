@@ -4,7 +4,7 @@ Start with the task you want to try. Each source repository below has a public l
 
 | To do this | Start here | First check |
 | --- | --- | --- |
-| Hand a project from one AI assistant to another | [Human AI Cockpit download](https://github.com/kupitzc/harmonizer-protocol/releases/tag/v0.1.0a6) | Extract the ZIP and run `python -B tools/demo.py` inside `human-ai-cockpit`. The synthetic handoff runs offline. |
+| Hand a project from one AI assistant to another | [Human AI Cockpit download](https://github.com/kupitzc/harmonizer-protocol/releases/tag/v0.1.0a6.post1) | Extract the ZIP and run `python -B tools/demo.py` inside `human-ai-cockpit`. The synthetic handoff runs offline. |
 | Adopt one review or coordination method | [Open Workflow Skills](https://github.com/kupitzc/open-workflow-skills) | Pick one of the twelve skills. The repository includes executable checks for proposed knowledge maps and review records. |
 | Connect tools across language boundaries | [True Digital Commons](https://github.com/kupitzc/true-digital-commons) | Follow the tensor example and compare its returned values. The suite also exercises Arrow data and .NET. |
 | Check whether a proposed model change clears a decision threshold | [MIDAS Decision Tools](https://github.com/kupitzc/midas-decision-tools) · [MIDAS-Eval](https://github.com/kupitzc/midas-eval) | Reproduce the synthetic judge audit. The decision layer pins the source revision of the open evaluation core. |
