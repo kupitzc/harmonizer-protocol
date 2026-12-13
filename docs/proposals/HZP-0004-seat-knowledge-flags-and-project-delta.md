@@ -35,6 +35,7 @@ The source revision and task below are synthetic. The revision identifies the wo
   "placement": "in_repo",
   "repo_head": "a1b2c3d000000000000000000000000000000000",
   "branch": "main",
+  "delta_sha256": "0123456789ab",
   "phase": "stopped",
   "run_id": "catalog-017",
   "started_utc": "2026-12-12T12:00:00Z",
@@ -55,7 +56,7 @@ The source revision and task below are synthetic. The revision identifies the wo
 3. **Start.** Write `phase: active` with a fresh `run_id`, `started_utc`, `updated_utc`, the observed head and bounded task. Carry forward unresolved work. If the same ID already has an active run, reconcile it before replacing the record.
 4. **Stop.** Match the current run ID before updating. Keep its start time, set `updated_utc` and record `stopped` or `blocked`, the last revision actually inspected, completed checks and remaining work. Describe a blocker with enough detail for the next worker to resume. Reconcile held reservations separately.
 
-The lifecycle fields are optional extensions. Older records with no phase provide history only. A stale active flag gives no evidence that a process still runs or that its lease has expired. Concurrent implementations should serialize updates to a seat and reject stale writes. Recheck the parent revision before publishing a checkpoint through Git.
+The lifecycle fields and `delta_sha256` (an optional 12-character lowercase SHA-256 prefix of `PROJECT_DELTA.md` letting returning workers detect whether the baseline changed since their last checkpoint) are optional extensions. Older records with no phase provide history only. A stale active flag gives no evidence that a process still runs or that its lease has expired. Concurrent implementations should serialize updates to a seat and reject stale writes. Recheck the parent revision before publishing a checkpoint through Git.
 
 ## 5. Trust boundary
 
