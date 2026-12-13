@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "harmonizer-protocol"
-version = "0.1.0a5.post1"
+version = "0.1.0a6"
 description = "Open specification, Draft 2020-12 JSON Schemas, real Ed25519 test vectors, and read-only hzm check conformance CLI for the Harmonizer Protocol."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -87,6 +87,24 @@ exclude = ["/cockpit/tools/test_*.py", "**/.hzm/**", "**/.cache/**", "**/__pycac
 [tool.hatch.build.targets.sdist]
 # New public files require an explicit release entry.
 include = [
+    "/docs/CAMPAIGNS.md",
+    "/docs/CAMPAIGN_ITEMS.md",
+    "/docs/SWARM_PROTOCOL.md",
+    "/examples/cockpit-preview/build.py",
+    "/examples/cockpit-preview/index.html",
+    "/examples/cockpit-preview/mark.svg",
+    "/examples/cockpit-preview/page.css",
+    "/examples/cockpit-preview/type/instrument-sans-OFL.txt",
+    "/examples/cockpit-preview/type/instrument-sans-normal.woff2",
+    "/examples/cockpit-preview/type/newsreader-OFL.txt",
+    "/examples/cockpit-preview/type/newsreader-italic.woff2",
+    "/examples/cockpit-preview/type/newsreader-normal.woff2",
+    "/skills/functionalism/SKILL.md",
+    "/tests/check_specialists.py",
+    "/tests/test_cockpit_export.py",
+    "/tests/test_handoff.py",
+    "/tests/test_personal.py",
+    "/tools/pack_cockpit.py",
     "/CONTRIBUTING.md",
     "/LICENSE",
     "/README.md",

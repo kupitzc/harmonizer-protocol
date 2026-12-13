@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="referrer" content="no-referrer">
+<title>Human AI Cockpit · Welcome to the Singularity</title>
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<header><div class="wrap line"><a class="word" href="#top"><img src="mark.svg" alt="" width="40" height="40">Human AI Cockpit</a><nav><a href="#example">Try a handoff</a><a href="#inside">Inside the kit</a><a href="https://kupitzc.github.io/blog/the-singularity-is-kicking-off.html">Read the essay</a></nav></div></header>
+<main class="wrap" id="top">
+<section class="spread">
+<div class="lead">
+<div class="eyebrow">Welcome to the Singularity</div>
+<h1>You’re going to<br><span>need a cockpit.</span></h1>
+<p>Switch AI models in the middle of a project. Pass on the evidence and the open questions. Keep your notes private and the final decision yours.</p>
+<div class="offer"><a class="button" href="#example">Try the handoff <span aria-hidden="true">↓</span></a><div><b>Free source</b><br>Skills and local tools</div></div>
+</div>
+<figure aria-label="Two people with distinct personal contexts working on a single report">
+<svg viewBox="0 0 600 398" role="img" aria-labelledby="diagram"><title id="diagram">Two separate private notebooks. One shared report.</title>
+<defs><pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r=".85" fill="#c7d5ea"/></pattern>
+<g id="shell" fill="none" stroke="currentColor" stroke-width="1.35">
+<ellipse rx="109" ry="43"/><ellipse rx="109" ry="43" transform="rotate(15)"/><ellipse rx="109" ry="43" transform="rotate(30)"/><ellipse rx="109" ry="43" transform="rotate(45)"/><ellipse rx="109" ry="43" transform="rotate(60)"/><ellipse rx="109" ry="43" transform="rotate(75)"/><ellipse rx="109" ry="43" transform="rotate(90)"/><ellipse rx="109" ry="43" transform="rotate(105)"/><ellipse rx="109" ry="43" transform="rotate(120)"/><ellipse rx="109" ry="43" transform="rotate(135)"/><ellipse rx="109" ry="43" transform="rotate(150)"/><ellipse rx="109" ry="43" transform="rotate(165)"/>
+</g></defs>
+<path fill="url(#dots)" d="M0 0h600v398H0z"/>
+<path d="M140 123 Q140 296 300 321 Q460 296 460 123" fill="none" stroke="#101d3d" stroke-width="1.6" stroke-dasharray="3 5"/>
+<g transform="translate(140 123)" color="#1643ba"><use href="#shell" class="left"/><circle r="28" fill="currentColor"/><text y="9">M</text></g>
+<g transform="translate(460 123)" color="#c63818"><use href="#shell" class="right"/><circle r="28" fill="currentColor"/><text y="9">L</text></g>
+<g class="labels"><text x="94" y="263">Maya</text><text x="503" y="263">Lee</text></g>
+<path d="M267 282h66v76h-66z" fill="white" stroke="#101d3d" stroke-width="2"/><path d="M278 298h27m-27 7h41m-41 39h41" stroke="#101d3d" stroke-width="2.5"/>
+<path d="M278 334l11-13 10 7 19-15" fill="none" stroke="#1643ba" stroke-width="3.2"/>
+<circle cx="318" cy="313" r="4.5" fill="#c63818"/>
+<g class="labels"><text x="300" y="385">Shared report</text></g>
+</svg>
+</figure>
+</section>
+<section id="example">
+<div class="bar"><h2>One report. Two editors.</h2><span>Interactive example · Fictional data</span></div>
+<div class="demo">
+<div class="personal">
+<div class="switch" role="group" aria-label="Choose whose session to preview"><button id="maya" aria-pressed="true">Maya</button><button id="lee" aria-pressed="false">Lee</button></div>
+<b>Your view</b><div id="excerpt" aria-live="polite"></div>
+<div id="style"></div><button id="toggle" aria-pressed="false">Use one note for this session</button>
+</div>
+<div class="shared">
+<div class="sub"><b>For the next AI</b><span id="status">Writer · blocked</span></div>
+<div id="handoff" aria-live="polite"></div>
+<details><summary>Inspect the shared record</summary><pre id="record"></pre></details><button id="next">Pick up as reviewer <span aria-hidden="true">→</span></button>
+</div>
+</div>
+<p class="caption">Try a personal note, then switch editors. Only the private view changes. Follow the report through review and a correction to the source. This simulation saves nothing.</p>
+</section>
+<section id="inside">
+<h2>Inside the open cockpit</h2>
+<div class="entries">
+<article><h3>A record you can check</h3><p>Make a readable handoff and a structured record from the same brief. Check the file against its saved fingerprint before relying on an earlier review.</p></article>
+<article><h3>A private starting point</h3><p>Map what you know separately from how you reason. Confirm one preference at a time. Skip setup entirely when all you need is a second pair of eyes.</p></article>
+<article><h3>A way to challenge the result</h3><p>Choose a review method, test a claim against its source and record the result. If the reviewer helped write the draft, independent review stays open.</p></article>
+</div>
+<p class="caption">One entry connects eleven specialist skills and the local Python tools. Bring your own AI assistant. The optional notebook needs a private POSIX account. Each person decides what to share.</p>
+</section>
+<footer><h2>Two parts are free.</h2>
+<p><a href="https://agensi.io/skills/functionalism-build-work-you-can-check">Functionalism</a> gives you a method for checking work. The <a href="https://github.com/kupitzc/harmonizer-protocol">Harmonizer Protocol</a> provides the open standard and checker.</p>
+<a href="https://kupitzc.github.io/blog/the-singularity-is-kicking-off.html">Read the Singularity essay</a></footer>
+</main>
+<script>
+const el = id => document.getElementById(id);
+let person = 'maya', active = false, stage = 0;
+const original = {
+ source:'Survey table', revision:'v3',
+ checked:'42 of 60 respondents said yes. That is 70%.',
+ next_check:'Look for sampling evidence before claiming all residents.',
+ human_decision:'Publish the narrower headline or wait?',
+ sha256:'bb84478353c2e274d426f4117b540d236ce3bbd30bbab037a898aa14fe0e0234', bytes:26
+};
+const corrected = {...original, revision:'v4',checked:'42 of 64 respondents said yes. That is 65.625%.',
+ sha256:'f4b79d213cbc754264eb50e6f40bd9c2135721fee225ec606d892e48cc82fc94'};
+function personal(){
+ for(const key of ['maya','lee']) el(key).setAttribute('aria-pressed',String(key===person));
+ el('toggle').setAttribute('aria-pressed',String(active));
+ el('toggle').textContent = active ? 'Remove session note' : 'Use one note for this session';
+ const counts = stage>=2 ? '42 of 64' : '42 of 60';
+ const name = person==='maya'?'Maya':'Lee';
+ el('style').textContent = active ? (person==='maya'?'Your note · Show the counts first.':'Your note · Tell me who the claim covers first.') : name+' has no active note.';
+ el('excerpt').textContent = !active ? ['The draft says “70% of residents support the plan.” Can we say that?', 'The calculation holds. The word “residents” still needs evidence.', 'Four more responses came in. The headline needs another check.', 'The result is now about 65.6% of respondents. The editor decides what to publish.'][stage] :
+ (person==='maya'?counts+' respondents said yes. Can we generalize beyond them?':'Only respondents are counted. Of those, '+counts+' said yes.');
+}
+function shared(){
+ el('status').textContent = ['Writer · v3','Reviewer · v3','Source changed · v4','Rechecked · v4'][stage];
+ el('handoff').textContent = [original.checked+' Check who answered.', 'The table supports “respondents.” We have no sampling evidence for all residents.', 'The file changed. Reopen the percentage and headline before using the old review.',corrected.checked+' '+corrected.human_decision][stage];
+ el('next').textContent = ['Pick up as reviewer →','Add four more responses →','Recheck the new table →','Start over'][stage];
+ el('record').textContent=stage===2?'Record withheld. The source no longer matches.':JSON.stringify(stage===3?corrected:original,null,2);
+}
+for(const key of ['maya','lee']) el(key).onclick=()=>{if(person!==key){person=key;active=false;personal()}};
+el('toggle').onclick=()=>{active=!active;personal()};
+el('next').onclick=()=>{stage=(stage+1)%4;active=false;personal();shared()};
+personal();shared();
+</script>
+</body>
+</html>

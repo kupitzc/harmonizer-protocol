@@ -287,7 +287,7 @@ wheels = [
 
 [[package]]
 name = "harmonizer-protocol"
-version = "0.1.0a5.post1"
+version = "0.1.0a6"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

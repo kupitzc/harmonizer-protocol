@@ -1060,11 +1060,12 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Harmonizer campaign plan: planned Matrix work by depth and status.")
     p.add_argument("--root", help="Workspace root containing projects.json")
+    p.add_argument("--repo", help="Project ID from projects.json or repository path")
     p.add_argument("--json", action="store_true")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     common.add_argument("--root", default=argparse.SUPPRESS)
-    common.add_argument("--repo", required=True, help="Project ID from projects.json or repository path")
+    common.add_argument("--repo", default=argparse.SUPPRESS, help="Project ID from projects.json or repository path")
     common.add_argument("--as-of", help="Explicit UTC timestamp")
     actor = argparse.ArgumentParser(add_help=False, parents=[common])
     actor.add_argument("--seat", default=os.environ.get("HZM_SEAT"), help="Acting seat (default HZM_SEAT)")
@@ -1151,7 +1152,10 @@ HANDLERS = {
 
 def main(argv: list[str] | None = None) -> int:
     sf._use_utf8_output()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.repo:
+        parser.error("a project must be supplied with --repo")
     try:
         return HANDLERS[args.cmd](args, sf.discover_root(args.root))
     except Conflict as exc:

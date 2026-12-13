@@ -1,5 +1,9 @@
 # Harmonizer Protocol
 
+**[Download the Human AI Cockpit](https://github.com/kupitzc/harmonizer-protocol/releases/tag/v0.1.0a6)** or clone this repository. To see what crosses between two editors, run `python -B cockpit/tools/demo.py` with Python 3.11 or newer. The example works offline with synthetic data and requires no provider account.
+
+The [campaign guide](docs/CAMPAIGNS.md) shows how to claim work, hand off a revision, and commission a separate review. The [Functionalism skill](skills/functionalism/SKILL.md) gives the underlying method for checking a result. For a browser demonstration, open [the handoff example](examples/cockpit-preview/index.html) from a local copy.
+
 **Check a proposed AI workspace layout before anything is copied.** If a destination says `private` but lives inside a public project, which should win?
 
 `hzm check` uses the more exposed destination. In the example below it rejects a route from a private skill source to that path. You can reproduce the decision locally without an account, model, token or inference server.
@@ -102,7 +106,7 @@ uv run --locked pytest -q cockpit/tools
 
 ## Optional Support (100% Opt-In, Always)
 
-Everything in this repository—protocol, conformance checker, workflow skills, and full local Cockpit runtime—is **100% free and open source under [Apache-2.0](LICENSE)** with zero paywalls or gated features. If Harmonizer or the Human AI Cockpit saves you time or helps your team ship cleaner work, optional donations are welcome at [https://ko-fi.com/kupitzc](https://ko-fi.com/kupitzc) — strictly opt-in, always.
+The protocol, checker, workflow skills, and full local cockpit runtime are available under [Apache-2.0](LICENSE). The bundled Instrument Sans and Newsreader fonts retain their [SIL Open Font Licenses](examples/cockpit-preview/type/). Anyone can download, run, and adapt the kit. [Optional project support](https://ko-fi.com/kupitzc).
 
 ## Relationship to existing standards
 
@@ -125,6 +129,8 @@ uv run --locked ruff check src tests
 ```
 
 Before distributing a build, run `uv build`, then `python tests/test_sdist_hygiene.py <wheel-path> <source-archive-path>` to check both archives against the approved public file list.
+
+To reproduce the standalone cockpit ZIP from the source archive, run `python tools/pack_cockpit.py <source-archive-path> human-ai-cockpit.zip`. Skill hosts that accept a JSON file list can use `--json-files`. To rebuild the downloadable browser demo, run `python examples/cockpit-preview/build.py handoff.html`.
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Specification](SPEC.md)
 
