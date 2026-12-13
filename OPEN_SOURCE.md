@@ -1,0 +1,15 @@
+# Open tools and reproducible research
+
+Start with the task you want to try. Each source repository below has a public license and instructions for running its checks. The linked projects can be used independently.
+
+| To do this | Start here | First check |
+| --- | --- | --- |
+| Hand a project from one AI assistant to another | [Human AI Cockpit download](https://github.com/kupitzc/harmonizer-protocol/releases/tag/v0.1.0a6) | Extract the ZIP and run `python -B tools/demo.py` inside `human-ai-cockpit`. The synthetic handoff runs offline. |
+| Adopt one review or coordination method | [Open Workflow Skills](https://github.com/kupitzc/open-workflow-skills) | Pick one of the twelve skills. The repository includes executable checks for proposed knowledge maps and review records. |
+| Connect tools across language boundaries | [True Digital Commons](https://github.com/kupitzc/true-digital-commons) | Follow the tensor example and compare its returned values. The suite also exercises Arrow data and .NET. |
+| Check whether a proposed model change clears a decision threshold | [MIDAS Decision Tools](https://github.com/kupitzc/midas-decision-tools) · [MIDAS-Eval](https://github.com/kupitzc/midas-eval) | Reproduce the synthetic judge audit. The decision layer pins the source revision of the open evaluation core. |
+| Coordinate writers and reserve a local experiment budget | [Open Resource Controls](https://github.com/kupitzc/open-resource-controls) | Run the budget fixtures or try the workspace mission and publication checks with a synthetic project. |
+| Replay a circuit bound, a noise experiment, or a semantic handoff | [Open Research Checks](https://github.com/kupitzc/open-research-checks) | Pick a directory. The ladder verifier accepts independently readable certificates, and the other experiments identify their fixtures and assumptions. |
+| Check the finite cuboid-gap certificate | [Cuboid Gap Certificate](https://github.com/kupitzc/cuboid-gap-certificate) | Run the independent Python verifier. Optional solver inputs are supplied for a second implementation. |
+
+Each repository's license and third-party notices apply to its own contents. To report a result, identify the project, revision, platform, command, and observed output. A small synthetic example is enough for most bug reports.
