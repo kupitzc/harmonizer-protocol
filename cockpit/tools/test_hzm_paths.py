@@ -39,6 +39,16 @@ def test_channel_name_helpers_and_validation() -> None:
             hzm_paths.clean_seat(bad_seat)
 
 
+def test_workspace_visibility_spelling_and_nested_paths(tmp_path: Path) -> None:
+    private = tmp_path / "offline"
+    nested = private / "notes"
+    nested.mkdir(parents=True)
+    registry = {"projects": [{"id": "offline", "path": "offline", "visibility": "local-only"}]}
+    (tmp_path / "projects.json").write_text(json.dumps(registry), encoding="utf-8")
+    assert hzm_paths.resolve_repo(tmp_path, "offline")[2] == "local_only"
+    assert hzm_paths.resolve_repo(tmp_path, str(nested))[2] == "local_only"
+
+
 def test_visibility_firewall_places_channels_and_swarms_safely(tmp_path: Path) -> None:
     root = _make_workspace(tmp_path)
 
@@ -89,4 +99,6 @@ def test_atomic_lock_and_exclusive_write(tmp_path: Path) -> None:
     lock = tmp_path / "test.lock"
     with hzm_paths.file_lock(lock):
         assert lock.is_file()
+        with pytest.raises(TimeoutError), hzm_paths.file_lock(lock, timeout_sec=0.06, stale_sec=0):
+            pytest.fail("A live owner lost its lock")
     assert not lock.exists()

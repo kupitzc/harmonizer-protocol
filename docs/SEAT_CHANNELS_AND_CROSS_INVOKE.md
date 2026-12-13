@@ -2,16 +2,9 @@
 
 **Status:** Open-source Cockpit reference runtime (`cockpit/tools/`, Apache-2.0).
 
-## 1. Public-Standard vs. Private-Cockpit Seam
+## 1. Public source and private operating data
 
-Following the one-way dependency boundary between [`harmonizer-protocol`](https://github.com/kupitzc/harmonizer-protocol) and `demo-project`:
-
-| Layer | Visibility | What belongs here |
-|---|---|---|
-| **Open Standard** (`harmonizer-protocol`, Apache-2.0 — *untouched until Colin approves a public proposal*) | Public | Declarative message/reply envelope schemas (`seat-message.v1`, copy-paste reply packet) and synthetic examples only. Zero local adapters, zero efficiency/scaling mechanics, zero owner records. |
-| **Cockpit Engine** (`demo-project`, Proprietary) | Private | Canonical path resolver (`hzm_paths.py`), immutable channel bus (`seat_bus.py`), platform-agnostic CLI/WSL/HTTP/mailbox cross-invoker (`cross_invoke.py`), hierarchical swarm governor (`swarm_ctl.py`), durable worktree artifact capture (`worktree_pool.py`), and per-platform Pro allocation monitor (`alloc_watch.py`). |
-
----
+The protocol, cross-seat dispatch engine, allocation monitor and swarm controller are approved for public source distribution. The public package uses synthetic examples. Account balances, local adapter settings, credentials, prompts, messages, logs, run receipts and worker patches belong in the operator's private runtime storage.
 
 ## 2. Clean Pathing Channels (`tools/hzm_paths.py`)
 
@@ -112,6 +105,8 @@ python -B tools/cross_invoke.py --root <HZM_ROOT> invoke --from neon --to claude
 
 ---
 
+A disposable Git worktree isolates tracked edits for a cooperative worker. A custom command still runs with its host process permissions. For an untrusted adapter, enforce filesystem access in the execution environment before granting it an auditor seat.
+
 ## 5. Hierarchical Swarm Scaling (`tools/swarm_ctl.py`)
 
 ```powershell
@@ -147,7 +142,9 @@ python -B tools/alloc_watch.py --root <HZM_ROOT> set --platform google --remaini
 python -B tools/alloc_watch.py --root <HZM_ROOT> check --platform google
 ```
 
-- `cross_invoke.py` runs `alloc_watch.preflight_check` before live cloud dispatches and automatically marks a platform `EXHAUSTED` whenever a CLI hits a rate-limit / `429` / usage-limit error.
+- Live metered launches reserve their estimated usage under a shared platform lock. The protected floor includes outstanding reservations. A rate-limit response blocks subsequent launches on that platform.
+- `status --refresh --json` counts all readable receipts in the rolling window. The cost field sums reported prices. `cost_missing_runs_24h` counts receipts without a price. Subscription percentages are estimates from the latest anchor and run count.
+- After an interrupted launch, inspect its local request and provider status. Use `record-run --platform <platform> --run-id <run>` for a confirmed launch or `release --platform <platform> --run-id <run>` for a confirmed unused reservation. A repeated settlement has no effect.
 - `seat_flag.py pickup --brief` prints **zero lines** when platforms are healthy and a single `Alloc [ALERT]: ...` line whenever any platform enters `WARN (<=20%)`, `CRITICAL (<=8%)`, or `EXHAUSTED`.
 
 ---
@@ -159,4 +156,4 @@ python -B tools/alloc_watch.py --root <HZM_ROOT> check --platform google
 3. **Headless permission-prompt hangs:** Drivers pass explicit non-interactive flags (`claude -p --permission-mode plan|acceptEdits`, `codex exec -s read-only|workspace-write`, `agy -p --mode plan|accept-edits`) with closed stdin EOF and explicit timeouts.
 4. **No mid-turn injection into a live streaming chat:** Solved by two complementary modes — async `seat_bus` (read at turn boundaries via `seat_flag pickup`) and headless fresh/resumed turns via `cross_invoke`.
 5. **Closed subscription quota meters:** Neither Claude Pro, ChatGPT Pro, nor Google Pro exposes an official local unauthenticated remaining-% endpoint; `alloc_watch` stays honest (`UNKNOWN` until anchored) and combines fast manual UI anchors + auto-reset timers + passive receipt burn counting + automatic `429`/limit-hit tripping.
-6. **Cloud Drive mirrors are not lock servers:** Immutable write-once messages + per-seat `_acks/<seat>.json` cursors need zero distributed locks; single-host OS locks (`O_CREAT | O_EXCL`) govern only local worktrees and swarm spawns.
+6. **Coordination across machines.** Messages are published as complete records. Acknowledgements advance monotonically on each host. Allocation and swarm locks coordinate processes sharing a local filesystem. A cloud mirror can deliver records to another host after a delay.

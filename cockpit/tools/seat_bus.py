@@ -36,6 +36,7 @@ from typing import Any
 
 from hzm_paths import (
     GLOBAL_REPO_ID,
+    _reject_symlink_chain,
     atomic_write_json,
     channels_root,
     check_safe_text,
@@ -45,6 +46,7 @@ from hzm_paths import (
     create_exclusive_json,
     discover_root,
     dm_channel,
+    file_lock,
     inbox_channel,
     resolve_repo,
     room_channel,
@@ -110,6 +112,7 @@ def _validate_message(data: dict[str, Any], path: Path) -> dict[str, Any]:
 
 
 def _read_channel_messages(ch_dir: Path) -> list[dict[str, Any]]:
+    _reject_symlink_chain(ch_dir, ch_dir.parent)
     if not ch_dir.is_dir():
         return []
     messages: list[dict[str, Any]] = []
@@ -123,7 +126,9 @@ def _read_channel_messages(ch_dir: Path) -> list[dict[str, Any]]:
 
 
 def _ack_path(ch_dir: Path, seat: str) -> Path:
-    return ch_dir / "_acks" / f"{clean_seat(seat)}.json"
+    path = ch_dir / "_acks" / f"{clean_seat(seat)}.json"
+    _reject_symlink_chain(path, ch_dir.parent)
+    return path
 
 
 def _read_ack(ch_dir: Path, seat: str) -> dict[str, Any] | None:
@@ -164,6 +169,8 @@ def _is_unread(msg: dict[str, Any], ack: dict[str, Any] | None) -> bool:
 
 
 def _find_message(ch_root: Path, msg_id: str, channel: str | None = None) -> tuple[Path, dict[str, Any]]:
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", msg_id):
+        raise ValueError("Invalid message ID")
     search_dirs = [ch_root / clean_channel(channel)] if channel else sorted(
         p for p in ch_root.iterdir() if p.is_dir() and not p.name.startswith("_")
     ) if ch_root.is_dir() else []
@@ -171,10 +178,14 @@ def _find_message(ch_root: Path, msg_id: str, channel: str | None = None) -> tup
         if not ch_dir.is_dir():
             continue
         direct = ch_dir / f"msg_{msg_id.removeprefix('m_')}.json"
+        _reject_symlink_chain(direct, ch_root)
         if direct.is_file():
             data = json.loads(direct.read_text(encoding="utf-8"))
-            return direct, _validate_message(data, direct)
+            msg = _validate_message(data, direct)
+            if msg["id"] == msg_id:
+                return direct, msg
         for path in sorted(ch_dir.glob("msg_*.json")):
+            _reject_symlink_chain(path, ch_root)
             data = json.loads(path.read_text(encoding="utf-8"))
             if data.get("id") == msg_id:
                 return path, _validate_message(data, path)
@@ -238,6 +249,7 @@ def send_message(
         swarm_id=swarm_id,
     )
     ch_dir = ch_root / ch_name
+    _reject_symlink_chain(ch_dir, ch_root)
     ch_dir.mkdir(parents=True, exist_ok=True)
 
     now_dt = datetime.now(UTC)
@@ -466,7 +478,12 @@ def ack_channel(
         "updated_utc": utc_now_str(),
     }
     p = _ack_path(ch_dir, target)
-    atomic_write_json(p, cursor)
+    with file_lock(p.with_suffix(".lock")):
+        previous = _read_ack(ch_dir, target)
+        if previous and not _is_unread(marker, previous):
+            cursor = previous
+        else:
+            atomic_write_json(p, cursor)
     return {
         "schema_version": ACK_SCHEMA,
         "status": "PASS",
@@ -619,6 +636,7 @@ def render_index(root: Path, *, repo_arg: str | None) -> dict[str, Any]:
         lines.append("| _(none yet)_ | 0 | `-` | `-` | — |")
     lines.append("")
     out_path = ch_root / "INDEX.md"
+    _reject_symlink_chain(out_path, ch_root)
     out_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
     return {
         "schema_version": MSG_SCHEMA,

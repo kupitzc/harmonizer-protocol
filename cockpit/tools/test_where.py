@@ -198,7 +198,7 @@ class TestWhereScaler(unittest.TestCase):
 
     def test_projects_boot_without_scan_and_registry_change(self) -> None:
         with (
-            mock.patch.dict(os.environ, {"HZM_ROOT": str(self.root)}),
+            mock.patch.object(where.os, "environ", {**os.environ, "HZM_ROOT": str(self.root)}),
             mock.patch("where.os.scandir", side_effect=AssertionError("unexpected index scan")),
         ):
             code, out, _ = self._run_cli("projects")

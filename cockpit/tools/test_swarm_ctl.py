@@ -65,6 +65,20 @@ def _setup_workspace(tmp_path: Path) -> tuple[Path, Path]:
     return tmp_path, repo
 
 
+def test_patch_inventory_includes_worker_commits_and_literal_git_names(tmp_path: Path) -> None:
+    _, repo = _setup_workspace(tmp_path)
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    names = [".notes", "notes", "small arrow →.txt"]
+    for name in names:
+        (repo / name).write_text(name, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "--all"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "Record worker edits"], check=True)
+    artifact = swarm_ctl.collect_worktree_artifact(repo, base, tmp_path / "result", names)
+    assert artifact["scope_ok"]
+    assert artifact["all_touched"] == sorted(names)
+    assert len(artifact["owned_files"]) == 3
+
+
 def test_hierarchical_depth_child_total_and_halt_caps(tmp_path: Path) -> None:
     root, _repo = _setup_workspace(tmp_path)
 

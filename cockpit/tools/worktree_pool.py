@@ -27,7 +27,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -88,6 +87,11 @@ def _lease_path(repo: Path, slot_id: str) -> Path:
 
 def _discover_slots(repo: Path, same_depth: bool = False) -> list[tuple[str, Path]]:
     found: dict[str, Path] = {}
+    registered = {
+        Path(field.removeprefix("worktree "))
+        for field in _git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0")
+        if field.startswith("worktree ")
+    }
     if same_depth:
         prefix = f"{repo.name}__"
         for child in repo.parent.iterdir():
@@ -101,6 +105,9 @@ def _discover_slots(repo: Path, same_depth: bool = False) -> list[tuple[str, Pat
             for child in base.iterdir():
                 if child.is_dir() and SLOT_RE.match(child.name) and (child / ".git").exists():
                     found[child.name] = child
+    for wt in found.values():
+        if wt not in registered or wt.resolve() != wt:
+            raise RuntimeError(f"Refusing unregistered or redirected pool directory: {wt}")
     return sorted(found.items(), key=lambda kv: int(kv[0].split("-")[1]))
 
 
@@ -134,10 +141,10 @@ def _reset_worktree(wt_path: Path, commit: str) -> None:
 
 
 def _create_worktree(repo: Path, wt_path: Path, commit: str) -> None:
+    if wt_path.resolve() != wt_path or wt_path.exists():
+        raise FileExistsError(f"Pool path already exists or is redirected: {wt_path}")
     wt_path.parent.mkdir(parents=True, exist_ok=True)
-    if wt_path.exists() and not (wt_path / ".git").exists():
-        shutil.rmtree(wt_path)
-    _git(repo, "worktree", "add", "--detach", "--force", str(wt_path), commit)
+    _git(repo, "worktree", "add", "--detach", str(wt_path), commit)
 
 
 def _next_slot_id(existing: list[tuple[str, Path]]) -> str:
@@ -312,6 +319,11 @@ def release_slot(
         raise PermissionError(f"Slot {slot_id} is owned by {owner!r}, not {seat!r} (use --force to override)")
 
     wt = Path(lease["path"]) if lease.get("path") else _slot_path(repo, slot_id, same_depth=same_depth)
+    valid_paths = {_slot_path(repo, slot_id, same_depth=layout) for layout in (True, False)}
+    if wt not in valid_paths or wt.resolve() != wt:
+        raise RuntimeError(f"Lease does not identify the expected pool directory: {wt}")
+    if wt.exists() and (slot_id, wt) not in _discover_slots(repo, same_depth=wt.parent == repo.parent):
+        raise RuntimeError(f"Lease directory is not a registered pool worktree: {wt}")
     cleaned = False
     if not keep_dirty and wt.is_dir() and (wt / ".git").exists():
         head = _resolve_ref(repo, "HEAD")
@@ -384,12 +396,11 @@ def prune_pool(repo_arg: str | Path, force: bool = False, same_depth: bool = Fal
                 skipped_busy.append(sid)
                 continue
         try:
-            _git(repo, "worktree", "remove", "--force", str(wt), check=False)
-            if wt.exists():
-                shutil.rmtree(wt, ignore_errors=True)
+            _git(repo, "worktree", "remove", "--force", str(wt))
             removed.append(sid)
         finally:
-            lease_file.unlink(missing_ok=True)
+            if not force or sid in removed:
+                lease_file.unlink(missing_ok=True)
 
     _git(repo, "worktree", "prune", check=False)
     return {

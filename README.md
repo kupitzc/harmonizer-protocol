@@ -7,6 +7,8 @@
 **Milestone 1 · Python 3.11+ · [Apache-2.0](LICENSE)**
 The command checks declarations and, when requested, local evidence. It cannot restrict another process's access, mediate provider traffic, demonstrate that two models rely on independent sources, or authorize a release. See the [threat model](SECURITY.md).
 
+The public source distribution includes the optional dispatch, allocation and swarm tools under `cockpit/tools/`. In the wheel they are bundled under `harmonizer_protocol/cockpit/tools/`. Run a tool file with Python to use its command-line interface. Keep account state and run records in your private workspace. [Runtime guide](docs/SEAT_CHANNELS_AND_CROSS_INVOKE.md)
+
 ## What it's for
 
 People and AI agents working on one body of knowledge need a shared map of it. Harmonizer's working model is **one informational matrix**:

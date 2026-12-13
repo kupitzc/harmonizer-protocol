@@ -57,6 +57,8 @@ from hzm_paths import (
     clean_channel,
     clean_seat,
     discover_root,
+    is_local_only_path,
+    load_projects_index,
     resolve_repo,
     runs_dir,
     use_utf8_output,
@@ -897,9 +899,11 @@ def invoke_seat(
     auth_label = auth or "(dry-run-unauthorized)"
 
     # 5. Privacy & local-only firewall
-    if vis == "local_only" and spec.hosting == "cloud":
+    if vis != "local_only" and cwd_override is not None and is_local_only_path(eff_cwd, load_projects_index(root)):
+        raise PolicyRefusalError("A local_only working directory requires a local_only project for its receipts.")
+    if vis == "local_only" and spec.hosting != "local":
         raise PolicyRefusalError(
-            f"Privacy firewall: repo {repo_id!r} is local_only; refusing cloud driver {spec.driver!r} for seat {target!r}. "
+            f"Privacy firewall: {repo_id!r} uses a local_only workspace; refusing non-local driver {spec.driver!r} for seat {target!r}. "
             "Route local_only shards to a hosting='local' adapter (e.g. ollama_cli)."
         )
     if vis == "public" and "private-voice" in prompt.lower():
@@ -932,16 +936,6 @@ def invoke_seat(
     # 7. Prepare deterministic run ID, channel, and envelope
     run_id = f"run_{utc_compact_str()}_{caller}_to_{target}_{uuid.uuid4().hex[:8]}"
 
-    # 7b. Per-platform atomic allocation reservation BEFORE live dispatch (prevents concurrent over-commit)
-    alloc_warning: str | None = None
-    alloc_reserved = False
-    if not dry_run and not ignore_alloc and spec.driver != "mailbox_bridge" and spec.model_family != "unknown":
-        resv = alloc_watch.reserve_run(root, platform=spec.model_family, run_id=run_id)
-        if resv["decision"] == "BLOCK":
-            raise PolicyRefusalError(f"Allocation guard blocked {target!r}: {resv['reason']}")
-        alloc_reserved = bool(resv.get("reserved"))
-        if resv["decision"] == "WARN":
-            alloc_warning = resv["reason"]
     ch_name = clean_channel(channel) if channel else (
         f"swarm--{swarm_id}" if swarm_id else f"dm--{'--'.join(sorted((caller, target)))}"
     )
@@ -1010,71 +1004,86 @@ def invoke_seat(
             "timestamp_utc": utc_now_str(),
         }
 
-    # 8. Live dispatch: write request to seat_bus first (if enabled) so reply threads cleanly
-    request_msg_id: str | None = None
-    if post_to_bus:
-        req_kind = "audit_request" if role == "auditor" else "request"
-        sent = seat_bus.send_message(
-            root,
-            repo_arg=repo_id,
+    metered = spec.driver != "mailbox_bridge" and spec.model_family != "unknown"
+    alloc_warning = None
+    if metered:
+        decision = alloc_watch.reserve_run(root, platform=spec.model_family, run_id=run_id, ignore_floor=ignore_alloc)
+        if decision["decision"] == "BLOCK" and not ignore_alloc:
+            raise PolicyRefusalError(f"Allocation guard blocked {target!r}: {decision['reason']}")
+        if decision["decision"] != "ALLOW":
+            alloc_warning = decision["reason"]
+
+    try:
+        # 8. Live dispatch: write request to seat_bus first (if enabled) so reply threads cleanly
+        request_msg_id: str | None = None
+        if post_to_bus:
+            req_kind = "audit_request" if role == "auditor" else "request"
+            sent = seat_bus.send_message(
+                root,
+                repo_arg=repo_id,
+                from_seat=caller,
+                to_seats=[target],
+                subject=eff_subject,
+                body=prompt,
+                channel=ch_name,
+                kind=req_kind,
+                swarm_id=swarm_id,
+                parent_run_id=parent_run_id,
+                depth=eff_depth,
+                coords=coords_list,
+                refs=refs_list,
+                allow_local_paths=(vis == "local_only"),
+            )
+            request_msg_id = sent["message"]["id"]
+
+        envelope_text = build_prompt_envelope(
             from_seat=caller,
-            to_seats=[target],
-            subject=eff_subject,
-            body=prompt,
+            to_seat=target,
+            repo_id=repo_id,
+            role=role,
+            mode=mode,
+            authorized_by=auth_label,
+            prompt=prompt,
             channel=ch_name,
-            kind=req_kind,
+            request_msg_id=request_msg_id,
             swarm_id=swarm_id,
-            parent_run_id=parent_run_id,
             depth=eff_depth,
+            max_depth=eff_max_depth,
+            max_nested=max_nested,
+            owned_files=owned_list,
             coords=coords_list,
             refs=refs_list,
-            allow_local_paths=(vis == "local_only"),
         )
-        request_msg_id = sent["message"]["id"]
 
-    envelope_text = build_prompt_envelope(
-        from_seat=caller,
-        to_seat=target,
-        repo_id=repo_id,
-        role=role,
-        mode=mode,
-        authorized_by=auth_label,
-        prompt=prompt,
-        channel=ch_name,
-        request_msg_id=request_msg_id,
-        swarm_id=swarm_id,
-        depth=eff_depth,
-        max_depth=eff_max_depth,
-        max_nested=max_nested,
-        owned_files=owned_list,
-        coords=coords_list,
-        refs=refs_list,
-    )
-
-    run_dir.mkdir(parents=True, exist_ok=True)
-    prompt_file.write_text(envelope_text, encoding="utf-8", newline="\n")
-    request_record = {
-        "schema_version": RECEIPT_SCHEMA,
-        "run_id": run_id,
-        "from_seat": caller,
-        "to_seat": target,
-        "repo_id": repo_id,
-        "visibility": vis,
-        "cwd": str(eff_cwd),
-        "role": role,
-        "mode": mode,
-        "authorized_by": auth_label,
-        "channel": ch_name,
-        "request_msg_id": request_msg_id,
-        "swarm_id": swarm_id,
-        "parent_run_id": parent_run_id,
-        "depth": eff_depth,
-        "max_depth": eff_max_depth,
-        "max_nested": max_nested,
-        "adapter": spec.to_dict(),
-        "started_utc": utc_now_str(),
-    }
-    atomic_write_json(run_dir / "request.json", request_record)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        prompt_file.write_text(envelope_text, encoding="utf-8", newline="\n")
+        request_record = {
+            "schema_version": RECEIPT_SCHEMA,
+            "run_id": run_id,
+            "from_seat": caller,
+            "to_seat": target,
+            "repo_id": repo_id,
+            "visibility": vis,
+            "cwd": str(eff_cwd),
+            "role": role,
+            "mode": mode,
+            "authorized_by": auth_label,
+            "channel": ch_name,
+            "request_msg_id": request_msg_id,
+            "swarm_id": swarm_id,
+            "parent_run_id": parent_run_id,
+            "depth": eff_depth,
+            "max_depth": eff_max_depth,
+            "max_nested": max_nested,
+            "adapter": spec.to_dict(),
+            "started_utc": utc_now_str(),
+        }
+        atomic_write_json(run_dir / "request.json", request_record)
+    except BaseException:
+        # No adapter has been called yet. Return this reservation to the account.
+        if metered:
+            alloc_watch.release_reservation(root, spec.model_family, run_id)
+        raise
 
     t0 = time.monotonic()
     status = "COMPLETED"
@@ -1150,7 +1159,7 @@ def invoke_seat(
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     # 8b. Idempotently settle per-platform allocation reservation & auto-detect rate-limit hits
-    if (alloc_reserved or (spec.driver != "mailbox_bridge" and spec.model_family != "unknown")) and status != "DISPATCHED_ASYNC":
+    if metered and status != "DISPATCHED_ASYNC":
         raw_cost = driver_meta.get("total_cost_usd")
         cost_val: float | None = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
         rl_hit = status != "COMPLETED" and alloc_watch.detect_rate_limit_text(f"{error_text}\n{reply_text}")

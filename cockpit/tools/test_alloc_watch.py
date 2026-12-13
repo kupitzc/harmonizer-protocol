@@ -47,6 +47,19 @@ def test_anchor_burn_thresholds_and_auto_reset(tmp_path: Path) -> None:
     assert st["platforms"]["google"]["est_remaining_pct"] == 100.0
 
 
+def test_allocation_floor_covers_estimated_cost_and_unused_reservations(tmp_path: Path) -> None:
+    root = _make_workspace(tmp_path)
+    alloc_watch.set_anchor(root, platform="google", remaining_pct=7, pct_per_run_est=3)
+    assert alloc_watch.preflight_check(root, "google")["decision"] == "BLOCK"
+    assert not alloc_watch.reserve_run(root, platform="google", run_id="demo")["reserved"]
+    alloc_watch.set_anchor(root, platform="google", remaining_pct=8)
+    assert alloc_watch.reserve_run(root, platform="google", run_id="demo")["reserved"]
+    assert alloc_watch.release_reservation(root, "google", "demo")
+    alloc_watch.settle_run(root, platform="google", run_id="demo", pending_only=True)
+    info = alloc_watch.get_status(root)["platforms"]["google"]
+    assert info["est_remaining_pct"] == 8 and info["runs_since_anchor"] == 0
+
+
 def test_rate_limit_auto_detection_blocks_subsequent_invocations(tmp_path: Path) -> None:
     root = _make_workspace(tmp_path)
     mock_429 = tmp_path / "mock_429.py"

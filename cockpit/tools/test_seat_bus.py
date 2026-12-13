@@ -23,6 +23,15 @@ def _make_workspace(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def test_repeated_ack_keeps_the_newest_cursor(tmp_path: Path) -> None:
+    root = _make_workspace(tmp_path)
+    args = {"repo_arg": "priv-proj", "from_seat": "neon", "to_seats": ["mira"]}
+    messages = [seat_bus.send_message(root, **args, subject=str(i), body="fixture")["message"] for i in range(2)]
+    scope = {"repo_arg": "priv-proj", "seat": "mira", "channel": messages[0]["channel"]}
+    seat_bus.ack_channel(root, **scope, up_to_id=messages[1]["id"])
+    assert seat_bus.ack_channel(root, **scope, up_to_id=messages[0]["id"])["cursor"]["last_read_id"] == messages[1]["id"]
+
+
 def test_dm_send_inbox_thread_and_ack(tmp_path: Path) -> None:
     root = _make_workspace(tmp_path)
 

@@ -196,18 +196,25 @@ def _scan_recent_receipts(root: Path, state: dict[str, Any], now: datetime) -> N
                 rec = json.loads(rf.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
+            if not isinstance(rec, dict) or rec.get("driver") == "mailbox_bridge":
+                continue
             fam = rec.get("model_family")
             if not isinstance(fam, str) or not fam or fam == "unknown":
                 continue
-            plat = normalize_platform(fam)
-            fin = _parse_utc(rec.get("finished_utc"))
+            try:
+                plat = normalize_platform(fam)
+                fin = _parse_utc(rec.get("finished_utc"))
+            except (ValueError, TypeError):
+                continue
             if fin is None:
                 continue
             age_h = (now - fin).total_seconds() / 3600.0
+            if age_h < 0:
+                continue
             if age_h <= 24.0:
                 counts_24h[plat] = counts_24h.get(plat, 0) + 1
                 meta = rec.get("driver_meta") or {}
-                c = meta.get("total_cost_usd")
+                c = meta.get("total_cost_usd") if isinstance(meta, dict) else None
                 if isinstance(c, (int, float)) and not isinstance(c, bool):
                     cost_sum_24h[plat] = cost_sum_24h.get(plat, 0.0) + float(c)
                     cost_reported_24h[plat] = cost_reported_24h.get(plat, 0) + 1
@@ -349,6 +356,8 @@ def set_anchor(
     plat = normalize_platform(platform)
     if not (0.0 <= remaining_pct <= 100.0):
         raise ValueError("remaining_pct must be between 0 and 100")
+    if pct_per_run_est is not None and not 0 <= pct_per_run_est <= 100:
+        raise ValueError("pct_per_run_est must be between 0 and 100")
     now = datetime.now(UTC)
     resolved_reset = reset_utc
     if reset_in_hours is not None:
@@ -392,12 +401,22 @@ def set_anchor(
     }
 
 
+def _would_cross_floor(info: dict[str, Any], floor_pct: float) -> bool:
+    if info.get("unlimited") or info.get("anchor_pct") is None:
+        return False
+    burn = float(info["pct_per_run_est"])
+    pending = sum(r["est_pct"] for r in info["pending_reservations"].values())
+    available = info["anchor_pct"] - info["runs_since_anchor"] * burn - pending
+    return available <= floor_pct or available - burn < floor_pct
+
+
 def reserve_run(
     root: Path,
     *,
     platform: str,
     run_id: str,
     floor_pct: float = DEFAULT_HARD_FLOOR_PCT,
+    ignore_floor: bool = False,
 ) -> dict[str, Any]:
     """Atomically check capacity and reserve one estimated run under a single file_lock."""
     plat = normalize_platform(platform)
@@ -414,7 +433,7 @@ def reserve_run(
         fallbacks = _rank_healthy_platforms(evaluated_all, exclude=plat)
         est = info.get("est_remaining_pct")
 
-        if info["status"] == "EXHAUSTED" or (not info.get("unlimited") and est is not None and est <= floor_pct):
+        if not ignore_floor and (info["status"] == "EXHAUSTED" or _would_cross_floor(info, floor_pct)):
             return {
                 "schema_version": ALLOC_SCHEMA,
                 "action": "reserve",
@@ -424,7 +443,7 @@ def reserve_run(
                 "reserved": False,
                 "reason": (
                     f"Platform {plat!r} allocation is {info['status']}"
-                    + (f" (~{est:.1f}% <= floor {floor_pct:.1f}%)" if est is not None else "")
+                    + (f" (~{est:.1f}% available, protected floor {floor_pct:.1f}%)" if est is not None else "")
                     + (f"; resets {info['reset_utc']}" if info.get("reset_utc") else "")
                     + (f". Healthy fallbacks: {', '.join(fallbacks)}" if fallbacks else "")
                 ),
@@ -456,11 +475,25 @@ def reserve_run(
         }
 
 
+def release_reservation(root: Path, platform: str, run_id: str) -> bool:
+    """Release a known unused reservation without charging a run."""
+    path = alloc_state_path(root)
+    with file_lock(path.with_suffix(".lock")):
+        state = _load_state(path)
+        entry = state["platforms"].get(normalize_platform(platform), {})
+        removed = entry.get("pending_reservations", {}).pop(run_id, None) is not None
+        if removed:
+            state["updated_utc"] = utc_now_str()
+            atomic_write_json(path, state)
+        return removed
+
+
 def settle_run(
     root: Path,
     *,
     platform: str,
     run_id: str,
+    pending_only: bool = False,
     cost_usd: float | None = None,
     rate_limited: bool = False,
     detail: str = "",
@@ -475,7 +508,7 @@ def settle_run(
         state = _load_state(path)
         _apply_auto_resets(state, now)
         entry = state["platforms"].setdefault(plat, _default_platform_entry(plat))
-        if run_id in entry["settled_run_ids"]:
+        if run_id in entry["settled_run_ids"] or (pending_only and run_id not in entry["pending_reservations"]):
             return {
                 "schema_version": ALLOC_SCHEMA,
                 "status": "PASS",
@@ -568,11 +601,11 @@ def preflight_check(
     info = platforms.get(plat) or evaluate_platform(_default_platform_entry(plat), {}, datetime.now(UTC))
     fallbacks = _rank_healthy_platforms(platforms, exclude=plat)
     est = info.get("est_remaining_pct")
-    if info["status"] == "EXHAUSTED" or (not info.get("unlimited") and est is not None and est <= floor_pct):
+    if info["status"] == "EXHAUSTED" or _would_cross_floor(info, floor_pct):
         decision = "BLOCK"
         reason = (
             f"Platform {plat!r} allocation is {info['status']}"
-            + (f" (~{est:.1f}% <= floor {floor_pct:.1f}%)" if est is not None else "")
+            + (f" (~{est:.1f}% available, protected floor {floor_pct:.1f}%)" if est is not None else "")
             + (f"; resets {info['reset_utc']}" if info.get("reset_utc") else "")
             + (f". Healthy fallbacks: {', '.join(fallbacks)}" if fallbacks else "")
         )
@@ -689,6 +722,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--detail", default="")
     pr.add_argument("--reset-in-hours", type=float)
 
+    release = sub.add_parser("release", parents=[common], help="Release a confirmed unused reservation")
+    release.add_argument("--platform", required=True)
+    release.add_argument("--run-id", required=True)
+
     pc = sub.add_parser("check", parents=[common], help="Pre-flight check before launching a run or swarm")
     pc.add_argument("--platform", required=True)
     pc.add_argument("--floor-pct", type=float, default=DEFAULT_HARD_FLOOR_PCT)
@@ -732,6 +769,9 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 args.json,
             )
+        if args.cmd == "release":
+            removed = release_reservation(root, args.platform, args.run_id)
+            return _emit({"action": "release", "status": "PASS", "released": removed}, args.json)
         if args.cmd == "check":
             res = preflight_check(root, args.platform, floor_pct=args.floor_pct)
             return _emit(res, args.json, code=4 if res["decision"] == "BLOCK" else 0)

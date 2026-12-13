@@ -35,9 +35,10 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import alloc_watch
@@ -82,10 +83,14 @@ def _swarm_paths(root: Path, repo_arg: str | None, swarm_id: str) -> tuple[str, 
 
 
 def _norm_rel_path(raw: str) -> str:
-    cleaned = raw.strip().replace("\\", "/").lstrip("./")
-    if not cleaned or ".." in cleaned.split("/") or cleaned.startswith("/"):
+    cleaned = raw.replace("\\", "/")
+    parts = cleaned.split("/")
+    if PureWindowsPath(cleaned).anchor or ".." in parts or not cleaned.strip():
         raise ValueError(f"Invalid relative shard path: {raw!r}")
-    return cleaned.casefold()
+    rel = "/".join(part for part in parts if part not in {"", "."})
+    if not rel:
+        raise ValueError(f"Invalid relative shard path: {raw!r}")
+    return rel.lower() if os.name == "nt" else rel
 
 
 def _load_ledger(ledger_path: Path) -> dict[str, Any]:
@@ -112,24 +117,14 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     return proc
 
 
-def _list_dirty_files(wt_path: Path) -> tuple[list[str], list[str]]:
-    """Return (modified_or_deleted_tracked, untracked_new) relative POSIX paths inside a worktree."""
-    proc = _git(wt_path, "status", "--porcelain=v1", "-uall")
-    tracked: list[str] = []
-    untracked: list[str] = []
-    for line in proc.stdout.splitlines():
-        if len(line) < 4:
-            continue
-        code = line[:2]
-        path_part = line[3:].strip()
-        if " -> " in path_part:
-            path_part = path_part.split(" -> ", 1)[1].strip()
-        rel = path_part.strip('"').replace("\\", "/")
-        if code == "??":
-            untracked.append(rel)
-        else:
-            tracked.append(rel)
-    return sorted(set(tracked)), sorted(set(untracked))
+def _git_paths(wt_path: Path, *args: str, env: dict[str, str] | None = None) -> set[str]:
+    proc = subprocess.run(["git", "-C", str(wt_path), *args], capture_output=True, check=False, env=env)
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip())
+    files = {p.decode("utf-8") for p in proc.stdout.split(b"\0") if p}
+    if any("\\" in path for path in files):
+        raise ValueError("A literal backslash in a Git filename cannot identify a portable shard path")
+    return files
 
 
 def collect_worktree_artifact(
@@ -140,15 +135,18 @@ def collect_worktree_artifact(
 ) -> dict[str, Any]:
     """Capture modified tracked files + new untracked files as a verified patch BEFORE slot recycle."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    tracked, untracked = _list_dirty_files(wt_path)
-    all_touched = sorted(set(tracked) | set(untracked))
+    untracked = _git_paths(wt_path, "ls-files", "--others", "--exclude-standard", "-z")
+    _git(wt_path, "add", "-A")
+    tree = _git(wt_path, "write-tree").stdout.strip()
+    # Both the manifest and the patch describe these same immutable trees.
+    touched = _git_paths(wt_path, "diff", "--no-renames", "--name-only", "-z", base_commit, tree, "--")
+    all_touched = sorted(touched)
     norm_owned = {_norm_rel_path(p) for p in owned_files}
     unauthorized = sorted(p for p in all_touched if _norm_rel_path(p) not in norm_owned)
 
-    # Stage all changes (including untracked files) in the detached worktree so diff captures new files too
-    _git(wt_path, "add", "-A")
     diff_proc = subprocess.run(
-        ["git", "-C", str(wt_path), "diff", "--cached", "--binary", base_commit],
+        ["git", "-C", str(wt_path), "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+         "--binary", base_commit, tree, "--"],
         check=False,
         capture_output=True,
     )
@@ -168,8 +166,8 @@ def collect_worktree_artifact(
         "schema_version": ARTIFACT_SCHEMA,
         "base_commit": base_commit,
         "owned_files": sorted(norm_owned),
-        "tracked_changed": tracked,
-        "untracked_added": untracked,
+        "tracked_changed": sorted(touched - untracked),
+        "untracked_added": sorted(touched & untracked),
         "all_touched": all_touched,
         "unauthorized_files": unauthorized,
         "scope_ok": len(unauthorized) == 0,
@@ -200,38 +198,54 @@ def apply_artifact(target_repo: Path, artifact_dir: Path) -> dict[str, Any]:
         raise PolicyRefusalError(
             f"Refusing to apply scope-violating artifact (unauthorized files: {manifest.get('unauthorized_files')})"
         )
-    patch_path = artifact_dir / str(manifest["patch_file"])
+    if manifest.get("patch_file") != "changes.patch":
+        raise ValueError("Unexpected shard patch filename")
+    patch_path = artifact_dir / "changes.patch"
     patch_bytes = patch_path.read_bytes()
     if hashlib.sha256(patch_bytes).hexdigest() != manifest["patch_sha256"]:
         raise ValueError("Artifact patch SHA-256 verification failed")
     if not patch_bytes:
         return {"status": "PASS", "action": "apply", "applied": False, "all_touched": []}
-    proc = subprocess.run(
-        ["git", "-C", str(target_repo), "apply", "--3way", str(patch_path)],
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode != 0:
-        # Fallback to plain git apply for clean repos without 3way blob history
-        proc2 = subprocess.run(
-            ["git", "-C", str(target_repo), "apply", str(patch_path)],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if proc2.returncode != 0:
-            raise RuntimeError(f"git apply failed: {(proc2.stderr or proc.stderr or '').strip()}")
+    # Older v1 manifests only counted dirty files. Validate even those patches on an isolated Git index.
+    base = manifest["base_commit"]
+    if not isinstance(base, str) or not base or base.startswith("-"):
+        raise ValueError("Invalid artifact base commit")
+    if _git(target_repo, "rev-parse", "--verify", f"{base}^{{tree}}", check=False).returncode:
+        base = "HEAD"
+    git = ["git", "-C", str(target_repo)]
+    with tempfile.TemporaryDirectory(prefix="hzm-review-index-") as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        for command, data in [(["read-tree", base], None), (["apply", "--cached", "-"], patch_bytes)]:
+            check = subprocess.run([*git, *command], input=data, env=env, capture_output=True, check=False)
+            if check.returncode:
+                raise ValueError(f"Cannot verify shard patch: {check.stderr.decode('utf-8', 'replace').strip()}")
+        paths = _git_paths(target_repo, "diff", "--cached", "--no-renames", "--name-only", "-z", base, "--", env=env)
+        owned = {_norm_rel_path(p) for p in manifest["owned_files"]}
+        if any(_norm_rel_path(p) not in owned for p in paths):
+            raise PolicyRefusalError("Shard patch includes files outside its declared scope")
+        # Resolve a prospective three-way merge on a disposable index first.
+        # A real conflict must leave the integrator's files and index intact.
+        staged = _git(target_repo, "write-tree", check=False)
+        options = []
+        if staged.returncode == 0:
+            prepare = subprocess.run([*git, "read-tree", staged.stdout.strip()], env=env, capture_output=True, check=False)
+            if prepare.returncode == 0:
+                trial = subprocess.run([*git, "apply", "--cached", "--3way", "-"], input=patch_bytes,
+                                       env=env, capture_output=True, check=False)
+                if trial.returncode == 0:
+                    preview = subprocess.run([*git, "apply", "--3way", "--check", "-"], input=patch_bytes,
+                                             capture_output=True, check=False)
+                    if preview.returncode == 0:
+                        options = ["--3way"]
+    proc = subprocess.run([*git, "apply", *options, "-"], input=patch_bytes, capture_output=True, check=False)
+    if proc.returncode:
+        raise RuntimeError(f"git apply failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
     return {
         "status": "PASS",
         "action": "apply",
         "applied": True,
         "target_repo": str(target_repo),
-        "all_touched": manifest["all_touched"],
+        "all_touched": sorted(paths),
         "patch_sha256": manifest["patch_sha256"],
     }
 
@@ -681,6 +695,7 @@ def spawn_worker(
                 node_id,
                 {
                     "status": "dispatched_async",
+                    "allocation_platform": receipt.get("model_family"),
                     "run_id": receipt["run_id"],
                     "driver": receipt.get("driver"),
                     "provider_handle": receipt.get("provider_handle") or receipt.get("remote_session_id"),
@@ -816,6 +831,20 @@ def spawn_worker(
                 pass
 
 
+def _settle_node_allocation(root: Path, node: dict[str, Any]) -> None:
+    run_id = node.get("run_id")
+    if not run_id or node.get("driver") == "mailbox_bridge":
+        return
+    family = node.get("allocation_platform")
+    if not family:
+        # Older ledgers saved the original adapter identity in the local run receipt.
+        receipt = runs_dir(root) / run_id / "receipt.json"
+        if receipt.is_file():
+            family = json.loads(receipt.read_text(encoding="utf-8")).get("model_family")
+    if family and family != "unknown":
+        alloc_watch.settle_run(root, platform=family, run_id=run_id, pending_only=True)
+
+
 def complete_node(
     root: Path,
     *,
@@ -839,6 +868,7 @@ def complete_node(
             raise ValueError(f"Unknown node_id {node_id!r} in swarm {ledger['swarm_id']!r}")
         node = ledger["nodes"][node_id]
         if node["status"] in TERMINAL_STATUSES:
+            _settle_node_allocation(root, node)
             return {
                 "schema_version": SWARM_SCHEMA,
                 "status": "PASS",
@@ -881,13 +911,7 @@ def complete_node(
         ledger["updated_utc"] = utc_now_str()
         atomic_write_json(ledger_path, ledger)
 
-    if node.get("run_id") and node.get("driver") != "mailbox_bridge":
-        try:
-            fam = cross_invoke.resolve_adapter(root, str(node["seat"])).model_family
-            if fam and fam != "unknown":
-                alloc_watch.settle_run(root, platform=fam, run_id=str(node["run_id"]), cost_usd=None)
-        except (OSError, ValueError, TypeError, KeyError):
-            pass
+    _settle_node_allocation(root, node)
 
     if reply_text or extra_error:
         seat_bus.send_message(

@@ -23,6 +23,17 @@ def _init_repo(tmp_path: Path, name: str = "demo") -> Path:
     return repo
 
 
+def test_occupied_pool_location_is_preserved(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    occupied = tmp_path / "demo__slot-01"
+    occupied.mkdir()
+    note = occupied / "field-notes.txt"
+    note.write_text("belongs to another project", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        wp.warm_pool(repo, count=1, same_depth=True)
+    assert note.read_text(encoding="utf-8") == "belongs to another project"
+
+
 def test_warm_acquire_reuse_and_clean_release(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     warm = wp.warm_pool(repo, count=2)
