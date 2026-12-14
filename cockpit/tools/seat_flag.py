@@ -305,11 +305,17 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
     target = state_dir / "seats" / f"{seat}.json"
     previous = _read_flag(target, repo_id) if target.exists() else {}
     active = previous.get("phase") == "active"
+    base_seat, base_previous = seat, previous
     if args.cmd == "stop":
         if not active or previous.get("run_id") != args.run_id:
-            raise ValueError("No matching active run. Check pickup before closing a seat.")
+            # A parallel thread of the same seat runs under a versioned name; find it by run ID.
+            seat, target, previous = _find_run(state_dir, repo_id, seat, args.run_id)
+            active = True
     elif active:
-        raise ValueError("Seat already active. Resume that run or use a distinct seat ID.")
+        if getattr(args, "exclusive", False):
+            raise ValueError("Seat already active. Resume that run or use a distinct seat ID.")
+        seat, target, previous = _free_version(state_dir, repo_id, seat)
+        active = previous.get("phase") == "active"
     head, branch = git_head_info(repo_path)
     head = args.head or head
     branch = args.branch or branch
@@ -349,8 +355,8 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
             started_utc=stamp,
             task=args.knows.strip(),
             last_action="Started " + args.knows.strip(),
-            knows_up_to=previous.get("knows_up_to", ""),
-            previous_head=previous.get("repo_head"),
+            knows_up_to=previous.get("knows_up_to", "") or base_previous.get("knows_up_to", ""),
+            previous_head=previous.get("repo_head") or base_previous.get("repo_head"),
             open_threads=args.open if args.open is not None else previous.get("open_threads", []),
         )
     elif args.cmd == "stop":
@@ -375,9 +381,48 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     _store(target, record, previous)
-    return _emit(
-        {"status": "PASS", "action": "planted", "path": str(target), "flag": record}, args.json, 0
-    )
+    payload = {"status": "PASS", "action": "planted", "path": str(target), "flag": record}
+    if seat != base_seat:
+        payload["versioned_from"] = base_seat
+        payload["note"] = (
+            f"{base_seat} has another active run; this run is recorded as {seat}. "
+            "Stop it with its run ID (either seat name works)."
+        )
+    return _emit(payload, args.json, 0)
+
+
+MAX_SEAT_VERSIONS = 99
+
+
+def _versions(seat: str):
+    """The seat itself, then seat-2, seat-3, ... within the seat-name pattern."""
+    yield seat
+    for n in range(2, MAX_SEAT_VERSIONS + 1):
+        name = f"{seat}-{n}"
+        if SEAT_RE.fullmatch(name):
+            yield name
+
+
+def _free_version(state_dir: Path, repo_id: str, seat: str) -> tuple[str, Path, dict]:
+    """First version of a seat with no active run, for a parallel thread of the same seat."""
+    for name in _versions(seat):
+        path = state_dir / "seats" / f"{name}.json"
+        flag = _read_flag(path, repo_id) if path.exists() else {}
+        if flag.get("phase") != "active":
+            return name, path, flag
+    raise ValueError(f"All {MAX_SEAT_VERSIONS} versions of {seat} are active. Stop one first.")
+
+
+def _find_run(state_dir: Path, repo_id: str, seat: str, run_id: str) -> tuple[str, Path, dict]:
+    """The active run with this ID under the seat or one of its versions."""
+    for name in _versions(seat):
+        path = state_dir / "seats" / f"{name}.json"
+        if not path.exists():
+            continue
+        flag = _read_flag(path, repo_id)
+        if flag.get("phase") == "active" and flag.get("run_id") == run_id:
+            return name, path, flag
+    raise ValueError("No matching active run. Check pickup before closing a seat.")
 
 
 def _delta_sha256(delta_path: Path) -> str | None:
@@ -862,6 +907,12 @@ def build_parser() -> argparse.ArgumentParser:
         if cmd == "stop":
             pp.add_argument("--run-id", required=True)
             pp.add_argument("--blocked", action="store_true")
+        else:
+            pp.add_argument(
+                "--exclusive",
+                action="store_true",
+                help="Refuse when the seat already has an active run, instead of using seat-2, seat-3, ...",
+            )
         pp.set_defaults(last_action=None, checks=None)
         pp.add_argument("--coords", nargs="*", help="Affected Matrix coordinates")
         pp.add_argument("--open", nargs="*", help="Remaining work. Pass without values to clear.")

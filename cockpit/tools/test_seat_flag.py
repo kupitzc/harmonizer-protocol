@@ -182,8 +182,8 @@ def test_first_worker_lifecycle_and_stale_finish(tmp_path, monkeypatch):
     f = repo / ".hzm/seats/new-seat-15.json"
     before = f.read_bytes()
     for cmd in [
-        ["start", "--task", "Overlap"],
-        ["plant", "--knows", "Overwrite"],
+        ["start", "--task", "Overlap", "--exclusive"],
+        ["plant", "--knows", "Overwrite", "--exclusive"],
         ["stop", "--run-id", "older", "--knows", "Wrong session"],
     ]:
         code, _ = _run(tmp_path, [*cmd, *common])
@@ -409,3 +409,37 @@ def test_relational_coord_scoping_and_brief_commit_cap(tmp_path):
     kept_scopes = {sc for fr in pk["active_matrix_freezes"] for sc in fr["scopes"]}
     assert kept_scopes == {"R34·T2", "SINGLETON:public_site"}
     assert pk["omitted_freezes"] == 1
+
+
+def test_parallel_threads_of_one_seat_get_versioned_names(tmp_path, monkeypatch):
+    repo = _workspace(tmp_path)
+    monkeypatch.setenv("HZM_SEAT", "claude")
+    common = ["--repo", "sample"]
+    _, first = _run(tmp_path, ["start", *common, "--task", "Thread one"])
+    base = repo / ".hzm/seats/claude.json"
+    before = base.read_bytes()
+
+    code, second = _run(tmp_path, ["start", *common, "--task", "Thread two"])
+    assert code == 0 and second["flag"]["seat"] == "claude-2"
+    assert second["versioned_from"] == "claude" and base.read_bytes() == before
+    code, third = _run(tmp_path, ["start", *common, "--task", "Thread three"])
+    assert code == 0 and third["flag"]["seat"] == "claude-3"
+    code, planted = _run(tmp_path, ["plant", *common, "--knows", "Read-only catchup"])
+    assert code == 0 and planted["flag"]["seat"] == "claude-4" and base.read_bytes() == before
+
+    # Stop by run ID under the base seat name; the versioned run is found.
+    stop2 = ["stop", *common, "--run-id", second["flag"]["run_id"], "--knows", "Done two"]
+    code, closed = _run(tmp_path, stop2)
+    assert code == 0 and closed["flag"]["seat"] == "claude-2" and closed["flag"]["phase"] == "stopped"
+    assert base.read_bytes() == before
+    assert _run(tmp_path, stop2)[0] == 1  # a closed run cannot be closed twice
+
+    # The freed version is reused before a new one is made.
+    _, again = _run(tmp_path, ["start", *common, "--task", "Thread four"])
+    assert again["flag"]["seat"] == "claude-2"
+
+    code, closed1 = _run(
+        tmp_path, ["stop", *common, "--run-id", first["flag"]["run_id"], "--knows", "Done one"]
+    )
+    assert code == 0 and closed1["flag"]["seat"] == "claude"
+    assert "versioned_from" not in closed1
