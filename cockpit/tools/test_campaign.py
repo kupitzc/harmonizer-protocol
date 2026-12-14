@@ -273,3 +273,42 @@ def test_public_project_keeps_campaign_in_private_zone(tmp_path, monkeypatch):
     add(tmp_path, "--coord", "R5·T1", "--title", "Public row fix")
     assert not (repo / ".hzm").exists()
     assert (tmp_path / "audit_lane/seat_flags/sample/campaign/r5-t1.json").is_file()
+
+
+def test_reviews_need_another_seat_and_model_family(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    monkeypatch.delenv("HZM_ADAPTERS_FILE", raising=False)
+    base = ["--repo", "sample"]
+    add(tmp_path, "--coord", "R5·T3", "--title", "Codex repair", "--status", "in-progress", "--owner",
+        "mira-pinky", "--review", "--id", "repair")
+    assert run(tmp_path, "review", "repair", *base, "--seat", "mira-pinky")[0] == 0
+    # A parallel thread of the owner's seat is the same seat, even with --force.
+    code, out = run(tmp_path, "claim", "repair", *base, "--seat", "mira-pinky-2", "--force", "--reason", "x")
+    assert code == 4 and "same seat" in out["error"]
+    # Same model family needs an explicit, recorded reason.
+    code, out = run(tmp_path, "claim", "repair", *base, "--seat", "mira")
+    assert code == 4 and "share model family openai" in out["error"]
+    code, out = run(tmp_path, "done", "repair", *base, "--seat", "mira")
+    assert code == 4
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        sf.main(["--root", str(tmp_path), "--json", "pickup", "--seat", "mira", "--repo", "sample"])
+    assert json.loads(buf.getvalue())["campaign"]["review_wanted"] == []
+    code, out = run(tmp_path, "claim", "repair", *base, "--seat", "mira", "--force",
+                    "--reason", "only OpenAI seats are available tonight")
+    assert code == 0 and "same-family read accepted" in out["item"]["history"][-1]["note"]
+    # The reader who claimed it closes without repeating the override.
+    code, out = run(tmp_path, "done", "repair", *base, "--seat", "mira")
+    assert code == 0 and out["item"]["status"] == "done"
+
+
+def test_family_exclusion_and_repo_before_subcommand(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    add(tmp_path, "--coord", "R6·T3", "--title", "Independent read of Mira's draft", "--not",
+        "family:openai", "--id", "read")
+    code, out = run(tmp_path, "claim", "read", "--repo", "sample", "--seat", "mira-pharmacology")
+    assert code == 4 and "family:openai" in out["error"]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = cp.main(["--root", str(tmp_path), "--json", "--repo", "sample", "claim", "read", "--seat", "neon"])
+    assert code == 0 and json.loads(buf.getvalue())["item"]["owner"] == "neon"

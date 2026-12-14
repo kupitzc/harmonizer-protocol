@@ -1226,6 +1226,7 @@ def invoke_seat(
                 "HZM_ALLOWED_NESTED": str(max_nested),
                 "HZM_PARENT_RUN_ID": run_id,
                 "HZM_AUTHORIZED_BY": auth_label,
+                "HZM_ROLE": role,
             }
         )
         if swarm_id:
@@ -1234,7 +1235,8 @@ def invoke_seat(
             # WSL does not inherit arbitrary Windows environment variables. Translate the
             # cockpit path, and carry seat, project and nesting context into Linux.
             exports = ["HZM_ROOT/p", "HZM_PROJECT", "HZM_SEAT", "HZM_CALL_MODE", "HZM_CALL_DEPTH", "HZM_MAX_DEPTH",
-                       "HZM_ALLOWED_NESTED", "HZM_PARENT_RUN_ID", "HZM_AUTHORIZED_BY", "HZM_SWARM_ID"]
+                       "HZM_ALLOWED_NESTED", "HZM_PARENT_RUN_ID", "HZM_AUTHORIZED_BY", "HZM_SWARM_ID",
+                       "HZM_ROLE"]
             names = {item.split("/")[0] for item in exports}
             previous = [item for item in child_env.get("WSLENV", "").split(":")
                         if item and item.split("/")[0] not in names]

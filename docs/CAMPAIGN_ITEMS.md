@@ -37,7 +37,7 @@ Item record (`harmonizer.campaign_item.v1`):
 | `status` | `planned` → `claimed` → `in-progress` → `review-needed` → `done`; also `blocked` and `dropped` |
 | `owner`, `reviewer` | The holding seat; the seat giving the independent read |
 | `for_seat` | Only this seat may take it (the project lead's sign-offs) |
-| `not_seats` | Seats that may not take it, globs allowed (`mira*` keeps a drafter off its own review) |
+| `not_seats` | Seats that may not take it: globs (`mira*`) or a model family (`family:openai` keeps every seat of the drafter's family off its review) |
 | `needs_review` | Cannot close until a seat other than the owner reads it |
 | `blocked_on`, `depends_on` | What it waits for; items that must be done first |
 | `links`, `commits` | Repo-relative paths or URLs; commit IDs |
@@ -49,7 +49,7 @@ Text passes the same guard as seat flags: no personal user paths, `local_private
 
 - **Claim before you start.** `claim` refuses an item another seat holds (exit 4). `--force --reason` takes over a stale claim and records why. A claim untouched for 24 hours shows as stale (`~`).
 - **Never collide with a freeze.** `claim` and `start` check active matrix freezes held by other seats against the item's scopes and their resolved source files (exit 4). `start --freeze 60` takes the freeze in the same step.
-- **Independent reviews belong to a different seat.** For a `--review` item the owner hands it over with `review`; another seat claims the review and closes it. The owner cannot close it, and `not_seats` / `for_seat` apply to readers too.
+- **Independent reviews belong to a different seat and model family.** For a `--review` item the owner hands it over with `review`; another seat claims the review and closes it. The owner's seat never reads it, including parallel threads such as `claude-2`. A seat of the owner's model family (from the workspace adapter registry, else the seat name) needs `--force --reason`, recorded in the history, for when no other family is available. `not_seats` / `for_seat` apply to readers too.
 - **Owner-gated changes.** Only the owner (or anyone on an unowned item) blocks, releases, drops or closes. Anyone may add a next step, link or commit with `note`; the history records who.
 - **Recording observed work is allowed.** `add --status in-progress --owner <seat>` records work a seat is already doing (seen in its flag or freeze); the history says who recorded it.
 

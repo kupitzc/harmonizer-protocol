@@ -41,10 +41,12 @@ Run this checkpoint pair on **every prompt** that inspects or edits a project (i
 Give each worker a distinct ID. At prompt start, run `pickup --brief` (or full `pickup` on catchup), check the actual files, the owner’s instructions and the revision, then start your own run and save the returned `flag.run_id`. Stop on any error. A reservation conflict returns exit code 4. Leave the file alone in that case.
 
 ```sh
-python -B tools/seat_flag.py start --repo manual --seat writer --task "Verify the date in the brief" --json
+python -B tools/seat_flag.py start --repo manual --seat writer --task "Verify the date in the brief" --mode gsd --role builder --json
 python -B tools/matrix_freeze.py freeze --seat writer --scope FILE:manual/brief.md --ttl 60
 python -B tools/matrix_freeze.py status
 ```
+
+`--mode` (`gsd`, `do-it-right` or `beast`) and `--role` (such as `builder`, `auditor` or `orchestrator`) tell other seats what kind of run this is. A seat called through `hzm call` inherits its role and parent run, so pickup lists it under the run that started it. Pickup marks an auditor checking work by its own seat or model family.
 
 Perform the authorized work, release only your complete reservation, then replace RUN_ID with the saved value before your final reply. Record what you observed. Choose one ending (or use `seat_flag.py plant` after a read-only catchup prompt with no active run).
 

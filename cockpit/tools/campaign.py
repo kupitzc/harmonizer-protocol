@@ -271,11 +271,16 @@ def _log(item: dict, stamp: str, seat: str, action: str, note: str) -> None:
 # --------------------------------------------------------------------------- rules
 
 
-def _excluded(item: dict, seat: str) -> str | None:
+def _excluded(item: dict, seat: str, root: Path | None = None) -> str | None:
     if item.get("for_seat") and seat != item["for_seat"]:
         return f"{item['id']} is for {item['for_seat']}"
     for pattern in item.get("not_seats", []):
-        if fnmatch.fnmatchcase(seat, pattern):
+        # "family:openai" excludes every seat of that model family (e.g. the drafter's).
+        if pattern.startswith("family:"):
+            hit = sf.seat_family(root, seat) == pattern.split(":", 1)[1]
+        else:
+            hit = fnmatch.fnmatchcase(seat, pattern)
+        if hit:
             return (
                 f"{seat} may not take {item['id']} (excluded: {pattern}). "
                 "Independent reviews belong to a different seat."
@@ -283,10 +288,29 @@ def _excluded(item: dict, seat: str) -> str | None:
     return None
 
 
-def _require_allowed(item: dict, seat: str) -> None:
-    reason = _excluded(item, seat)
+def _require_allowed(item: dict, seat: str, root: Path | None = None) -> None:
+    reason = _excluded(item, seat, root)
     if reason:
         raise Conflict(reason)
+
+
+def _require_reader(root: Path, item: dict, seat: str, args: argparse.Namespace) -> str:
+    """The independent read: never the owner's seat, and another model family when one is
+    available (SWARM_PROTOCOL cross-model rule). Returns a history note for an accepted
+    same-family read, which needs --force --reason."""
+    owner = item.get("owner")
+    issue = sf.independence_issue(root, owner, seat) if owner else None
+    if not issue:
+        return ""
+    if sf.base_seat(owner) == sf.base_seat(seat):
+        raise Conflict(f"{issue}. Independent reviews belong to a different seat.")
+    if getattr(args, "force", False):
+        if not (getattr(args, "reason", "") or "").strip():
+            raise ValueError("--force needs a --reason, recorded in the item's history")
+        return f"same-family read accepted ({issue}): {args.reason.strip()}"
+    raise Conflict(
+        f"{issue}. Ask a seat from another model family, or use --force --reason when none is available."
+    )
 
 
 def _require_owner(item: dict, seat: str, args: argparse.Namespace, verb: str) -> str:
@@ -395,8 +419,13 @@ def _review_text(item: dict) -> str:
         return ""
     if item.get("reviewer"):
         return f"review: {item['reviewer']} is reading"
-    excluded = [item.get("owner") or ""] + item.get("not_seats", [])
-    return "review: open to any seat except " + ", ".join(x for x in excluded if x)
+    owner = item.get("owner") or ""
+    family = sf.seat_family(None, owner) if owner else "unknown"
+    who = f"a seat outside {owner}'s model family ({family})" if family != "unknown" else (
+        f"any seat except {owner}" if owner else "any seat"
+    )
+    extra = item.get("not_seats", [])
+    return f"review: open to {who}" + (f", not {', '.join(extra)}" if extra else "")
 
 
 def summary_line(item: dict, items: dict[str, dict] | None = None) -> str:
@@ -674,12 +703,13 @@ def pickup_summary(root: Path, ctx: Ctx, seat: str, *, brief: bool = False, now:
     yours = [i for i in open_items if seat in (i.get("owner"), i.get("reviewer"))]
     review = [
         i for i in open_items
-        if i["status"] == "review-needed" and not i.get("reviewer") and i.get("owner") != seat
-        and not _excluded(i, seat)
+        if i["status"] == "review-needed" and not i.get("reviewer")
+        and not (i.get("owner") and sf.independence_issue(root, i["owner"], seat))
+        and not _excluded(i, seat, root)
     ]
     grabs = [
         i for i in open_items
-        if i["status"] == "planned" and not i.get("owner") and not _excluded(i, seat)
+        if i["status"] == "planned" and not i.get("owner") and not _excluded(i, seat, root)
         and not _waiting_on(i, items)
     ]
     try:
@@ -762,7 +792,7 @@ def cmd_add(args: argparse.Namespace, root: Path) -> int:
             "history": [],
         }
         if owner:
-            _require_allowed(item, owner)
+            _require_allowed(item, owner, ctx.root)
             if status in ("claimed", "in-progress"):
                 _require_no_freeze(ctx, owner, item, when)
         note = (args.note or "").strip()
@@ -817,22 +847,21 @@ def _closed(item: dict) -> None:
 def _claim(item, seat, ctx, when, args, items):
     _closed(item)
     if item["status"] == "review-needed":
-        if seat == item.get("owner"):
-            raise Conflict("The owner cannot review their own item. Another seat claims the review.")
-        _require_allowed(item, seat)
+        family_note = _require_reader(ctx.root, item, seat, args)
+        _require_allowed(item, seat, ctx.root)
         reviewer = item.get("reviewer")
-        note = ""
+        note = family_note
         if reviewer and reviewer != seat:
             if not args.force:
                 raise Conflict(f"{reviewer} already claimed the review of {item['id']}.")
             if not (args.reason or "").strip():
                 raise ValueError("--force needs a --reason, recorded in the item's history")
-            note = f"took the review over from {reviewer}: {args.reason.strip()}"
+            note = "; ".join(n for n in (f"took the review over from {reviewer}: {args.reason.strip()}", family_note) if n)
         _require_no_freeze(ctx, seat, item, when)
         item["reviewer"] = seat
         return note or "claimed the review", "Close it with done once read, or release it."
     note = _require_owner(item, seat, args, "release")
-    _require_allowed(item, seat)
+    _require_allowed(item, seat, ctx.root)
     _require_no_freeze(ctx, seat, item, when)
     renewed = item.get("owner") == seat
     item["owner"] = seat
@@ -847,7 +876,7 @@ def _start(item, seat, ctx, when, args, items):
     if item["status"] == "review-needed" and item.get("owner") != seat:
         raise Conflict(f"{item['id']} is waiting for review. Claim the review instead.")
     note = _require_owner(item, seat, args, "release")
-    _require_allowed(item, seat)
+    _require_allowed(item, seat, ctx.root)
     if args.freeze:
         lease = acquire_freeze(ctx.root, seat, item["scopes"], args.freeze, f"campaign {item['id']}")
         froze = f"froze {', '.join(lease['scopes'])} until {lease['expires_utc']}"
@@ -893,17 +922,17 @@ def _done(item, seat, ctx, when, args, items):
     if item["status"] == "review-needed" or item.get("needs_review"):
         if item["status"] != "review-needed":
             raise ValueError(f"{item['id']} needs an independent read. The owner hands it over with review.")
-        if seat == owner:
-            raise Conflict("Independent reviews belong to a different seat. The owner cannot close this.")
-        _require_allowed(item, seat)
         if item.get("reviewer") and item["reviewer"] != seat:
             raise Conflict(f"{item['reviewer']} claimed this review.")
+        # A reader who claimed the review passed this check then; a direct close is checked now.
+        family_note = "" if item.get("reviewer") == seat else _require_reader(ctx.root, item, seat, args)
+        _require_allowed(item, seat, ctx.root)
         item["reviewer"] = seat
-        note = f"read by {seat}"
+        note = "; ".join(n for n in (f"read by {seat}", family_note) if n)
     else:
         note = _require_owner(item, seat, args, "close")
         if not owner:
-            _require_allowed(item, seat)
+            _require_allowed(item, seat, ctx.root)
     item["status"] = "done"
     item["commits"] = item.get("commits", []) + [c for c in args.commit or [] if c not in item.get("commits", [])]
     item["links"] = item.get("links", []) + [x for x in args.link or [] if x not in item.get("links", [])]

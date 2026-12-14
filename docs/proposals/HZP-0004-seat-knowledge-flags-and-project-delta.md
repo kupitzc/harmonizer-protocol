@@ -38,6 +38,9 @@ The source revision and task below are synthetic. The revision identifies the wo
   "delta_sha256": "0123456789ab",
   "phase": "stopped",
   "run_id": "catalog-017",
+  "mode": "fast_solo",
+  "role": "builder",
+  "parent_run": "catalog-016",
   "started_utc": "2026-12-12T12:00:00Z",
   "updated_utc": "2026-12-12T12:15:00Z",
   "knows_up_to": "Checked the topic register against the staged index.",
@@ -55,6 +58,8 @@ The source revision and task below are synthetic. The revision identifies the wo
 ```
 
 The optional `next` field names the forward node. `step` is the single next action, readable alone. `depth` orders how to carry it out: what to open or run and when it is done. `breadth` lists what the step touches, such as coordinates, paths, workers or projects. A pickup can show each peer's step alone and expand depth and breadth only where a peer's step or breadth shares a term, path or coordinate with the reader's current task. Omitting `next` on a later checkpoint carries the previous node forward; an implementation may let a worker clear it explicitly.
+
+The optional `mode`, `role` and `parent_run` fields say what kind of run this is. `mode` uses the three operating modes: `fast_solo` (Get Shit Done), `audit_prep` (Do It Right) and `campaign_multi_agent` (Beast Mode). `role` names the run's part: `builder`, `auditor`, `third_man`, `orchestrator`, `worker`, `watchman`, `advisor` or `human_lead`. `parent_run` points at the run that started this one, such as an orchestrator's run or a cross-seat call receipt. A stop keeps the run's own values. A pickup can show each peer as, for example, `active · Beast Mode/orchestrator`, list the runs a worker started under it, and flag an active `auditor` whose coordinates overlap work by the same seat or model family in an authoring role (`builder`, `worker`, `third_man`, `orchestrator`). A parallel thread of one seat, recorded as `seat-2`, `seat-3` and so on, is the same seat for that check.
 
 ## 4. Pickup, start and stop (every project-touching prompt)
 

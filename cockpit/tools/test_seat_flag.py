@@ -539,3 +539,68 @@ def test_parallel_threads_of_one_seat_get_versioned_names(tmp_path, monkeypatch)
     )
     assert code == 0 and closed1["flag"]["seat"] == "claude"
     assert "versioned_from" not in closed1
+
+
+def _clear_role_env(monkeypatch):
+    for name in ("HZM_MODE", "HZM_ROLE", "HZM_PARENT_RUN_ID", "HZM_SEAT", "HZM_ADAPTERS_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_mode_role_and_parent_run_are_recorded_and_grouped(tmp_path, monkeypatch):
+    _clear_role_env(monkeypatch)
+    _workspace(tmp_path)
+    base = ["--repo", "sample"]
+    code, lead = _run(tmp_path, ["start", *base, "--seat", "neon", "--task", "Run the R36 swarm",
+                                 "--mode", "beast", "--role", "lead"])
+    assert code == 0 and lead["flag"]["mode"] == "campaign_multi_agent"
+    assert lead["flag"]["role"] == "orchestrator"
+    run = lead["flag"]["run_id"]
+    # A called worker inherits its parent and role from the environment cross_invoke sets.
+    monkeypatch.setenv("HZM_PARENT_RUN_ID", run)
+    monkeypatch.setenv("HZM_ROLE", "worker")
+    code, child = _run(tmp_path, ["start", *base, "--seat", "claude", "--task", "Shard 1", "--mode", "gsd"])
+    assert code == 0 and child["flag"]["parent_run"] == run and child["flag"]["role"] == "worker"
+    monkeypatch.delenv("HZM_PARENT_RUN_ID")
+    monkeypatch.delenv("HZM_ROLE")
+    # Stop keeps the run's own mode and role.
+    code, stopped = _run(tmp_path, ["stop", *base, "--seat", "claude", "--run-id", child["flag"]["run_id"],
+                                    "--knows", "Shard 1 tested"])
+    assert code == 0 and stopped["flag"]["mode"] == "fast_solo" and stopped["flag"]["parent_run"] == run
+    _, pk = _run(tmp_path, ["pickup", *base, "--seat", "neon"])
+    assert pk["runs_under_you"] == ["claude"]
+    _, brief = _run(tmp_path, ["pickup", *base, "--seat", "mira", "--brief"])
+    assert brief["other_seat_flags"]["neon"]["role"] == "orchestrator"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        sf.main(["--root", str(tmp_path), "pickup", *base, "--seat", "mira"])
+    text = buf.getvalue()
+    assert "neon [active · Beast Mode/orchestrator]" in text
+    assert "↳ claude [stopped · GSD/worker]" in text
+    assert text.index("neon [active") < text.index("↳ claude")
+    for bad in (["--mode", "sloppy"], ["--role", "boss"], ["--parent-run", "x y"]):
+        assert _run(tmp_path, ["plant", *base, "--seat", "pip", "--knows", "x", *bad])[0] == 1
+
+
+def test_auditor_on_own_family_work_is_flagged(tmp_path, monkeypatch):
+    _clear_role_env(monkeypatch)
+    _workspace(tmp_path)
+    base = ["--repo", "sample"]
+    _run(tmp_path, ["plant", *base, "--seat", "claude", "--knows", "Wrote R34 section 6",
+                    "--role", "builder", "--coords", "R34·T3"])
+    code, aud = _run(tmp_path, ["start", *base, "--seat", "claude-og", "--task", "Audit R34",
+                                "--role", "auditor", "--coords", "R34.T3"])
+    assert code == 0 and "share model family anthropic" in aud["warnings"][0]
+    code, ok = _run(tmp_path, ["start", *base, "--seat", "neon", "--task", "Audit R34",
+                               "--role", "auditor", "--coords", "R34·T3"])
+    assert code == 0 and "warnings" not in ok
+    _, pk = _run(tmp_path, ["pickup", *base, "--seat", "colin"])
+    assert len(pk["role_warnings"]) == 1 and "claude-og" in pk["role_warnings"][0]
+    # The workspace adapter registry overrides the name-based family.
+    reg = tmp_path / "adapters.json"
+    reg.write_text(json.dumps({"schema_version": "harmonizer.adapter_registry.v1",
+                               "adapters": {"claude-og": {"model_family": "google"}}}), encoding="utf-8")
+    monkeypatch.setenv("HZM_ADAPTERS_FILE", str(reg))
+    assert sf.seat_family(tmp_path, "claude-og") == "google"
+    assert sf.independence_issue(tmp_path, "claude", "claude-2") == "claude-2 and claude are the same seat"
+    assert sf.independence_issue(tmp_path, "mira-pinky", "mira") == "mira and mira-pinky share model family openai"
+    assert sf.independence_issue(tmp_path, "claude", "neon") is None
