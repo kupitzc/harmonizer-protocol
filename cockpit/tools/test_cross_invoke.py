@@ -445,3 +445,26 @@ def test_output_parsers_for_claude_codex_and_output_file(tmp_path: Path) -> None
     text3, sid3, _ = cross_invoke.parse_driver_output("wsl_codex_cli", jsonl, out_file)
     assert text3 == "Final output file message"
     assert sid3 == "thr-99"
+
+
+def test_windows_codex_prefers_build_with_tool_helper(tmp_path, monkeypatch):
+    import os
+    import time
+
+    home, local = tmp_path / "home", tmp_path / "local"
+    bare = home / ".codex" / ".sandbox-bin" / "codex.exe"
+    full = local / "OpenAI" / "Codex" / "bin" / "abc123" / "codex.exe"
+    newer_bare_build = local / "OpenAI" / "Codex" / "bin" / "zzz999" / "codex.exe"
+    for exe in (bare, full, newer_bare_build):
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"")
+    (full.parent / cross_invoke.CODEX_HELPER).write_bytes(b"")
+    later = time.time() + 60
+    os.utime(newer_bare_build, (later, later))
+    assert cross_invoke._windows_codex_bin(home, local) == (str(full), True)
+
+    # No complete build: fall back to the newest binary and report the missing helper.
+    (full.parent / cross_invoke.CODEX_HELPER).unlink()
+    assert cross_invoke._windows_codex_bin(home, local) == (str(newer_bare_build), False)
+    assert cross_invoke._windows_codex_bin(home, None) == (str(bare), False)
+    assert cross_invoke._windows_codex_bin(tmp_path / "nobody", None) == (None, False)
