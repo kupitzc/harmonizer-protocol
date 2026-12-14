@@ -1,0 +1,349 @@
+"""Mirror a project's two explicit guide files and verify them before use.
+
+Sync and refresh operate on an operator-selected private Git checkout. They never
+contact its remote. Git clients can use read on a checkout without a cockpit.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from itertools import pairwise
+from pathlib import Path, PureWindowsPath
+
+from handoff import input_file, unique_keys
+from hzm_paths import (
+    GLOBAL_REPO_ID,
+    REPO_ID_RE,
+    WINDOWS_RESERVED_RE,
+    atomic_write_json,
+    check_safe_text,
+    file_lock,
+    local_runtime_dir,
+    use_utf8_output,
+)
+from where import is_local_only, load_manifest
+
+ROLES = ("description", "usage")
+MANIFEST = "harmonizer.project_guide.v1"
+BINDING = "harmonizer.project_guide.binding.v1"
+MAX_DOC_BYTES = 128 * 1024
+MAX_METADATA_BYTES = 16 * 1024
+PRIVATE_PARTS = {".git", ".hzm", ".human-ai-cockpit", "local_private", "audit_lane", "clients", "secrets"}
+
+
+def _project_id(value: str) -> str:
+    if (not REPO_ID_RE.fullmatch(value) or WINDOWS_RESERVED_RE.fullmatch(value)
+            or ".." in value or value.endswith(".")):
+        raise ValueError("Select a canonical project ID.")
+    return value
+
+
+def _guard(path: Path) -> Path:
+    """Check the lexical path, including missing leaves, before any resolution."""
+    if PureWindowsPath(path).drive.startswith("\\\\"):
+        raise ValueError("Select a local path outside network and device namespaces.")
+    path = path.absolute()
+    if ".." in path.parts:
+        raise ValueError("Parent traversal is not a guide path.")
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            break
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("A project-guide path is redirected.")
+    resolved = path.resolve(strict=False)
+    # Win32 can retain its extended drive prefix if a lock marker disappears
+    # during realpath's final existence check. Ignore only that OS-added prefix.
+    # WindowsPath compares case-insensitively but still distinguishes 8.3 aliases.
+    if os.name == "nt" and resolved.drive.casefold() == "\\\\?\\" + path.drive.casefold():
+        resolved = Path(str(resolved)[4:])
+    if resolved != path:
+        raise ValueError("A project-guide path has an alternate spelling or redirect.")
+    return path
+
+
+def _private_parts(path: Path) -> bool:
+    parts = [part.casefold() for part in path.parts]
+    return (any(part in PRIVATE_PARTS or part.startswith(".env") for part in parts)
+            or any(a == "data" and b in {"raw", "private"} for a, b in pairwise(parts)))
+
+
+def _source_name(value: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError("Select a relative guide filename.")
+    value = value.replace("\\", "/")
+    win = PureWindowsPath(value)
+    if (win.drive or win.root or _private_parts(Path(value))
+            or win.suffix.lower() not in {".md", ".markdown", ".txt"}):
+        raise ValueError("Select a relative Markdown or text guide outside private runtime data.")
+    for part in value.split("/"):
+        if (not part or part in {".", ".."} or part.endswith((" ", ".")) or not part.isprintable()
+                or WINDOWS_RESERVED_RE.fullmatch(part) or re.search(r'[<>:"|?*]|~[0-9]', part)
+                or unicodedata.normalize("NFKC", part) != part):
+            raise ValueError("A guide filename contains an ambiguous path component.")
+    return value
+
+
+def _bytes(path: Path, limit: int) -> bytes:
+    try:
+        with input_file(_guard(path)) as handle:
+            data = handle.read(limit + 1)
+    except ValueError as exc:
+        raise ValueError(f"Unsafe, empty or changing guide file: {path.name}") from exc
+    if len(data) > limit:
+        raise ValueError(f"Guide file exceeds the {limit}-byte limit: {path.name}")
+    return data
+
+
+def _json(path: Path) -> dict:
+    data = json.loads(_bytes(path, MAX_METADATA_BYTES).decode("utf-8"), object_pairs_hook=unique_keys)
+    if not isinstance(data, dict):
+        raise TypeError(f"Invalid guide metadata: {path.name}")
+    return data
+
+
+def _document(path: Path) -> bytes:
+    data = _bytes(path, MAX_DOC_BYTES)
+    text = data.decode("utf-8-sig")
+    if not text.strip() or any(ord(ch) < 32 and ch not in "\t\r\n" for ch in text):
+        raise ValueError(f"Expected a nonempty UTF-8 text document: {path.name}")
+    check_safe_text([text], allow_local_paths=True)
+    return data
+
+
+def _hashes(docs: dict[str, bytes]) -> dict[str, str]:
+    return {role: hashlib.sha256(doc).hexdigest() for role, doc in docs.items()}
+
+
+def _manifest(project: str, digests: dict) -> dict:
+    return {"schema": MANIFEST, "project_id": project, "sha256": digests}
+
+
+def _manifest_hashes(folder: Path, project: str) -> dict:
+    data = _json(folder / "manifest.json")
+    digests = data.get("sha256")
+    if (not isinstance(digests, dict) or set(digests) != set(ROLES)
+            or data != _manifest(project, digests)
+            or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v)
+                   for v in digests.values())):
+        raise ValueError("Invalid or mismatched project-guide manifest.")
+    return digests
+
+
+def _mirror_docs(mirror: Path, project: str) -> dict[str, bytes]:
+    folder = _guard(mirror / "projects" / _project_id(project))
+    digests = _manifest_hashes(folder, project)
+    docs = {role: _document(folder / f"{role}.md") for role in ROLES}
+    if digests != _hashes(docs):
+        raise ValueError("The mirrored documents differ from their project manifest.")
+    return docs
+
+
+def _view(project: str, docs: dict[str, bytes]) -> dict:
+    sections = [f"# Project guide for {project}"]
+    for role in ROLES:
+        sections.extend([f"## {role.capitalize()}", docs[role].decode("utf-8-sig")])
+    return {"project_id": project, "sha256": _hashes(docs), "text": "\n\n".join(sections)}
+
+
+def read_mirror(mirror: Path, project: str) -> dict:
+    """Read one verified snapshot using only the portable mirror files."""
+    return _view(project, _mirror_docs(mirror, project))
+
+
+def _binding_path(root: Path, project: str) -> Path:
+    return _guard(local_runtime_dir(_guard(root)) / "project_guides" / f"{_project_id(project)}.json")
+
+
+def _binding(path: Path, project: str) -> dict:
+    data = _json(path)
+    if (set(data) != {"schema", "project_id", "project_path", "mirror", "sources"}
+            or data["schema"] != BINDING or data["project_id"] != project
+            or not isinstance(data["sources"], dict) or set(data["sources"]) != set(ROLES)
+            or any(not isinstance(name, str) for name in data["sources"].values())
+            or any(not isinstance(data[k], str) or not Path(data[k]).is_absolute()
+                   for k in ("project_path", "mirror"))):
+        raise ValueError("Invalid machine-local project-guide registration.")
+    return data
+
+
+def _locations(root: Path, project: str, mirror: Path, sources: dict) -> tuple[Path, dict]:
+    _guard(root / "projects.json")
+    registry = load_manifest(root)
+    matches = [row for row in registry if row["id"] == project]
+    if len(matches) != 1 or is_local_only(matches[0]):
+        raise ValueError("Select a registered project eligible for a private Git mirror.")
+    root = root.absolute()
+    source_dir = root / matches[0]["path"]
+    output = mirror / "projects" / project
+    if (_private_parts(source_dir) or _private_parts(mirror) or mirror.is_relative_to(source_dir)
+            or source_dir.is_relative_to(mirror) or root.is_relative_to(mirror)):
+        raise ValueError("Select separate source and private mirror directories.")
+    docs = {role: source_dir / _source_name(sources[role]) for role in ROLES}
+    if docs["description"] == docs["usage"]:
+        raise ValueError("Select two distinct guide files.")
+    for row in registry:
+        # Check lexical boundaries without opening or walking any other project.
+        location = Path(os.path.abspath(root / row["path"]))
+        if is_local_only(row) and any(path.is_relative_to(location) for path in docs.values()):
+            raise ValueError("A selected document belongs to a local-only project.")
+        if (location != source_dir and location.is_relative_to(source_dir)
+                and any(path.is_relative_to(location) for path in docs.values())):
+            raise ValueError("A selected document belongs to another registered project.")
+        visibility = str(row.get("visibility", "")).strip().lower()
+        if output.is_relative_to(location) and visibility not in {"private", "commercial"}:
+            raise ValueError("Mirror output is inside a public or local-only project.")
+    if not _guard(mirror).is_dir() or not _guard(source_dir).is_dir():
+        raise ValueError("The guide source project and its private mirror must exist.")
+    return source_dir, docs
+
+
+def _source_docs(paths: dict[str, Path]) -> dict[str, bytes]:
+    return {role: _document(path) for role, path in paths.items()}
+
+
+def load_project_guide(root: Path, project_id: str) -> dict | None:
+    """Return verified context, None for an unbound project, or fail on stale state."""
+    if project_id == GLOBAL_REPO_ID:
+        return None
+    binding = _binding_path(root, project_id)
+    if not binding.exists():
+        return None
+    data = _binding(binding, project_id)
+    mirror = Path(data["mirror"])
+    source_dir, paths = _locations(root, project_id, mirror, data["sources"])
+    if source_dir != Path(data["project_path"]):
+        raise ValueError("Project location changed. Register the guides again.")
+    docs = _source_docs(paths)
+    if docs != _mirror_docs(mirror, project_id):
+        raise ValueError("Local project guides changed. Refresh the mirror before invoking.")
+    return _view(project_id, docs)
+
+
+def _git_dir(mirror: Path) -> Path:
+    _guard(mirror / ".git")
+    if not (mirror / ".git").exists():
+        raise ValueError("Select the root of an existing private Git checkout.")
+    env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
+    result = subprocess.run(["git", "-C", str(mirror), "rev-parse", "--show-toplevel",
+                             "--absolute-git-dir"], capture_output=True, env=env, check=False)
+    lines = os.fsdecode(result.stdout).splitlines()
+    if result.returncode or len(lines) != 2 or _guard(Path(lines[0])) != mirror:
+        raise ValueError("Select the root of an existing private Git checkout.")
+    return _guard(Path(lines[1]))
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _publish(mirror: Path, project: str, docs: dict[str, bytes]) -> None:
+    folder = _guard(mirror / "projects" / project)
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = _guard(folder / "manifest.json")
+    targets = {role: _guard(folder / f"{role}.md") for role in ROLES}
+    digests = _hashes(docs)
+    if manifest.exists():
+        previous = _manifest_hashes(folder, project)
+    else:
+        if any(path.exists() for path in targets.values()):
+            raise ValueError("Refusing to overwrite an existing unregistered guide file.")
+        # Claim only the three fixed names. An interrupted first sync can now be
+        # resumed; readers require both complete documents and their exact digests.
+        atomic_write_json(manifest, _manifest(project, digests))
+        previous = digests
+    changed = {}
+    for role, path in targets.items():
+        existing = _bytes(path, MAX_DOC_BYTES) if path.exists() else None
+        if existing != docs[role]:
+            changed[role] = path
+    for role, path in changed.items():
+        _write_bytes(path, docs[role])
+    if previous != digests:
+        atomic_write_json(manifest, _manifest(project, digests))
+    if _mirror_docs(mirror, project) != docs:
+        raise ValueError("Guide publication changed during verification.")
+
+
+def sync(root: Path, project: str, description: str, usage: str, mirror: Path) -> dict:
+    """Bind or rebind two explicit local files and update their private checkout."""
+    binding = _binding_path(root, project)
+    with file_lock(_guard(binding.with_suffix(".lock"))):
+        if binding.exists():
+            _binding(binding, project)  # Protect an unrelated file occupying this name.
+        return _sync(root, project, description, usage, mirror, binding)
+
+
+def _sync(root: Path, project: str, description: str, usage: str, mirror: Path, binding: Path,
+          *, expected_source: str | None = None) -> dict:
+    sources = {"description": _source_name(description), "usage": _source_name(usage)}
+    mirror = _guard(mirror)
+    source_dir, paths = _locations(root, project, mirror, sources)
+    if expected_source is not None and source_dir != Path(expected_source):
+        raise ValueError("Project location changed. Register the guides again.")
+    docs = _source_docs(paths)
+    lock = _guard(_git_dir(mirror) / "hzm-project-guides" / f"{project}.lock")
+    with file_lock(lock):
+        _publish(mirror, project, docs)
+        data = {"schema": BINDING, "project_id": project, "project_path": str(source_dir),
+                "mirror": str(mirror), "sources": sources}
+        atomic_write_json(binding, data)
+    return {"project_id": project, "sha256": _hashes(docs)}
+
+
+def refresh(root: Path, project: str) -> dict:
+    binding = _binding_path(root, project)
+    with file_lock(_guard(binding.with_suffix(".lock"))):
+        data = _binding(binding, project)
+        return _sync(root, project, **data["sources"], mirror=Path(data["mirror"]), binding=binding,
+                     expected_source=data["project_path"])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for command in ("sync", "refresh", "read"):
+        p = sub.add_parser(command)
+        p.add_argument("--project", required=True, help="Exact registered project ID")
+        if command != "read":
+            p.add_argument("--root", required=True, type=Path, help="Cockpit containing projects.json")
+        if command != "refresh":
+            p.add_argument("--mirror", required=True, type=Path, help="Private mirror checkout")
+        if command == "sync":
+            p.add_argument("--description", required=True, help="Project-relative UTF-8 document")
+            p.add_argument("--usage", required=True, help="Project-relative UTF-8 document")
+        p.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "read":
+            result = read_mirror(args.mirror, args.project)
+        elif args.command == "sync":
+            result = sync(args.root, args.project, args.description, args.usage, args.mirror)
+        else:
+            result = refresh(args.root, args.project)
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        print(f"Project guide unavailable: {exc}", file=sys.stderr)
+        return 2
+    print(result["text"] if args.command == "read" and not args.json else json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    use_utf8_output()
+    sys.exit(main())

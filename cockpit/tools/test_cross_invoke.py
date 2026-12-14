@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 import cross_invoke
+import project_guide
 import pytest
 import seat_bus
 
@@ -68,7 +71,7 @@ def test_dry_run_and_driver_command_builders(tmp_path: Path) -> None:
         assert "/mnt/c/workspace/repo" in w_cmd
         assert "/mnt/c/workspace/out.txt" in w_cmd
 
-    a_cmd, _ = cross_invoke.build_driver_command(
+    a_cmd, mode = cross_invoke.build_driver_command(
         cross_invoke.AdapterSpec(seat="neon", driver="agy_cli", binary="/bin/agy", effort="high"),
         cwd=cwd,
         mode="read-only",
@@ -76,6 +79,142 @@ def test_dry_run_and_driver_command_builders(tmp_path: Path) -> None:
         output_file=of,
     )
     assert "--mode" in a_cmd and "plan" in a_cmd and "--sandbox" in a_cmd
+    assert mode == "agy-stream"
+    assert a_cmd[a_cmd.index("--input-format") + 1] == "stream-json"
+    assert a_cmd[a_cmd.index("--output-format") + 1] == "stream-json"
+
+
+def test_provider_stream_needs_a_final_result(tmp_path):
+    pending = '{"event":"init","conversation_id":"session"}'
+    completed = '{"event":"result","result":{"status":"SUCCESS","response":"ok","conversation_id":"session"}}'
+    failed = '{"event":"result","result":{"status":"ERROR","error":"quota","conversation_id":"session"}}'
+    missing = tmp_path / "no-output"
+    assert cross_invoke.parse_driver_output("agy_cli", pending, missing)[0] == ""
+    assert cross_invoke.parse_driver_output("agy_cli", pending + "\n" + completed, missing) == (
+        "ok", "session", {"is_error": False})
+    assert cross_invoke.parse_driver_output("agy_cli", failed, missing) == (
+        "quota", "session", {"is_error": True})
+    assert cross_invoke.parse_driver_output("codex_cli", '{"type":"thread.started"}', missing)[0] == ""
+
+
+def test_project_call_round_trip_from_unrelated_prompt(tmp_path, monkeypatch):
+    root_dir = tmp_path / "cockpit"
+    root_dir.mkdir()
+    root = _make_workspace(root_dir)
+    outside = tmp_path / "unrelated prompt"
+    outside.mkdir()
+    (root / "pub" / "marker.txt").write_text("receipt-421", encoding="utf-8")
+    engine = Path(cross_invoke.__file__).resolve()
+    # The middle seat changes to an unrelated directory before asking the reader.
+    middle = _write_mock_cli(tmp_path, "middle", """
+import json, os, subprocess, sys
+os.chdir(sys.argv[2])
+child = subprocess.run([sys.executable, sys.argv[1], "call", "--to", "reader",
+                        "--prompt", "Read marker.txt", "--json"],
+                       capture_output=True, text=True, check=True)
+print(json.dumps({"result": child.stdout}))
+""")
+    reader = _write_mock_cli(tmp_path, "reader", """
+import json, os
+from pathlib import Path
+print(json.dumps({"result": json.dumps([Path("marker.txt").read_text(), os.environ["HZM_PROJECT"]])}))
+""")
+    for seat, template in (("middle", [str(middle), str(engine), str(outside)]),
+                           ("reader", [str(reader)])):
+        cross_invoke.register_adapter(root, cross_invoke.AdapterSpec(
+            seat=seat, driver="command", hosting="local", cmd_template=["{python}", *template]))
+    for key in list(os.environ):
+        if key.startswith("HZM_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("HZM_ROOT", str(root))
+    proc = subprocess.run([sys.executable, str(engine), "call", "--from", "writer",
+                           "--to", "middle", "--repo", "pub-proj", "--authorized-by", "owner",
+                           "--prompt", "Ask the reader", "--max-nested", "1", "--json"],
+                          cwd=outside, capture_output=True, text=True, check=True)
+    first = json.loads(proc.stdout)
+    second = json.loads(first["reply_text"])
+    assert first["status"] == second["status"] == "COMPLETED"
+    assert second["parent_run_id"] == first["run_id"]
+    assert (first["depth"], second["depth"]) == (1, 2)
+    assert (second["from_seat"], second["to_seat"]) == ("middle", "reader")
+    assert first["cwd"] == second["cwd"] == str(root / "pub")
+    assert json.loads(second["reply_text"]) == ["receipt-421", "pub-proj"]
+    for receipt in (first, second):
+        assert receipt["request_msg_id"] and receipt["reply_msg_id"]
+        assert json.loads(Path(receipt["receipt_path"]).read_text(encoding="utf-8")) == receipt
+
+
+def test_project_call_selection(tmp_path, monkeypatch):
+    root = _make_workspace(tmp_path)
+    monkeypatch.delenv("HZM_PROJECT", raising=False)
+    monkeypatch.delenv("HZM_PARENT_RUN_ID", raising=False)
+    monkeypatch.chdir(root)
+    with pytest.raises(ValueError, match="no unique registered project"):
+        cross_invoke.call_project(root, None)
+    nested = root / "pub" / "nested"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+    assert cross_invoke.call_project(root, None) == "pub-proj"
+    assert cross_invoke.call_project(root, "priv-proj") == "priv-proj"
+    with pytest.raises(ValueError, match="Unregistered"):
+        cross_invoke.call_project(root, "_global")
+    monkeypatch.setenv("HZM_PROJECT", "priv-proj")
+    monkeypatch.setenv("HZM_ROOT", str(root))
+    monkeypatch.setenv("HZM_PARENT_RUN_ID", "first")
+    assert cross_invoke.call_project(root, None) == "priv-proj"
+    with pytest.raises(cross_invoke.PolicyRefusalError):
+        cross_invoke.call_project(root, "pub-proj")
+
+
+def test_operator_binding_is_independent_of_prompt_directory(tmp_path, monkeypatch):
+    root = _make_workspace(tmp_path)
+    config = tmp_path / "operator" / "workspace.json"
+    monkeypatch.setattr(cross_invoke, "workspace_binding", lambda: config)
+    monkeypatch.delenv("HZM_ROOT", raising=False)
+    monkeypatch.chdir(root)
+    with pytest.raises(ValueError, match="trusted cockpit"):
+        cross_invoke.call_workspace(None)
+    assert cross_invoke.main(["bind-workspace", str(root)]) == 0
+    monkeypatch.chdir(root / "priv")
+    assert cross_invoke.call_workspace(None) == root
+
+
+def test_call_distinguishes_manual_queue_from_answer(tmp_path, capsys, monkeypatch):
+    root = _make_workspace(tmp_path)
+    monkeypatch.delenv("HZM_PARENT_RUN_ID", raising=False)
+    cross_invoke.register_adapter(root, cross_invoke.AdapterSpec(
+        seat="manual", driver="mailbox_bridge", hosting="manual"))
+    code = cross_invoke.main(["call", "--root", str(root), "--repo", "pub-proj",
+                              "--from", "sender", "--to", "manual", "--prompt", "Review", "--json"])
+    assert code == 3
+    assert json.loads(capsys.readouterr().out)["status"] == "QUEUED_MANUAL"
+
+
+def test_registered_guide_reaches_provider_stdin_and_receipt(tmp_path):
+    root = _make_workspace(tmp_path)
+    mirror = root / "guides"
+    subprocess.run(["git", "init", "-q", str(mirror)], check=True)
+    description = root / "pub" / "README.md"
+    description.write_text("Project description 418", encoding="utf-8")
+    (root / "pub" / "USAGE.md").write_text("Usage instruction 912", encoding="utf-8")
+    registration = project_guide.sync(root, "pub-proj", "README.md", "USAGE.md", mirror)
+    reader = _write_mock_cli(tmp_path, "stdin", """
+import sys
+request = sys.stdin.read()
+assert "Project description 418" in request and "Usage instruction 912" in request
+print("Read both from stdin")
+""")
+    cross_invoke.register_adapter(root, cross_invoke.AdapterSpec(
+        seat="reader", driver="command", hosting="local", cmd_template=["{python}", str(reader)]))
+    args = {"from_seat": "writer", "to_seat": "reader", "repo_arg": "pub-proj",
+            "prompt": "Read the project guide", "authorized_by": "owner"}
+    result = cross_invoke.invoke_seat(root, **args)
+    assert result["status"] == "COMPLETED"
+    assert result["reply_text"] == "Read both from stdin"
+    assert result["project_guide_sha256"] == registration["sha256"]
+    description.write_text("Changed since registration", encoding="utf-8")
+    with pytest.raises(ValueError, match="Refresh"):
+        cross_invoke.invoke_seat(root, **args)
 
 
 def test_human_authorization_gate_blocks_unauthorized_live_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

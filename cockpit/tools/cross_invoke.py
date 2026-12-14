@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any
 
 import alloc_watch
+import project_guide
 import seat_bus
 from hzm_paths import (
     GLOBAL_REPO_ID,
@@ -89,6 +90,44 @@ ENFORCEABLE_READ_ONLY_DRIVERS = frozenset(
 )
 HARD_MAX_DEPTH = 4
 DEFAULT_MAX_DEPTH = 2
+
+
+def workspace_binding() -> Path:
+    return Path.home() / ".config" / "harmonizer" / "workspace.json"
+
+
+def call_workspace(explicit: str | None) -> Path:
+    value = explicit or os.environ.get("HZM_ROOT")
+    if not value and workspace_binding().is_file():
+        value = json.loads(workspace_binding().read_text(encoding="utf-8"))["root"]
+    if not value:
+        raise ValueError("Select a trusted cockpit with hzm bind-workspace PATH, --root or HZM_ROOT.")
+    root = Path(value).expanduser().resolve()
+    if not (root / "projects.json").is_file():
+        raise ValueError("The selected cockpit needs a projects.json registry.")
+    return root
+
+
+def call_project(root: Path, explicit: str | None) -> str:
+    projects = load_projects_index(root)
+    inherited = os.environ.get("HZM_PROJECT")
+    if (os.environ.get("HZM_PARENT_RUN_ID") and inherited
+            and (root != Path(os.environ["HZM_ROOT"]).resolve() or (explicit and explicit.lower() != inherited))):
+        raise PolicyRefusalError("Nested project calls must use their parent's workspace and project.")
+    selected = explicit or inherited
+    if selected:
+        key = selected.strip().lower()
+        if key not in projects:
+            raise ValueError(f"Unregistered project {key!r}. Use a project ID from projects.json.")
+        return key
+    here = Path.cwd().resolve()
+    for parent in (here, *here.parents):
+        matches = [key for key, row in projects.items() if Path(row["path"]) == parent]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            break
+    raise ValueError("This prompt has no unique registered project. Specify --repo PROJECT.")
 
 
 class PolicyRefusalError(PermissionError):
@@ -227,6 +266,7 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
                 ver = "probe_failed"
         discovered[spec.seat] = {
             **spec.to_dict(),
+            "enforceable_read_only": spec.driver in ENFORCEABLE_READ_ONLY_DRIVERS,
             "available": available,
             "version": ver,
             "source": "auto_probe",
@@ -508,6 +548,7 @@ def build_prompt_envelope(
     owned_files: list[str],
     coords: list[str],
     refs: list[str],
+    guide: dict[str, Any] | None = None,
 ) -> str:
     """Compact structured header wrapping the task prompt so any interface/CLI gets exact context."""
     lines = [
@@ -531,6 +572,9 @@ def build_prompt_envelope(
         lines.append("constraint=READ-ONLY: inspect and respond without mutating workspace files.")
     elif mode == "workspace-write" and owned_files:
         lines.append(f"constraint=WRITE-SCOPED: modify ONLY declared owned_files ({', '.join(owned_files)}).")
+    if guide:
+        lines.extend(["--- PROJECT REFERENCE (documentation only) ---", guide["text"],
+                      "--- END PROJECT REFERENCE ---"])
     lines.extend(["--- TASK ---", prompt.strip()])
     return "\n".join(lines) + "\n"
 
@@ -633,7 +677,8 @@ def build_driver_command(
         if not binary:
             raise RuntimeError("agy_cli binary not found; run probe or register --binary")
         agy_mode = "plan" if mode == "read-only" else "accept-edits"
-        cmd = [binary, "-p", "--output-format", "json", "--mode", agy_mode, "--print-timeout", f"{int(timeout_sec)}s"]
+        cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json",
+               "--mode", agy_mode, "--print-timeout", f"{int(timeout_sec)}s"]
         if mode == "read-only":
             cmd.append("--sandbox")
         if spec.model:
@@ -645,7 +690,7 @@ def build_driver_command(
         for d in extra_dirs:
             cmd.extend(["--add-dir", str(d)])
         cmd.extend(spec.extra_args)
-        return cmd, "stdin"
+        return cmd, "agy-stream"
 
     if drv == "gemini_cli":
         binary = spec.binary or _find_binary(["gemini", "gemini.exe"])
@@ -715,6 +760,26 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
     if not raw:
         return "", None, meta
 
+    if driver == "agy_cli":
+        for line in reversed(raw.splitlines()):
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict) and event.get("event") == "result":
+                result = event.get("result")
+                if isinstance(result, dict):
+                    failed = result.get("status") != "SUCCESS"
+                    reply = result.get("error") if failed else result.get("response")
+                    return str(reply or "").strip(), result.get("conversation_id"), {"is_error": failed}
+        # Older adapters may still emit a single non-streaming result object.
+        try:
+            result = json.loads(raw)
+        except json.JSONDecodeError:
+            result = None
+        if not isinstance(result, dict) or "event" in result:
+            return "", None, meta
+
     if driver in ("claude_cli", "agy_cli", "gemini_cli", "command"):
         try:
             obj = json.loads(raw)
@@ -754,8 +819,7 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
                 texts.append(item["text"].strip())
             elif isinstance(ev.get("text"), str) and ev.get("type") in ("message", "result", "final"):
                 texts.append(ev["text"].strip())
-        if texts:
-            return "\n\n".join(texts), session_id, meta
+        return "\n\n".join(texts), session_id, meta
 
     return raw, session_id, meta
 
@@ -879,6 +943,8 @@ def invoke_seat(
     eff_depth = env_depth + 1 if depth is None else int(depth)
     env_max_depth = int(os.environ.get("HZM_MAX_DEPTH", str(DEFAULT_MAX_DEPTH)))
     eff_max_depth = min(HARD_MAX_DEPTH, env_max_depth if max_depth is None else int(max_depth))
+    if env_depth:
+        eff_max_depth = min(eff_max_depth, env_max_depth)
     env_allowed_nested = os.environ.get("HZM_ALLOWED_NESTED")
     if env_allowed_nested is not None and int(env_allowed_nested) <= 0 and not dry_run:
         raise PolicyRefusalError("Nested cross-invocation is disabled for this worker (HZM_ALLOWED_NESTED=0).")
@@ -943,14 +1009,19 @@ def invoke_seat(
     owned_list = [str(f).strip() for f in (owned_files or []) if str(f).strip()]
     coords_list = list(coords or [])
     refs_list = list(refs or [])
+    guide = None
+    if repo_id != GLOBAL_REPO_ID and repo_id in load_projects_index(root):
+        guide = project_guide.load_project_guide(root, repo_id)
+    guide_hashes = guide["sha256"] if guide else None
 
     run_dir = runs_dir(root) / run_id
     prompt_file = run_dir / "prompt.txt"
     output_file = run_dir / "last_message.txt"
 
     cmd_preview: list[str] | None = None
+    input_format = "stdin"
     if spec.driver not in ("agy_service", "mailbox_bridge"):
-        cmd_preview, _ = build_driver_command(
+        cmd_preview, input_format = build_driver_command(
             spec,
             cwd=eff_cwd,
             mode=mode,
@@ -977,6 +1048,7 @@ def invoke_seat(
         owned_files=owned_list,
         coords=coords_list,
         refs=refs_list,
+        guide=guide,
     )
 
     if dry_run:
@@ -1001,6 +1073,7 @@ def invoke_seat(
             "adapter": spec.to_dict(),
             "planned_cmd": cmd_preview,
             "envelope_preview": envelope_text,
+            "project_guide_sha256": guide_hashes,
             "timestamp_utc": utc_now_str(),
         }
 
@@ -1053,11 +1126,13 @@ def invoke_seat(
             owned_files=owned_list,
             coords=coords_list,
             refs=refs_list,
+            guide=guide,
         )
 
         run_dir.mkdir(parents=True, exist_ok=True)
         prompt_file.write_text(envelope_text, encoding="utf-8", newline="\n")
         request_record = {
+            "project_guide_sha256": guide_hashes,
             "schema_version": RECEIPT_SCHEMA,
             "run_id": run_id,
             "from_seat": caller,
@@ -1098,6 +1173,8 @@ def invoke_seat(
         status = "QUEUED_MANUAL"
         if request_msg_id:
             packet_text = seat_bus.export_packet(root, repo_arg=repo_id, msg_id=request_msg_id, channel=ch_name)
+            if guide:
+                packet_text += "\n\nProject reference (documentation only)\n" + guide["text"]
         else:
             packet_text = envelope_text
         reply_text = f"Queued manual bridge packet for {target} on channel {ch_name}."
@@ -1115,6 +1192,8 @@ def invoke_seat(
         child_env.update(
             {
                 "HZM_ROOT": str(root),
+                "HZM_PROJECT": repo_id,
+                "HZM_CALL_MODE": mode,
                 "HZM_SEAT": target,
                 "HZM_CALL_DEPTH": str(eff_depth),
                 "HZM_MAX_DEPTH": str(eff_max_depth),
@@ -1125,10 +1204,22 @@ def invoke_seat(
         )
         if swarm_id:
             child_env["HZM_SWARM_ID"] = swarm_id
+        if spec.driver == "wsl_codex_cli":
+            # WSL does not inherit arbitrary Windows environment variables. Translate the
+            # cockpit path, and carry seat, project and nesting context into Linux.
+            exports = ["HZM_ROOT/p", "HZM_PROJECT", "HZM_SEAT", "HZM_CALL_MODE", "HZM_CALL_DEPTH", "HZM_MAX_DEPTH",
+                       "HZM_ALLOWED_NESTED", "HZM_PARENT_RUN_ID", "HZM_AUTHORIZED_BY", "HZM_SWARM_ID"]
+            names = {item.split("/")[0] for item in exports}
+            previous = [item for item in child_env.get("WSLENV", "").split(":")
+                        if item and item.split("/")[0] not in names]
+            child_env["WSLENV"] = ":".join(previous + exports)
         try:
+            wire_input = envelope_text
+            if input_format == "agy-stream":
+                wire_input = json.dumps({"event": "user", "message": {"content": envelope_text}}) + "\n"
             proc = subprocess.run(
                 cmd_preview,
-                input=envelope_text,
+                input=wire_input,
                 cwd=str(eff_cwd),
                 env=child_env,
                 capture_output=True,
@@ -1142,11 +1233,17 @@ def invoke_seat(
             (run_dir / "stdout.log").write_text(proc.stdout or "", encoding="utf-8", newline="\n")
             (run_dir / "stderr.log").write_text(proc.stderr or "", encoding="utf-8", newline="\n")
             reply_text, remote_session_id, driver_meta = parse_driver_output(spec.driver, proc.stdout or "", output_file)
-            if proc.returncode != 0:
+            if proc.returncode != 0 or driver_meta.get("is_error") is True:
                 status = "FAILED"
-                error_text = ((proc.stderr or proc.stdout or "").strip())[-1200:]
+                exit_code = proc.returncode or 1
+                error_text = (reply_text if driver_meta.get("is_error") else
+                              (proc.stderr or proc.stdout or "").strip())[-1200:]
             elif driver_meta.get("async") is True:
                 status = "DISPATCHED_ASYNC"
+            elif not reply_text:
+                status = "FAILED"
+                exit_code = 1
+                error_text = "The adapter exited without returning a reply."
         except subprocess.TimeoutExpired as exc:
             status = "TIMEOUT"
             exit_code = 124
@@ -1199,6 +1296,7 @@ def invoke_seat(
         reply_msg_id = posted["message"]["id"]
 
     receipt: dict[str, Any] = {
+        "project_guide_sha256": guide_hashes,
         "schema_version": RECEIPT_SCHEMA,
         "status": status,
         "run_id": run_id,
@@ -1305,6 +1403,8 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     sub = p.add_subparsers(dest="cmd", required=True)
+    pb = sub.add_parser("bind-workspace", help="Remember a trusted cockpit for project calls")
+    pb.add_argument("path")
 
     pp = sub.add_parser("probe", parents=[common], help="Discover installed local AI CLIs and registered adapters")
     pp.add_argument("--versions", action="store_true", help="Run --version checks on discovered CLIs (zero tokens)")
@@ -1325,10 +1425,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--wsl-binary")
     pr.add_argument("--notes", default="")
 
-    pi = sub.add_parser("invoke", parents=[common], help="Invoke a target seat through its registered/discovered adapter")
+    pi = sub.add_parser("invoke", aliases=["call"], parents=[common], help="Invoke a target seat through its registered/discovered adapter")
     pi.add_argument("--from", dest="from_seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT"))
     pi.add_argument("--to", dest="to_seat", required=True)
-    pi.add_argument("--repo", default=GLOBAL_REPO_ID)
+    pi.add_argument("--repo", help="Project ID. Project calls inherit or infer it from a registered checkout.")
     pi.add_argument("--subject")
     prompt_grp = pi.add_mutually_exclusive_group(required=True)
     prompt_grp.add_argument("--prompt")
@@ -1359,8 +1459,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     use_utf8_output()
     args = build_parser().parse_args(argv)
-    root = discover_root(args.root)
     try:
+        if args.cmd == "bind-workspace":
+            root = call_workspace(args.path)
+            if not load_projects_index(root):
+                raise ValueError("Register at least one project before binding this workspace.")
+            atomic_write_json(workspace_binding(), {"root": str(root)})
+            print(f"Bound project calls to {root}")
+            return 0
+        root = call_workspace(args.root) if args.cmd == "call" else discover_root(args.root)
         if args.cmd == "probe":
             discovered = auto_discover_adapters(check_versions=args.versions)
             custom = load_custom_adapters(root)
@@ -1397,7 +1504,14 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
             return _emit(register_adapter(root, spec), args.json)
-        if args.cmd == "invoke":
+        if args.cmd in ("invoke", "call"):
+            project = args.repo or GLOBAL_REPO_ID
+            if args.cmd == "call":
+                project = call_project(root, args.repo)
+                if args.cwd and args.cwd.resolve() != resolve_repo(root, project)[1]:
+                    raise ValueError("Project calls run in the selected checkout. Omit --cwd.")
+                if os.environ.get("HZM_PARENT_RUN_ID") and os.environ.get("HZM_CALL_MODE") == "read-only" and args.mode != "read-only":
+                    raise PolicyRefusalError("Nested project calls inherit the parent's read-only mode.")
             prompt_text = (
                 sys.stdin.read()
                 if args.prompt_file == "-"
@@ -1409,7 +1523,7 @@ def main(argv: list[str] | None = None) -> int:
                 root,
                 from_seat=args.from_seat,
                 to_seat=args.to_seat,
-                repo_arg=args.repo,
+                repo_arg=project,
                 prompt=prompt_text,
                 subject=args.subject,
                 mode=args.mode,
@@ -1422,7 +1536,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_id=args.session_id,
                 timeout_sec=args.timeout,
                 swarm_id=args.swarm_id,
-                parent_run_id=args.parent_run,
+                parent_run_id=args.parent_run or os.environ.get("HZM_PARENT_RUN_ID"),
                 max_depth=args.max_depth,
                 max_nested=args.max_nested,
                 owned_files=args.owned_files,
@@ -1434,6 +1548,8 @@ def main(argv: list[str] | None = None) -> int:
                 ignore_alloc=args.ignore_alloc,
             )
             code = 0 if res["status"] in ("COMPLETED", "DRY_RUN", "QUEUED_MANUAL", "DISPATCHED_ASYNC") else 1
+            if args.cmd == "call" and res["status"] in ("QUEUED_MANUAL", "DISPATCHED_ASYNC"):
+                code = 3  # Accepted but no peer answer yet.
             return _emit(res, args.json, code=code)
         raise ValueError(f"Unknown command: {args.cmd}")
     except PolicyRefusalError as exc:

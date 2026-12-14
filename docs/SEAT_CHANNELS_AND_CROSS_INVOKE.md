@@ -73,6 +73,8 @@ python -B tools/seat_bus.py import-packet --repo demo-project --file reply.txt
 
 ## 4. Platform-Agnostic Cross-Seat Invocation (`tools/cross_invoke.py`)
 
+The installed `hzm call` command selects a registered project from any prompt directory and returns a peer's answer. [Project calls and private guides](PROJECT_CALLS.md)
+
 Every CLI, service, local model, custom command, or web dropbox normalizes through one envelope and receipt (`harmonizer.invoke_receipt.v1`). Prompts travel over `stdin` (never `shell=True`, immune to Windows argv length/quoting bugs).
 
 | Driver | Interface | Launch Read-Only Enforced? | Hosting |

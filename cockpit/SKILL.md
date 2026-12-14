@@ -5,6 +5,8 @@ description: Coordinate AI work across people, sessions and models. Use to pick 
 
 # Human AI Cockpit
 
+When asked to call another seat on a project, use an installed HZM checkout with `hzm call --from SENDER --to RECEIVER --repo PROJECT --authorized-by OWNER --prompt "TASK" --json`. Read the returned status and reply. The project ID works from any prompt directory once the operator binds the workspace. Registered project guides travel inline to receivers with no filesystem tools.
+
 Start with the decision or deliverable the person wants. When a task is already clear, do the next authorized step. On a first visit without a task, ask what they want to finish. Give one response across modules. Read only the route needed.
 
 For a first run, try [one report with a corrected count](FIRST_RUN.md). Give the human the decision in plain language and the next worker the record behind it. Both views must refer to the same source. If it changes, reopen the affected checks.

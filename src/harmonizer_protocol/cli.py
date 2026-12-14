@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -221,10 +222,13 @@ class SafeParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     parser = SafeParser(
         prog="hzm",
-        description="Harmonizer Protocol workspace and document checker (read-only).",
+        description="Check Harmonizer evidence or call a seat on a registered project.",
     )
     parser.add_argument("--version", action="version", version=f"hzm {__version__}")
     sub = parser.add_subparsers(dest="command")
+    sub.add_parser("bind-workspace", help="Remember a trusted cockpit for calls from any directory.")
+    sub.add_parser("call", help="Call a peer in the selected project and return its reply.")
+    sub.add_parser("guide", help="Sync or read a project's selected description and usage files.")
 
     chk = sub.add_parser(
         "check",
@@ -298,6 +302,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] in {"bind-workspace", "call", "guide"}:
+        # Use the installed tools; never load Python from the caller's working directory.
+        package = Path(__file__).resolve().parent
+        script = "project_guide.py" if raw[0] == "guide" else "cross_invoke.py"
+        engine = package / "cockpit" / "tools" / script
+        if not engine.is_file() and package.parent.name == "src":
+            engine = package.parent.parent / "cockpit" / "tools" / script
+        if not engine.is_file():
+            print("The installed HZM package is missing the cockpit engine.", file=sys.stderr)
+            return 1
+        args = raw[1:] if raw[0] == "guide" else raw
+        return subprocess.call([sys.executable, "-E", "-s", "-B", str(engine), *args])
     parser = build_parser()
     args = parser.parse_args(raw)
     if args.command != "check":
