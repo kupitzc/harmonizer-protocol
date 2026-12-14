@@ -49,12 +49,14 @@ The source revision and task below are synthetic. The revision identifies the wo
 }
 ```
 
-## 4. Pickup, start and stop
+## 4. Pickup, start and stop (every project-touching prompt)
 
-1. **Pick up read-only.** Resolve the project and its placement. Read the baseline, your own checkpoint and relevant summaries of other work. Check live [reservations](HZP-0003-matrix-cell-freeze-and-dropin-rows.md) with the coordinator. If you have no checkpoint, start from the baseline.
+Run this lightweight loop on **every prompt** that inspects or modifies a project (including fast/solo work):
+
+1. **Pick up read-only (prompt start).** Resolve the project and its placement. Read the baseline, your own checkpoint and relevant summaries of other work. Check live [reservations](HZP-0003-matrix-cell-freeze-and-dropin-rows.md) with the coordinator. If you have no checkpoint, start from the baseline.
 2. **Compare revisions.** Verify that the saved object resolves unambiguously to a commit in this repository and is an ancestor of the current head. Only then compare that revision with HEAD. Distinguish an empty range from missing history, a divergent branch, a truncated log or a failed query. Inspect affected working files and uncommitted changes.
-3. **Start.** Write `phase: active` with a fresh `run_id`, `started_utc`, `updated_utc`, the observed head and bounded task. Carry forward unresolved work. If the same ID already has an active run, reconcile it before replacing the record.
-4. **Stop.** Match the current run ID before updating. Keep its start time, set `updated_utc` and record `stopped` or `blocked`, the last revision actually inspected, completed checks and remaining work. Describe a blocker with enough detail for the next worker to resume. Reconcile held reservations separately.
+3. **Start (before editing or substantial work).** Write `phase: active` with a fresh `run_id`, `started_utc`, `updated_utc`, the observed head and bounded task. Carry forward unresolved work. If the same ID already has an active run, reconcile it before replacing the record.
+4. **Stop or plant (before the final reply).** Match the current run ID before updating. Keep its start time, set `updated_utc` and record `stopped` or `blocked`, the last revision actually inspected, completed checks and remaining work. Describe a blocker with enough detail for the next worker to resume. Reconcile held reservations separately. After a read-only catchup prompt with no active `start` run, leave a standalone `plant` checkpoint at the inspected head so the next prompt's delta stays bounded.
 
 The lifecycle fields and `delta_sha256` (an optional 12-character lowercase SHA-256 prefix of `PROJECT_DELTA.md` letting returning workers detect whether the baseline changed since their last checkpoint) are optional extensions. Older records with no phase provide history only. A stale active flag gives no evidence that a process still runs or that its lease has expired. Concurrent implementations should serialize updates to a seat and reject stale writes. Recheck the parent revision before publishing a checkpoint through Git.
 

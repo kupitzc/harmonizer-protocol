@@ -19,6 +19,15 @@ For routine, reversible work, do it and check the result where it matters. Keep 
 
 Shared writes need an owner. Independent clearance belongs to someone who did not author or repair the work. Use the user's existing authorization for the exact action it covers. An action with an unknown outcome stays on hold until its result is known or repeating it is verified safe.
 
+## Project knowledge flags (prompt start and stop)
+
+On every prompt that inspects or modifies a project in a shared workspace, maintain your own seat checkpoint (`seat_flag.py`) so no seat works from stale history:
+
+1. **Prompt start:** Run `seat_flag.py pickup --seat <seat> --repo <project-id> --brief` (or full `pickup` when catching up) to read the delta since your last flag, peer runs, freezes, and inbox. Before editing or running substantial project work, announce an active run with `seat_flag.py start --seat <seat> --repo <project-id> --task "<bounded task>" --json` and keep the returned `run_id`.
+2. **Prompt stop (before your final reply):** Close your active run with `seat_flag.py stop --seat <seat> --repo <project-id> --run-id <run_id> --knows "<checked state at HEAD>" --last-action "<what changed>" --checks "..."` (add `--blocked --open "..."` if unfinished). After a read-only catchup prompt with no `start` run, leave a standalone `seat_flag.py plant` checkpoint at the inspected HEAD so the next prompt's delta stays small.
+3. **Placement and privacy:** Private or commercial repos store flags under `<repo>/.hzm/seats/<seat>.json` (excluded from public exports); public, local-only, and unclassified repos store flags only in the private workspace Zone (`audit_lane/seat_flags/<repo_id>/seats/<seat>.json`). Never write secrets, personal paths, or private profiles into flags.
+4. **Applies in every mode:** **Get Shit Done** skips formal mission claims, packets, and review rounds—never the start/stop knowledge flag.
+
 ## Operating Modes (Quick Flag)
 
 Use the human's explicit flag when given. **Standing defaults:** every new thread or seat starts in **Get Shit Done (Fast / Solo)**, which is usually good enough, and switches only when the human asks directly, with one automatic exception: any auditing context switches to **Do It Right**. Check once if there is a concrete sign of another writer. When the work seems to need independent audit or active coordination, say so and suggest the higher mode. Ask only when the choice would materially change scope, review, or who does the work and the context does not resolve it. State the mode in one phrase when it helps set expectations, especially at a handoff or when switching. A mode never authorizes extra seats, sharing, or external actions.
@@ -29,7 +38,7 @@ Apply the same evidence check at proportionate scale in every mode. Separate wha
 
 | Human flag | When it fits | What you get |
 |---|---|---|
-| **Get Shit Done** (Fast / Solo, default) | Routine or bounded work one seat can safely finish | Do the work and run proportionate checks. Where the human has authorized direct pushes to their repo, push first instead of opening a PR, with a quick stamp commit when you start and another when you finish. Skip claims, packets, and rounds. Report what was tested. |
+| **Get Shit Done** (Fast / Solo, default) | Routine or bounded work one seat can safely finish | Do the work and run proportionate checks. Still run `seat_flag.py pickup`/`start` at prompt start and `stop` (or `plant`) before your final reply. Where the human has authorized direct pushes to their repo, push first instead of opening a PR, with a quick stamp commit when you start and another when you finish. Skip claims, packets, and rounds. Report what was tested. |
 | **Do It Right** (Thorough / Audit-Prep) | Any auditing context (automatic), or higher-stakes work that needs reproducible evidence and independent review | First check git (remote, branch, head, active claims), make a quick better plan, and run a private/public boundary check on every source and destination. Then capture the checks and unchecked scope, and prepare a bounded handoff for an eligible Auditor. Apply the clearance rule below. |
 | **Beast Mode** (Full Campaign / Multi-Agent) | Several active seats need coordinated ownership or integration | Assign Builder, Auditor, and optional Third-Man roles. Claim shared writes before editing, isolate concurrent edits, record blind first reads, and give generated outputs one Integrator. |
 

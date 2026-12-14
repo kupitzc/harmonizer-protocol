@@ -34,9 +34,11 @@ python -B tools/seat_flag.py pickup --repo manual --seat writer
 
 The first command after setup lists projects without a scan. Lookup caches file names across all registered private, commercial and public projects in `.cache/dir_index.json`, even when filtering results to one project. Add `--refresh` to rebuild. Local only and unclassified directories are excluded from discovery. Keep the registry, cache, private flags, recipes and command output private. The visibility label controls storage and discovery. Use operating system permissions to separate people who should have different access.
 
-## Own a piece of work
+## Own a piece of work (prompt start and stop)
 
-Give each worker a distinct ID. Check the actual files, the owner’s instructions and the revision. Start your own run and save the returned `flag.run_id`. Stop on any error. A reservation conflict returns exit code 4. Leave the file alone in that case.
+Run this checkpoint pair on **every prompt** that inspects or edits a project (including solo/fast turns):
+
+Give each worker a distinct ID. At prompt start, run `pickup --brief` (or full `pickup` on catchup), check the actual files, the owner’s instructions and the revision, then start your own run and save the returned `flag.run_id`. Stop on any error. A reservation conflict returns exit code 4. Leave the file alone in that case.
 
 ```sh
 python -B tools/seat_flag.py start --repo manual --seat writer --task "Verify the date in the brief" --json
@@ -44,7 +46,7 @@ python -B tools/matrix_freeze.py freeze --seat writer --scope FILE:manual/brief.
 python -B tools/matrix_freeze.py status
 ```
 
-Perform the authorized work, release only your complete reservation, then replace RUN_ID with the saved value. Record what you observed. Choose one ending.
+Perform the authorized work, release only your complete reservation, then replace RUN_ID with the saved value before your final reply. Record what you observed. Choose one ending (or use `seat_flag.py plant` after a read-only catchup prompt with no active run).
 
 ```sh
 python -B tools/matrix_freeze.py thaw --seat writer --scope FILE:manual/brief.md
