@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from itertools import pairwise
 from pathlib import Path, PureWindowsPath
@@ -315,16 +316,117 @@ def refresh(root: Path, project: str) -> dict:
                      expected_source=data["project_path"])
 
 
+def _git(mirror, *args, data=None, index=None):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    result = subprocess.run(["git", "-C", str(mirror), *args], check=False, input=data or b"",
+                            capture_output=True, env=env, timeout=60)
+    if result.returncode:
+        raise ValueError(f"Guide publication failed during git {args[0]}: "
+                         + result.stderr.decode("utf-8", "replace").strip()[:500])
+    return result.stdout.decode("utf-8").strip()
+
+
+def _snapshot_commit(mirror, project, base, docs):
+    """Build from the remote tree in a separate index. Local commits and staging stay out."""
+    folder = f"projects/{project}"
+    manifest = _manifest(project, _hashes(docs))
+    entries = {f"{role}.md": docs[role] for role in ROLES}
+    entries["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    with tempfile.TemporaryDirectory() as temporary:
+        index = Path(temporary) / "index"
+        _git(mirror, "read-tree", base, index=index)
+        for name, contents in entries.items():
+            oid = _git(mirror, "hash-object", "-w", "--stdin", data=contents)
+            _git(mirror, "update-index", "--add", "--cacheinfo", "100644", oid,
+                 f"{folder}/{name}", index=index)
+        tree = _git(mirror, "write-tree", index=index)
+    if tree == _git(mirror, "rev-parse", base + "^{tree}"):
+        return base
+    changed = set(_git(mirror, "diff-tree", "--no-commit-id", "-r", "--name-only",
+                       base, tree).splitlines())
+    if not changed <= {f"{folder}/{name}" for name in entries}:
+        raise ValueError("Unexpected paths in the proposed guide snapshot.")
+    return _git(mirror, "commit-tree", tree, "-p", base, "-m", f"Refresh {project} guides")
+
+
+def publish(root: Path, project: str, github: str, *, if_changed: bool = False) -> dict:
+    """Publish one registered pair to an explicitly named private GitHub repository."""
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", github):
+        raise ValueError("Name the private GitHub repository as OWNER/REPO.")
+    binding = _binding_path(root, project)
+    with file_lock(_guard(binding.with_suffix(".lock"))):
+        data = _binding(binding, project)
+        mirror = _guard(Path(data["mirror"]))
+        source, paths = _locations(root, project, mirror, data["sources"])
+        if source != Path(data["project_path"]):
+            raise ValueError("Project location changed. Register the guides again.")
+        lock = _guard(_git_dir(mirror) / "hzm-project-guides" / "publisher.lock")
+        with file_lock(lock):
+            docs = _source_docs(paths)
+            digests = _hashes(docs)
+            receipt = _guard(binding.with_suffix(".publication.json"))
+            if if_changed and receipt.is_file():
+                prior = _json(receipt)
+                if (prior.get("github") == github and prior.get("sha256") == digests
+                        and 0 <= time.time() - prior.get("checked_at", 0) < 3600
+                        and _mirror_docs(mirror, project) == docs):
+                    return {**prior, "changed": False, "cached": True}
+            url = f"https://github.com/{github}.git"
+            for flags in ([], ["--push"]):
+                actual = _git(mirror, "remote", "get-url", *flags, "--all", "origin")
+                if actual.removesuffix(".git").casefold() != url[:-4].casefold():
+                    raise ValueError("Mirror origin differs from the named GitHub destination.")
+            check = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{github}"],
+                                   check=False, capture_output=True, timeout=45, stdin=subprocess.DEVNULL)
+            if check.returncode:
+                raise ValueError("Cannot verify GitHub repository visibility.")
+            repo = json.loads(check.stdout)
+            if repo["private"] is not True or repo["full_name"].casefold() != github.casefold():
+                raise ValueError("Only the named private GitHub repository can receive these guides.")
+            branch = repo["default_branch"]
+            ref = f"refs/heads/{branch}"
+            tracking = f"{ref}:refs/remotes/origin/{branch}"
+            _git(mirror, "check-ref-format", ref)
+            _git(mirror, "fetch", "--no-tags", url, tracking)
+            base = _git(mirror, "rev-parse", "FETCH_HEAD")
+            revision = _snapshot_commit(mirror, project, base, docs)
+            if revision != base:
+                _git(mirror, "push", "--no-follow-tags", "--recurse-submodules=no",
+                     url, f"{revision}:{ref}")
+                _git(mirror, "fetch", "--no-tags", url, tracking)
+            remote = _git(mirror, "ls-remote", "--exit-code", url, ref).split()
+            if not remote or remote[0] != revision:
+                raise ValueError("Remote head changed during verification. Retry the sync.")
+            # Update clean, fast-forwardable worktrees. Never absorb the operator's edits.
+            if (_git(mirror, "rev-parse", "--abbrev-ref", "HEAD") == branch
+                    and not _git(mirror, "status", "--porcelain")
+                    and _git(mirror, "merge-base", "HEAD", revision) == _git(mirror, "rev-parse", "HEAD")):
+                _git(mirror, "merge", "--ff-only", revision)
+            with file_lock(_guard(_git_dir(mirror) / "hzm-project-guides" / f"{project}.lock")):
+                _publish(mirror, project, docs)
+            result = {"project_id": project, "github": github, "revision": revision,
+                      "changed": revision != base, "sha256": digests, "checked_at": int(time.time())}
+            atomic_write_json(receipt, result)
+            return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("sync", "refresh", "read"):
+    for command in ("sync", "refresh", "read", "publish"):
         p = sub.add_parser(command)
         p.add_argument("--project", required=True, help="Exact registered project ID")
         if command != "read":
             p.add_argument("--root", required=True, type=Path, help="Cockpit containing projects.json")
-        if command != "refresh":
+        if command in ("sync", "read"):
             p.add_argument("--mirror", required=True, type=Path, help="Private mirror checkout")
+        if command == "publish":
+            p.add_argument("--github", required=True, help="Exact private GitHub OWNER/REPO")
+            p.add_argument("--if-changed", action="store_true",
+                           help="Skip network when verified hashes match; recheck GitHub hourly")
         if command == "sync":
             p.add_argument("--description", required=True, help="Project-relative UTF-8 document")
             p.add_argument("--usage", required=True, help="Project-relative UTF-8 document")
@@ -335,9 +437,11 @@ def main(argv: list[str] | None = None) -> int:
             result = read_mirror(args.mirror, args.project)
         elif args.command == "sync":
             result = sync(args.root, args.project, args.description, args.usage, args.mirror)
+        elif args.command == "publish":
+            result = publish(args.root, args.project, args.github, if_changed=args.if_changed)
         else:
             result = refresh(args.root, args.project)
-    except (OSError, ValueError, TypeError, RecursionError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.TimeoutExpired) as exc:
         print(f"Project guide unavailable: {exc}", file=sys.stderr)
         return 2
     print(result["text"] if args.command == "read" and not args.json else json.dumps(result))

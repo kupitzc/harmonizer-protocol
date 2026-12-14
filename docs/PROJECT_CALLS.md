@@ -27,6 +27,14 @@ hzm guide refresh --root COCKPIT --project demo-project
 
 Set `projects/** -text` in the mirror's `.gitattributes` before adding files, so Git preserves the source bytes on every platform. Commit and push the generated project directory to the private remote. After edits, run `refresh`, inspect the diff, commit and push. Each call records both document hashes in `project_guide_sha256`.
 
+To keep an enrolled pair in sync automatically, schedule the following command on the source machine under the account that has Git and GitHub CLI access. It reads local edits, including saved edits awaiting a source commit. Enroll only files intended for the readers of the private mirror.
+
+```sh
+hzm guide publish --if-changed --root COCKPIT --project demo-project --github OWNER/PRIVATE-REPO
+```
+
+The publisher verifies the destination's GitHub identity and private visibility before sending content. It builds a commit from the remote branch, including only the two guides and their manifest. Concurrent remote updates cause a retry on the next invocation. Successful verification is recorded in the cockpit's local `.hzm/project_guides/` directory. Unchanged files use that receipt for up to one hour. Omit `--if-changed` for an immediate remote check.
+
 A collaborator with read access can clone or pull the mirror and read either Markdown file with plain Git. The manifest pins the exact bytes. From the mirror checkout, these commands work without the original project or the operator's cockpit registry.
 
 ```sh

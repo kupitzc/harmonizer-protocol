@@ -48,6 +48,40 @@ class ProjectGuideTests(unittest.TestCase):
     def read(self):
         return guide.load_project_guide(self.workspace, "sample")
 
+    def test_publication_builds_only_the_selected_blobs_from_remote_base(self):
+        git(self.mirror, "config", "user.name", "Guide Test")
+        git(self.mirror, "config", "user.email", "guide@example.invalid")
+        git(self.mirror, "commit", "--allow-empty", "-m", "Start mirror")
+        base = guide._git(self.mirror, "rev-parse", "HEAD")
+        (self.mirror / "unrelated.txt").write_text("Private working note", encoding="utf-8")
+        git(self.mirror, "add", "unrelated.txt")
+        docs = {"description": b"Read me\r\n", "usage": b"Use me\n"}
+        commit = guide._snapshot_commit(self.mirror, "sample", base, docs)
+        self.assertEqual(guide._git(self.mirror, "rev-parse", f"{commit}^"), base)
+        paths = guide._git(self.mirror, "ls-tree", "-r", "--name-only", commit).splitlines()
+        self.assertEqual(paths, [f"projects/sample/{n}" for n in
+                                 ("description.md", "manifest.json", "usage.md")])
+        self.assertEqual(guide._snapshot_commit(self.mirror, "sample", commit, docs), commit)
+        self.assertEqual(guide._git(self.mirror, "diff", "--cached", "--name-only"), "unrelated.txt")
+        self.assertEqual(guide._git(self.mirror, "rev-parse", "HEAD"), base)
+
+    def test_publish_refuses_wrong_origin_and_public_destination(self):
+        self.sync()
+        git(self.mirror, "remote", "add", "origin", "https://github.com/example/guides.git")
+        with self.assertRaisesRegex(ValueError, "origin differs"):
+            guide.publish(self.workspace, "sample", "example/other")
+        run = subprocess.run
+
+        def public_repo(argv, **kwargs):
+            if argv[0] == "gh":
+                return subprocess.CompletedProcess(argv, 0, b'{"private":false,"full_name":"example/guides"}')
+            if "push" in argv or "fetch" in argv:
+                self.fail("Contacted Git remote after visibility was denied")
+            return run(argv, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=public_repo), self.assertRaisesRegex(ValueError, "private"):
+            guide.publish(self.workspace, "sample", "example/guides")
+
     def test_git_only_read_and_machine_local_association(self):
         self.assertIsNone(self.read())
         result = self.sync()
