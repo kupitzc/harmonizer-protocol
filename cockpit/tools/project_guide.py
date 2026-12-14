@@ -33,6 +33,7 @@ from hzm_paths import (
 from where import is_local_only, load_manifest
 
 ROLES = ("description", "usage")
+HIDDEN_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 MANIFEST = "harmonizer.project_guide.v1"
 BINDING = "harmonizer.project_guide.binding.v1"
 MAX_DOC_BYTES = 128 * 1024
@@ -237,7 +238,8 @@ def _git_dir(mirror: Path) -> Path:
         raise ValueError("Select the root of an existing private Git checkout.")
     env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
     result = subprocess.run(["git", "-C", str(mirror), "rev-parse", "--show-toplevel",
-                             "--absolute-git-dir"], capture_output=True, env=env, check=False)
+                             "--absolute-git-dir"], capture_output=True, env=env, check=False,
+                            creationflags=HIDDEN_CONSOLE)
     lines = os.fsdecode(result.stdout).splitlines()
     if result.returncode or len(lines) != 2 or _guard(Path(lines[0])) != mirror:
         raise ValueError("Select the root of an existing private Git checkout.")
@@ -322,7 +324,7 @@ def _git(mirror, *args, data=None, index=None):
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
     result = subprocess.run(["git", "-C", str(mirror), *args], check=False, input=data or b"",
-                            capture_output=True, env=env, timeout=60)
+                            capture_output=True, env=env, timeout=60, creationflags=HIDDEN_CONSOLE)
     if result.returncode:
         raise ValueError(f"Guide publication failed during git {args[0]}: "
                          + result.stderr.decode("utf-8", "replace").strip()[:500])
@@ -380,7 +382,8 @@ def publish(root: Path, project: str, github: str, *, if_changed: bool = False) 
                 if actual.removesuffix(".git").casefold() != url[:-4].casefold():
                     raise ValueError("Mirror origin differs from the named GitHub destination.")
             check = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{github}"],
-                                   check=False, capture_output=True, timeout=45, stdin=subprocess.DEVNULL)
+                                   check=False, capture_output=True, timeout=45, stdin=subprocess.DEVNULL,
+                                   creationflags=HIDDEN_CONSOLE)
             if check.returncode:
                 raise ValueError("Cannot verify GitHub repository visibility.")
             repo = json.loads(check.stdout)

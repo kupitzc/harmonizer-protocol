@@ -44,3 +44,9 @@ hzm guide read --mirror . --project demo-project --json
 ```
 
 An API without filesystem tools needs the text in its input. HZM reads the registered guide on the caller's host and sends the description and usage in the request. Giving the model a private GitHub URL alone cannot supply those bytes.
+
+### Portable guide verification
+
+A Git reader can fetch `projects/<project>/manifest.json`, `description.md` and `usage.md` at one immutable commit using its own read access. The manifest contains exactly `schema` (`harmonizer.project_guide.v1`), `project_id` and `sha256` with the two lowercase SHA-256 values keyed by `description` and `usage`. Hash the original file bytes, including any BOM or final newline, and check the expected project ID. Get the expected revision from the handoff's trusted sender or release record.
+
+The [True Digital Commons guide verifier](https://github.com/kupitzc/true-digital-commons/tree/main/bridges/project_guide) demonstrates this comparison offline with synthetic documents and a standard TDC receipt. Verification establishes byte identity. Permission to send a guide to another provider and evidence that a reader understood it are separate decisions.

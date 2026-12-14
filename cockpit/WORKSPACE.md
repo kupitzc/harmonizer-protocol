@@ -87,3 +87,9 @@ Substitute a trusted recipe file. The demo contains a working example. A success
 The free Harmonizer Protocol distribution supplies the separate `hzm` command. From a trusted installation, a human can run `hzm check identity.json --seat writer --seat reviewer --skip-disk --json` on a local HZM identity declaration. Zero means the requested static checks passed. A failed or incomplete check calls for inspecting the stated gap. Follow the upstream instructions for disk checks. A registered seat has no automatic access to a person's records.
 
 The simple project list, personal notebook, mission contract and Knowledge Mapper draft have their own formats. Do not relabel them as HZM documents. Use the upstream schemas for identity and profile validation. The flag and coordinate adapters implement local coordination conventions. They are separate from open checker results.
+
+## Publishing a reusable workspace
+
+Publish the tools, contracts and synthetic examples from a clean export. Give each adopter an empty personal workspace. Keep each operator's voice samples, inferred preferences, private source corpus, current project guides, messages and run history in the access domain chosen by that operator. A published paper can be cited through its public edition.
+
+Review every branch and tag in the repository selected for release, including deleted files in its history. The source checkout includes `tools/check_public_history.py`; run it against a complete mirror of the proposed public repository. It checks known runtime directory names. Review ordinary files, commit messages, archives and release assets separately for copied material. A successful package build checks the package inventory only.
