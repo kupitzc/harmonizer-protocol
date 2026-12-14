@@ -45,9 +45,16 @@ The source revision and task below are synthetic. The revision identifies the wo
   "touched_coords": ["R2·T1"],
   "open_threads": ["Check the mobile view."],
   "left_untouched": ["archive/"],
-  "verified_checks": ["Internal link check passed."]
+  "verified_checks": ["Internal link check passed."],
+  "next": {
+    "step": "Check the overview on a narrow screen.",
+    "depth": ["Open the staged index at 375 px width.", "Done when every topic link is reachable."],
+    "breadth": ["R2·T1", "site/index.html"]
+  }
 }
 ```
+
+The optional `next` field names the forward node. `step` is the single next action, readable alone. `depth` orders how to carry it out: what to open or run and when it is done. `breadth` lists what the step touches, such as coordinates, paths, workers or projects. A pickup can show each peer's step alone and expand depth and breadth only where a peer's step or breadth shares a term, path or coordinate with the reader's current task. Omitting `next` on a later checkpoint carries the previous node forward; an implementation may let a worker clear it explicitly.
 
 ## 4. Pickup, start and stop (every project-touching prompt)
 

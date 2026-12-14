@@ -251,6 +251,18 @@ def _read_flag(path: Path, repo_id: str) -> dict:
         items = data.get(key, [])
         if not isinstance(items, list) or any(not isinstance(i, str) for i in items):
             raise ValueError(f"Invalid {key} in {path.name}")
+    nxt = data.get("next")
+    if nxt is not None and (
+        not isinstance(nxt, dict)
+        or set(nxt) - {"step", "depth", "breadth"}
+        or not isinstance(nxt.get("step"), str)
+        or not nxt["step"].strip()
+        or any(
+            not isinstance(nxt.get(k, []), list) or any(not isinstance(i, str) for i in nxt.get(k, []))
+            for k in ("depth", "breadth")
+        )
+    ):
+        raise ValueError(f"Invalid next in {path.name}")
     if data.get("phase") == "active" and not (data.get("run_id") and data.get("started_utc")):
         raise ValueError(f"Incomplete active run in {path.name}")
     if data.get("phase") not in (None, "active", "stopped", "blocked"):
@@ -375,9 +387,13 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
         ):
             if getattr(args, attr) is None:
                 record[field] = previous.get(field, [])
+    nxt = _next_node(args, previous)
+    if nxt:
+        record["next"] = nxt
     _check_safe_text(
-        [str(v) for v in record.values() if not isinstance(v, list)]
+        [str(v) for v in record.values() if not isinstance(v, (list, dict))]
         + [i for v in record.values() if isinstance(v, list) for i in v]
+        + ([nxt["step"], *nxt.get("depth", []), *nxt.get("breadth", [])] if nxt else [])
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     _store(target, record, previous)
@@ -423,6 +439,81 @@ def _find_run(state_dir: Path, repo_id: str, seat: str, run_id: str) -> tuple[st
         if flag.get("phase") == "active" and flag.get("run_id") == run_id:
             return name, path, flag
     raise ValueError("No matching active run. Check pickup before closing a seat.")
+
+
+def _next_node(args: argparse.Namespace, previous: dict) -> dict | None:
+    """Forward node: one step, its ordered depth and the breadth it touches.
+
+    `--next` sets the step. `--next ""` clears the node. Omitting all three
+    options carries the previous node forward, as with open threads.
+    """
+    step = getattr(args, "next", None)
+    depth = getattr(args, "next_depth", None)
+    breadth = getattr(args, "next_breadth", None)
+    if step is None and depth is None and breadth is None:
+        old = previous.get("next")
+        return dict(old) if isinstance(old, dict) else None
+    if step is not None and not step.strip():
+        if depth or breadth:
+            raise ValueError("Give --next a step before adding depth or breadth")
+        return None
+    old = previous.get("next") if isinstance(previous.get("next"), dict) else {}
+    step = (step or old.get("step") or "").strip()
+    if not step:
+        raise ValueError("Give --next a step before adding depth or breadth")
+    node = {"step": step}
+    depth = [d.strip() for d in (depth if depth is not None else old.get("depth", [])) if d.strip()]
+    breadth = [b.strip() for b in (breadth if breadth is not None else old.get("breadth", [])) if b.strip()]
+    if depth:
+        node["depth"] = depth
+    if breadth:
+        node["breadth"] = breadth
+    return node
+
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_./·:-]+")
+_STOP = frozenset(
+    ["this", "that", "with", "from", "into", "then", "than", "they", "them", "have", "been", "were", "will", "what", "when", "which", "while", "your", "their", "there", "here", "about", "after", "before", "check", "review", "update", "open", "next", "step", "work"]
+)
+
+
+def _tokens(text: str) -> set[str]:
+    out = set()
+    for raw in _TOKEN_RE.findall(text.lower()):
+        tok = raw.strip(".:-/")
+        # Matrix coordinates (r39, r34·t3) are short but specific.
+        if (len(tok) >= 4 and tok not in _STOP) or re.fullmatch(r"r\d+(?:[·.]t\d+)?", tok):
+            out.add(tok)
+            # Paths also match by file name: tools/seat_flag.py ~ seat_flag.py.
+            if "/" in tok:
+                out.add(tok.rsplit("/", 1)[-1])
+    return out
+
+
+def _next_relevance(flag: dict, task: str, coords: list[str]) -> list[str]:
+    """Return the terms tying a peer's forward node to the current task (empty if unrelated)."""
+    nxt = flag.get("next")
+    if not isinstance(nxt, dict):
+        return []
+    hits: list[str] = []
+    scopes = list(nxt.get("breadth", [])) + list(flag.get("touched_coords") or [])
+    if coords:
+        hits += [sc for sc in scopes if re.match(r"^(R\d|NEW:|SINGLETON:)", sc, re.IGNORECASE)
+                 and _coord_overlaps(sc, coords) and not sc.upper().startswith("SINGLETON:")]
+    if task:
+        mine = _tokens(task)
+        theirs = _tokens(" ".join([nxt.get("step", ""), *nxt.get("breadth", [])]))
+        hits += sorted(mine & theirs)
+    return list(dict.fromkeys(hits))
+
+
+def _layer_next(flag: dict, level: str) -> dict | None:
+    nxt = flag.get("next")
+    if not isinstance(nxt, dict):
+        return None
+    if level == "step":
+        return {"step": nxt["step"], "more": bool(nxt.get("depth") or nxt.get("breadth"))}
+    return dict(nxt)
 
 
 def _delta_sha256(delta_path: Path) -> str | None:
@@ -616,6 +707,8 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
         freezes = all_freezes
     omitted_freezes = len(all_freezes) - len(freezes)
 
+    task = (getattr(args, "task", None) or "").strip()
+    relevance = {k: _next_relevance(v, task, filter_coords) for k, v in flags.items()}
     others = flags
     if filter_coords:
         others = {
@@ -623,6 +716,7 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
             for k, v in others.items()
             if any(_coord_overlaps(sc, filter_coords) for sc in (v.get("touched_coords") or []))
             or (not args.brief and v.get("phase") in {"active", "blocked"})
+            or relevance.get(k)
         }
     if args.brief:
         others = {
@@ -630,10 +724,24 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
                 key: v.get(key)
                 for key in ("phase", "last_action", "updated_utc", "open_threads", "touched_coords")
             }
+            | {"next": v.get("next")}
             for k, v in others.items()
             if v.get("phase") in {"active", "blocked"}
             or (filter_coords and any(_coord_overlaps(sc, filter_coords) for sc in (v.get("touched_coords") or [])))
+            or relevance.get(k)
         }
+    # Hierarchical expansion of each peer's forward node: brief pickup shows the
+    # step alone unless the node matches this task; full pickup without a task
+    # shows every node. A matched node carries the terms that tied it to the task.
+    for k in list(others):
+        v = others[k] = dict(others[k])
+        if not v.get("next"):
+            v.pop("next", None)
+            continue
+        expand = bool(relevance.get(k)) or (not args.brief and not task)
+        v["next"] = _layer_next(v, "full" if expand else "step")
+        if relevance.get(k):
+            v["next_matches"] = relevance[k]
 
     # Relational delta sizing:
     # - Returning seat whose flag already matches delta_sha256 skips re-inlining the full delta
@@ -681,6 +789,7 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
         "active_matrix_freezes": freezes,
         "omitted_freezes": omitted_freezes,
         "filter_coords": filter_coords,
+        "task": task or None,
         "campaign": camp,
         "omitted_campaign": omitted_campaign,
         "inbox": inbox_summary,
@@ -735,6 +844,19 @@ def cmd_status(args: argparse.Namespace, root: Path) -> int:
     return _emit({"status": "PASS", "action": "status", "repos": summary}, args.json, 0)
 
 
+def _print_next(nxt: dict | None, label: str, matches: list[str] | None = None) -> None:
+    if not isinstance(nxt, dict) or not nxt.get("step"):
+        return
+    tag = f"  [matches task: {', '.join(matches)}]" if matches else ""
+    more = "  (+ depth/breadth: add --task to expand)" if nxt.get("more") else ""
+    print(f"{label}: {nxt['step']}{tag}{more}")
+    pad = " " * (len(label) - len(label.lstrip()) + 2)
+    if nxt.get("depth"):
+        print(f"{pad}depth: " + " -> ".join(nxt["depth"]))
+    if nxt.get("breadth"):
+        print(f"{pad}breadth: " + ", ".join(nxt["breadth"]))
+
+
 def _emit(payload: dict, as_json: bool, code: int) -> int:
     if as_json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -769,6 +891,7 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                 )
             if mine.get("open_threads"):
                 print("Open: " + ", ".join(mine["open_threads"]))
+            _print_next(mine.get("next"), "Next")
             print(
                 f"Your last flag ({mine.get('updated_utc')} @ {mine.get('repo_head')}): {mine.get('knows_up_to')}"
             )
@@ -791,6 +914,7 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                 )
                 if f.get("open_threads"):
                     print(f"      open: {'; '.join(f['open_threads'])}")
+                _print_next(f.get("next"), "      next", f.get("next_matches"))
                 if f.get("left_untouched"):
                     print(f"      untouched: {', '.join(f['left_untouched'])}")
         omissions = []
@@ -917,6 +1041,9 @@ def build_parser() -> argparse.ArgumentParser:
         pp.add_argument("--coords", nargs="*", help="Affected Matrix coordinates")
         pp.add_argument("--open", nargs="*", help="Remaining work. Pass without values to clear.")
         pp.add_argument("--untouched", nargs="*", help="Out-of-scope paths")
+        pp.add_argument("--next", help='Forward node: the one next step. Pass "" to clear.')
+        pp.add_argument("--next-depth", nargs="*", help="Ordered drill-down for that step: open, run, done-when")
+        pp.add_argument("--next-breadth", nargs="*", help="What the step touches: coords, paths, seats, repos")
         pp.add_argument("--head", help="Explicit commit hash")
         pp.add_argument("--branch", help="Explicit branch name")
         pp.add_argument("--as-of", help="Explicit UTC timestamp")
@@ -930,6 +1057,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--coord",
         nargs="+",
         help="Scope pickup to matching Matrix coordinates (always keeps SINGLETON:* freezes)",
+    )
+    pk.add_argument(
+        "--task",
+        help="Current task. Expands peers' forward nodes that share its terms, paths or coordinates",
     )
     pk.add_argument(
         "--commit-limit",

@@ -411,6 +411,102 @@ def test_relational_coord_scoping_and_brief_commit_cap(tmp_path):
     assert pk["omitted_freezes"] == 1
 
 
+def test_forward_node_layers_and_carry_forward(tmp_path, monkeypatch):
+    repo = _workspace(tmp_path)
+    common = ["--repo", "sample"]
+    monkeypatch.setenv("HZM_SEAT", "writer")
+    _, started = _run(tmp_path, ["start", *common, "--task", "Draft row"])
+    run = started["flag"]["run_id"]
+    code, stopped = _run(
+        tmp_path,
+        [
+            "stop", *common, "--run-id", run, "--knows", "Drafted R39",
+            "--next", "Independent read of R39 before staging",
+            "--next-depth", "open posts/revealed_or_built.md", "run the check script", "done when a vote is recorded",
+            "--next-breadth", "R39", "NEW:revealed-or-built", "tools/seat_flag.py",
+        ],
+    )
+    assert code == 0
+    node = stopped["flag"]["next"]
+    assert node["step"].startswith("Independent read")
+    assert node["depth"][-1] == "done when a vote is recorded"
+    assert "R39" in node["breadth"]
+
+    # A new run carries the forward node until the seat replaces or clears it.
+    _, again = _run(tmp_path, ["start", *common, "--task", "Second pass"])
+    assert again["flag"]["next"] == node
+    code, cleared = _run(
+        tmp_path, ["stop", *common, "--run-id", again["flag"]["run_id"], "--knows", "Done", "--next", ""]
+    )
+    assert code == 0 and "next" not in cleared["flag"]
+    # Depth without a step is refused and leaves the record untouched.
+    before = (repo / ".hzm/seats/writer.json").read_bytes()
+    code, _ = _run(tmp_path, ["plant", *common, "--knows", "x", "--next-depth", "orphan"])
+    assert code == 1 and (repo / ".hzm/seats/writer.json").read_bytes() == before
+
+
+def test_pickup_expands_only_task_relevant_forward_nodes(tmp_path, monkeypatch):
+    _workspace(tmp_path)
+    common = ["--repo", "sample"]
+    for seat, step, depth, breadth in (
+        ("writer", "Independent read of R39 before staging", ["open the T1 draft"], ["R39", "tools/seat_flag.py"]),
+        ("builder", "Rebuild the lattice benchmark", ["run make bench"], ["R34·T3", "bench/lattice.py"]),
+    ):
+        _run(
+            tmp_path,
+            ["plant", "--seat", seat, *common, "--knows", "checkpoint", "--next", step,
+             "--next-depth", *depth, "--next-breadth", *breadth],
+        )
+    # Brief pickup with no task: stopped peers stay hidden.
+    _, brief = _run(tmp_path, ["pickup", "--seat", "reader", *common, "--brief"])
+    assert brief["other_seat_flags"] == {}
+
+    # A related task surfaces and expands the matching node only.
+    _, scoped = _run(
+        tmp_path, ["pickup", "--seat", "reader", *common, "--brief", "--task", "Audit seat_flag.py handoff for R39"]
+    )
+    peers = scoped["other_seat_flags"]
+    assert set(peers) == {"writer"}
+    assert peers["writer"]["next"]["depth"] == ["open the T1 draft"]
+    assert "seat_flag.py" in peers["writer"]["next_matches"]
+
+    # Coordinates match the node's breadth.
+    _, by_coord = _run(tmp_path, ["pickup", "--seat", "reader", *common, "--brief", "--coord", "R34"])
+    assert set(by_coord["other_seat_flags"]) == {"builder"}
+    assert by_coord["other_seat_flags"]["builder"]["next_matches"] == ["R34·T3"]
+
+    # Full pickup with an unrelated task keeps every peer but shows steps only.
+    _, full = _run(tmp_path, ["pickup", "--seat", "reader", *common, "--task", "Fix the homepage totals"])
+    for flag in full["other_seat_flags"].values():
+        assert set(flag["next"]) == {"step", "more"} and flag["next"]["more"] is True
+
+    # Full pickup without a task shows every node in full.
+    _, everything = _run(tmp_path, ["pickup", "--seat", "reader", *common])
+    assert everything["other_seat_flags"]["builder"]["next"]["breadth"] == ["R34·T3", "bench/lattice.py"]
+
+    # Text output prints the layers.
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        sf.main(["--root", str(tmp_path), "pickup", "--seat", "reader", *common, "--brief",
+                 "--task", "R39 staging"])
+    text = buf.getvalue()
+    assert "next: Independent read of R39 before staging  [matches task: r39" in text
+    assert "depth: open the T1 draft" in text
+
+
+def test_invalid_next_record_is_rejected(tmp_path):
+    repo = _workspace(tmp_path)
+    seats = repo / ".hzm" / "seats"
+    seats.mkdir(parents=True)
+    (seats / "odd.json").write_text(
+        json.dumps({"schema_version": sf.FLAG_SCHEMA, "seat": "odd", "repo_id": "sample",
+                    "next": {"step": "x", "depth": "not-a-list"}}),
+        encoding="utf-8",
+    )
+    code, _ = _run(tmp_path, ["pickup", "--seat", "reader", "--repo", "sample"])
+    assert code == 1
+
+
 def test_parallel_threads_of_one_seat_get_versioned_names(tmp_path, monkeypatch):
     repo = _workspace(tmp_path)
     monkeypatch.setenv("HZM_SEAT", "claude")
