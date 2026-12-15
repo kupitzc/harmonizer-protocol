@@ -15,6 +15,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -22,7 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-INDEX_VERSION = 4
+INDEX_VERSION = 5
+SHARD_SAFE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 CACHE_TTL_SECONDS = 24 * 60 * 60
 DEFAULT_FIND_LIMIT = 50
 DEFAULT_TREE_DEPTH = 2
@@ -123,6 +125,46 @@ def index_file_path(root: Path) -> Path:
     return cache
 
 
+def shard_dir_path(root: Path) -> Path:
+    sdir = root / ".cache" / "dir_index"
+    if sdir.resolve() != sdir:
+        raise ValueError("Refusing a redirected index shard directory")
+    return sdir
+
+
+def shard_file_name(project_id: str) -> str:
+    safe = SHARD_SAFE_RE.sub("_", project_id).strip("._") or "project"
+    digest = hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:8]
+    return f"{safe[:48]}_{digest}.json"
+
+
+def shard_file_path(root: Path, project_id: str) -> Path:
+    sdir = shard_dir_path(root)
+    spath = sdir / shard_file_name(project_id)
+    if spath.resolve() != spath or spath.resolve().parent != sdir:
+        raise ValueError(f"Refusing redirected shard path for {project_id!r}")
+    return spath
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, delete=False, encoding="utf-8"
+        ) as stream:
+            tmp_name = stream.name
+            json.dump(payload, stream, separators=(",", ":"))
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def _project_workspace_rel(root: Path, raw_path: str) -> str:
     p = Path(raw_path)
     if not p.is_absolute():
@@ -173,6 +215,85 @@ def _scan_subtree(start_dir: str, base_len: int, blocked: frozenset[str]) -> lis
     return files
 
 
+def _scan_project_entry(
+    root: Path,
+    proj: dict[str, Any],
+    blocked: frozenset[str],
+    executor: concurrent.futures.ThreadPoolExecutor,
+) -> tuple[dict[str, Any], list[concurrent.futures.Future[list[str]]]]:
+    pid = str(proj["id"])
+    raw_path = str(proj["path"])
+    base = Path(os.path.abspath(root / raw_path))
+    if base.resolve() != base:
+        raise ValueError(f"Register the physical project path for {pid!r}.")
+    files: list[str] = []
+    entry: dict[str, Any] = {
+        "id": pid,
+        "visibility": str(proj.get("visibility", "unclassified")).strip().lower(),
+        "path": _project_workspace_rel(root, raw_path),
+        "files": files,
+    }
+    futs: list[concurrent.futures.Future[list[str]]] = []
+    if not base.is_dir():
+        return entry, futs
+    base_str = str(base)
+    base_len = len(base_str) + 1
+    try:
+        with os.scandir(base_str) as it:
+            for item in it:
+                if os.path.normcase(item.path) in blocked:
+                    continue
+                name_low = item.name.lower()
+                if item.is_dir(follow_symlinks=False):
+                    if name_low in SKIP_DIR_NAMES or _should_skip_rel(name_low):
+                        continue
+                    futs.append(executor.submit(_scan_subtree, item.path, base_len, blocked))
+                elif item.is_file(follow_symlinks=False):
+                    files.append(item.name)
+    except OSError:
+        pass
+    return entry, futs
+
+
+def build_project_shard(
+    root: Path,
+    project_id: str,
+    *,
+    manifest: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Scan and persist ONLY a single project's shard without touching sibling projects."""
+    root = root.resolve()
+    manifest = manifest if manifest is not None else load_manifest(root)
+    digest = _manifest_digest(manifest)
+    blocked = _blocked_paths(root, manifest)
+    proj = next((p for p in manifest if str(p.get("id")) == project_id), None)
+    if proj is None or is_local_only(proj) or _excluded(root / proj["path"], blocked):
+        return None
+
+    max_workers = min(8, max(2, (os.cpu_count() or 4)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        entry, futs = _scan_project_entry(root, proj, blocked, executor)
+        for fut in futs:
+            entry["files"].extend(fut.result())
+    entry["files"].sort(key=str.lower)
+
+    now = time.time()
+    if _manifest_digest(load_manifest(root)) != digest:
+        raise ValueError("Registry changed during indexing. Rerun the lookup.")
+
+    shard_payload: dict[str, Any] = {
+        "version": INDEX_VERSION,
+        "registry_digest": digest,
+        "built_at": now,
+        "id": entry["id"],
+        "visibility": entry["visibility"],
+        "path": entry["path"],
+        "files": entry["files"],
+    }
+    _write_json_atomic(shard_file_path(root, entry["id"]), shard_payload)
+    return entry
+
+
 def build_index(root: Path) -> dict[str, Any]:
     t0 = time.perf_counter()
     root = root.resolve()
@@ -180,80 +301,133 @@ def build_index(root: Path) -> dict[str, Any]:
 
     # Privacy guardrail: exclude local-only projects before any filesystem touch.
     blocked = _blocked_paths(root, manifest)
-    allowed_projects = [p for p in manifest if not is_local_only(p)
-                        and not _excluded(root / p["path"], blocked)]
+    allowed_projects = [
+        p for p in manifest if not is_local_only(p) and not _excluded(root / p["path"], blocked)
+    ]
     skipped_local_only = len(manifest) - len(allowed_projects)
 
     project_entries: list[dict[str, Any]] = []
-    files_by_id: dict[str, list[str]] = {}
-    tasks: list[tuple[str, concurrent.futures.Future[list[str]]]] = []
+    tasks: list[tuple[dict[str, Any], list[concurrent.futures.Future[list[str]]]]] = []
 
     max_workers = min(12, max(4, (os.cpu_count() or 4)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         for proj in allowed_projects:
-            pid = str(proj["id"])
-            raw_path = str(proj["path"])
-            base = Path(os.path.abspath(root / raw_path))
-            if base.resolve() != base:
-                raise ValueError(f"Register the physical project path for {pid!r}.")
-            files_by_id[pid] = []
-            project_entries.append({
-                "id": pid,
-                "visibility": str(proj.get("visibility", "unclassified")).strip().lower(),
-                "path": _project_workspace_rel(root, raw_path),
-                "files": files_by_id[pid],
-            })
-            if not base.is_dir():
-                continue
-            base_str = str(base)
-            base_len = len(base_str) + 1
-            try:
-                with os.scandir(base_str) as it:
-                    for entry in it:
-                        if os.path.normcase(entry.path) in blocked:
-                            continue
-                        name_low = entry.name.lower()
-                        if entry.is_dir(follow_symlinks=False):
-                            if name_low in SKIP_DIR_NAMES:
-                                continue
-                            if _should_skip_rel(name_low):
-                                continue
-                            tasks.append((pid, executor.submit(_scan_subtree, entry.path, base_len, blocked)))
-                        elif entry.is_file(follow_symlinks=False):
-                            files_by_id[pid].append(entry.name)
-            except OSError:
-                continue
-
-        for pid, fut in tasks:
-            files_by_id[pid].extend(fut.result())
+            entry, futs = _scan_project_entry(root, proj, blocked, executor)
+            project_entries.append(entry)
+            tasks.append((entry, futs))
+        for entry, futs in tasks:
+            for fut in futs:
+                entry["files"].extend(fut.result())
 
     for entry in project_entries:
         entry["files"].sort(key=str.lower)
 
     now = time.time()
     elapsed = round(time.perf_counter() - t0, 4)
+    digest = _manifest_digest(manifest)
     total_files = sum(len(e["files"]) for e in project_entries)
-    index_data: dict[str, Any] = {
+
+    out_path = index_file_path(root)
+    sdir = shard_dir_path(root)
+    if _manifest_digest(load_manifest(root)) != digest:
+        raise ValueError("Registry changed during indexing. Rerun the lookup.")
+
+    sdir.mkdir(parents=True, exist_ok=True)
+    written_shards: set[str] = set()
+    manifest_projects: list[dict[str, Any]] = []
+    for entry in project_entries:
+        sname = shard_file_name(entry["id"])
+        written_shards.add(sname)
+        _write_json_atomic(
+            shard_file_path(root, entry["id"]),
+            {
+                "version": INDEX_VERSION,
+                "registry_digest": digest,
+                "built_at": now,
+                "id": entry["id"],
+                "visibility": entry["visibility"],
+                "path": entry["path"],
+                "files": entry["files"],
+            },
+        )
+        manifest_projects.append({
+            "id": entry["id"],
+            "visibility": entry["visibility"],
+            "path": entry["path"],
+            "file_count": len(entry["files"]),
+            "shard": sname,
+            "built_at": now,
+        })
+
+    # Prune stale shards for projects removed or relabeled local-only.
+    for old_shard in sdir.glob("*.json"):
+        if old_shard.name not in written_shards and not old_shard.is_symlink():
+            try:
+                old_shard.unlink()
+            except OSError:
+                pass
+
+    manifest_data: dict[str, Any] = {
         "version": INDEX_VERSION,
-        "registry_digest": _manifest_digest(manifest),
+        "registry_digest": digest,
         "built_at": now,
         "built_at_iso": datetime.fromtimestamp(now, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "build_seconds": elapsed,
         "projects_indexed": len(project_entries),
         "skipped_local_only": skipped_local_only,
         "total_files": total_files,
+        "shards_dir": "dir_index",
+        "projects": manifest_projects,
+    }
+    _write_json_atomic(out_path, manifest_data)
+
+    return {
+        **manifest_data,
         "projects": project_entries,
     }
 
-    out_path = index_file_path(root)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if _manifest_digest(load_manifest(root)) != index_data["registry_digest"]:
-        raise ValueError("Registry changed during indexing. Rerun the lookup.")
-    with tempfile.NamedTemporaryFile(mode="w", dir=out_path.parent, delete=False,
-                                     encoding="utf-8") as stream:
-        json.dump(index_data, stream, separators=(",", ":"))
-    os.replace(stream.name, out_path)
-    return index_data
+
+def load_or_build_project_index(
+    root: Path,
+    project_id: str,
+    *,
+    refresh: bool = False,
+    max_age_seconds: int = CACHE_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Load or rebuild ONLY one project's shard (zero scandir on sibling projects)."""
+    root = root.resolve()
+    manifest = load_manifest(root)
+    digest = _manifest_digest(manifest)
+    now = time.time()
+
+    if not refresh:
+        spath = shard_file_path(root, project_id)
+        out_path = index_file_path(root)
+        manifest_stale = False
+        if out_path.is_file():
+            try:
+                if (now - out_path.stat().st_mtime) > max_age_seconds:
+                    manifest_stale = True
+            except OSError:
+                manifest_stale = True
+        if not manifest_stale and spath.is_file():
+            try:
+                if (now - spath.stat().st_mtime) <= max_age_seconds:
+                    shard = json.loads(spath.read_text(encoding="utf-8"))
+                    built_at = float(shard.get("built_at", 0.0))
+                    if (
+                        shard.get("version") == INDEX_VERSION
+                        and shard.get("registry_digest") == digest
+                        and shard.get("id") == project_id
+                        and isinstance(shard.get("files"), list)
+                        and (now - built_at) <= max_age_seconds
+                    ):
+                        return {"version": INDEX_VERSION, "projects": [shard]}
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                pass
+
+    entry = build_project_shard(root, project_id, manifest=manifest)
+    return {"version": INDEX_VERSION, "projects": [entry] if entry is not None else []}
 
 
 def load_or_build_index(
@@ -262,20 +436,40 @@ def load_or_build_index(
     refresh: bool = False,
     max_age_seconds: int = CACHE_TTL_SECONDS,
 ) -> dict[str, Any]:
+    root = root.resolve()
     out_path = index_file_path(root)
     if not refresh and out_path.is_file():
         try:
-            age_mtime = time.time() - out_path.stat().st_mtime
-            if age_mtime <= max_age_seconds:
+            now = time.time()
+            if (now - out_path.stat().st_mtime) <= max_age_seconds:
                 data = json.loads(out_path.read_text(encoding="utf-8"))
                 built_at = float(data.get("built_at", 0.0))
+                digest = _manifest_digest(load_manifest(root))
                 if (
                     data.get("version") == INDEX_VERSION
-                    and data.get("registry_digest") == _manifest_digest(load_manifest(root))
+                    and data.get("registry_digest") == digest
                     and isinstance(data.get("projects"), list)
-                    and (time.time() - built_at) <= max_age_seconds
+                    and (now - built_at) <= max_age_seconds
                 ):
-                    return data
+                    loaded_projects: list[dict[str, Any]] = []
+                    all_ok = True
+                    for meta in data["projects"]:
+                        pid = str(meta.get("id", ""))
+                        spath = shard_file_path(root, pid)
+                        if not spath.is_file():
+                            all_ok = False
+                            break
+                        shard = json.loads(spath.read_text(encoding="utf-8"))
+                        if (
+                            shard.get("version") != INDEX_VERSION
+                            or shard.get("registry_digest") != digest
+                            or not isinstance(shard.get("files"), list)
+                        ):
+                            all_ok = False
+                            break
+                        loaded_projects.append(shard)
+                    if all_ok:
+                        return {**data, "projects": loaded_projects}
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             pass
     return build_index(root)
@@ -430,8 +624,9 @@ def cmd_find(
                     file=sys.stderr,
                 )
                 return 1
-
-    data = load_or_build_index(root, refresh=refresh)
+        data = load_or_build_project_index(root, project_id, refresh=refresh)
+    else:
+        data = load_or_build_index(root, refresh=refresh)
     matches = find_matches(data, query, project_id=project_id, limit=limit)
     for vis, pid, rel in matches:
         print(f"{vis}  {pid}  {rel}")
@@ -454,7 +649,7 @@ def cmd_tree(
             )
             return 1
 
-    data = load_or_build_index(root, refresh=refresh)
+    data = load_or_build_project_index(root, project_id, refresh=refresh)
     rc, lines = format_project_tree(data, project_id, depth=depth, manifest=manifest)
     stream = sys.stderr if rc != 0 else sys.stdout
     for line in lines:

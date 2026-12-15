@@ -1301,4 +1301,23 @@ def test_pickup_packet_my_run_my_items_role_warnings_delta_digest_and_global_unr
     assert pkt3["my_run"] is None
 
 
+def test_status_filters_and_no_git(tmp_path):
+    _workspace(tmp_path)
+    _, r1 = _run(tmp_path, ["start", "--repo", "sample", "--seat", "worker-a", "--task", "Done work"])
+    _run(tmp_path, ["stop", "--repo", "sample", "--seat", "worker-a", "--run-id", r1["flag"]["run_id"], "--knows", "OK"])
+    _run(tmp_path, ["start", "--repo", "sample", "--seat", "worker-b", "--task", "Active work"])
+
+    c_act, st_act = _run(tmp_path, ["status", "--active-only"])
+    assert c_act == 0
+    assert len(st_act["repos"]) == 1
+    assert set(st_act["repos"][0]["seats"]) == {"worker-b"}
+
+    c_ng, st_ng = _run(tmp_path, ["status", "--no-git", "--repo", "sample"])
+    assert c_ng == 0
+    assert st_ng["repos"][0]["live_head"] is None
+    assert st_ng["repos"][0]["seats"]["worker-b"]["history"] == "skipped"
+    assert not st_ng["repos"][0]["seats"]["worker-b"]["behind"]
+
+
+
 

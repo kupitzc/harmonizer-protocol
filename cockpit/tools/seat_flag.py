@@ -291,21 +291,42 @@ def _git_stdout(repo_path: Path | None, args: list[str]) -> str | None:
 
 
 def git_head_info(repo_path: Path | None) -> tuple[str | None, str | None]:
+    out = _git_stdout(repo_path, ["rev-parse", "--short", "HEAD", "--abbrev-ref", "HEAD"])
+    if out:
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if len(lines) >= 2:
+            return lines[0], lines[1]
     head = _git_stdout(repo_path, ["rev-parse", "--short", "HEAD"])
     branch = _git_stdout(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
     return head, branch
 
 
 def history(
-    repo: Path, previous: str | None, live: str | None, limit: int = 20
+    repo: Path,
+    previous: str | None,
+    live: str | None,
+    limit: int = 20,
+    *,
+    live_verified: bool = False,
 ) -> tuple[str, list[str]]:
     """Resolve old short/full IDs and distinguish missing history from a clean pickup."""
     if not previous:
         return "no_checkpoint", []
     if not live or not isinstance(previous, str) or not COMMIT_RE.fullmatch(previous):
         return "unavailable", []
-    old = _git_stdout(repo, ["rev-parse", "--verify", previous + "^{commit}"])
-    current = _git_stdout(repo, ["rev-parse", "--verify", live + "^{commit}"])
+    if live_verified and previous == live:
+        return "current", []
+    both = _git_stdout(repo, ["rev-parse", "--verify", previous + "^{commit}", live + "^{commit}"])
+    if both:
+        parts = [line.strip() for line in both.splitlines() if line.strip()]
+        if len(parts) == 2:
+            old, current = parts[0], parts[1]
+        else:
+            old = _git_stdout(repo, ["rev-parse", "--verify", previous + "^{commit}"])
+            current = _git_stdout(repo, ["rev-parse", "--verify", live + "^{commit}"])
+    else:
+        old = _git_stdout(repo, ["rev-parse", "--verify", previous + "^{commit}"])
+        current = _git_stdout(repo, ["rev-parse", "--verify", live + "^{commit}"])
     if not old or not current:
         return "unavailable", []
     if old == current:
@@ -1516,12 +1537,59 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
     return _emit(payload, args.json, 0)
 
 
+def _inspect_repo_status(
+    pid: str,
+    vis: str,
+    repo: Path,
+    placement: str,
+    flags: dict[str, dict],
+    has_delta: bool,
+    *,
+    no_git: bool = False,
+) -> dict:
+    live: str | None = None
+    if not no_git:
+        live, _ = git_head_info(repo)
+    seats, cache = {}, {}
+    for seat, flag in flags.items():
+        head = flag.get("repo_head")
+        if no_git:
+            relation = "skipped"
+        else:
+            if head not in cache:
+                cache[head] = history(repo, head, live, 1, live_verified=bool(live))[0]
+            relation = cache[head]
+        seats[seat] = {
+            "repo_head": head,
+            "updated_utc": flag.get("updated_utc"),
+            "phase": flag.get("phase", "checkpoint"),
+            "history": relation,
+            "behind": relation in {"behind", "truncated"},
+            "knows_up_to": flag.get("knows_up_to", ""),
+            "mode": flag.get("mode"),
+            "role": flag.get("role"),
+        }
+    return {
+        "repo_id": pid,
+        "visibility": vis,
+        "placement": placement,
+        "live_head": live,
+        "has_project_delta": has_delta,
+        "seats": seats,
+    }
+
+
 def cmd_status(args: argparse.Namespace, root: Path) -> int:
-    summary = []
     projects = load_projects_index(root)
     if not (root / "projects.json").is_file():
         raise ValueError("Missing workspace projects.json. Set --root to the workspace directory.")
+    repo_filter = getattr(args, "repo", None)
+    active_only = bool(getattr(args, "active_only", False))
+    no_git = bool(getattr(args, "no_git", False))
+    candidates: list[tuple[str, str, Path, str, dict[str, dict], bool]] = []
     for pid, entry in sorted(projects.items()):
+        if repo_filter and pid != repo_filter:
+            continue
         vis = entry["visibility"]
         repo = Path(entry["path"])
         # Workspace roots can also be listed as local-only project containers.
@@ -1530,36 +1598,30 @@ def cmd_status(args: argparse.Namespace, root: Path) -> int:
             continue
         state, placement = hzm_state_dir(root, pid, repo, vis)
         flags = load_seat_flags(state, pid)
+        if active_only:
+            flags = {s: f for s, f in flags.items() if f.get("phase") in {"active", "blocked"}}
         has_delta = (state / "PROJECT_DELTA.md").is_file()
-        if not flags and not has_delta:
+        if not flags and (active_only or not has_delta):
             continue
-        live, _ = git_head_info(repo)
-        seats, cache = {}, {}
-        for seat, flag in flags.items():
-            head = flag.get("repo_head")
-            if head not in cache:
-                cache[head] = history(repo, head, live, 1)[0]
-            relation = cache[head]
-            seats[seat] = {
-                "repo_head": head,
-                "updated_utc": flag.get("updated_utc"),
-                "phase": flag.get("phase", "checkpoint"),
-                "history": relation,
-                "behind": relation in {"behind", "truncated"},
-                "knows_up_to": flag.get("knows_up_to", ""),
-                "mode": flag.get("mode"),
-                "role": flag.get("role"),
-            }
-        summary.append(
-            {
-                "repo_id": pid,
-                "visibility": vis,
-                "placement": placement,
-                "live_head": live,
-                "has_project_delta": has_delta,
-                "seats": seats,
-            }
-        )
+        candidates.append((pid, vis, repo, placement, flags, has_delta))
+
+    if no_git or len(candidates) <= 1:
+        summary = [
+            _inspect_repo_status(pid, vis, repo, placement, flags, has_delta, no_git=no_git)
+            for pid, vis, repo, placement, flags, has_delta in candidates
+        ]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = min(8, len(candidates))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                pool.submit(
+                    _inspect_repo_status, pid, vis, repo, placement, flags, has_delta, no_git=False
+                )
+                for pid, vis, repo, placement, flags, has_delta in candidates
+            ]
+            summary = [f.result() for f in futs]
     return _emit({"status": "PASS", "action": "status", "repos": summary}, args.json, 0)
 
 
@@ -2020,7 +2082,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Reprint full PROJECT_DELTA.md even when unchanged since your last flag",
     )
-    sub.add_parser("status", parents=[common], help="List checkpoints and Git history status")
+    st = sub.add_parser("status", parents=[common], help="List checkpoints and Git history status")
+    st.add_argument("--repo", help="Filter status to one registered project ID")
+    st.add_argument(
+        "--active-only",
+        action="store_true",
+        help="Show only repos and seats with active or blocked runs",
+    )
+    st.add_argument(
+        "--no-git",
+        action="store_true",
+        help="Skip Git subprocesses for instant (<30 ms) flag-only status radar",
+    )
     return p
 
 

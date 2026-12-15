@@ -119,7 +119,7 @@ VENDOR_CATALOG: dict[str, VendorSpec] = {
         api_key_env="GROQ_API_KEY",
         default_model="openai/gpt-oss-120b",
         fast_model="openai/gpt-oss-20b",
-        coder_model="qwen/qwen3.8-27b",
+        coder_model="openai/gpt-oss-120b",
         hosting="cloud",
         local_only_safe=False,
         card_required=False,
@@ -135,7 +135,7 @@ VENDOR_CATALOG: dict[str, VendorSpec] = {
         api_key_env="CEREBRAS_API_KEY",
         default_model="gpt-oss-120b",
         fast_model="qwen-3.8-27b",
-        coder_model="qwen-3.8-27b",
+        coder_model="gpt-oss-120b",
         hosting="cloud",
         local_only_safe=False,
         card_required=False,
@@ -182,9 +182,9 @@ VENDOR_CATALOG: dict[str, VendorSpec] = {
         display_name="NVIDIA NIM Developer",
         base_url="https://integrate.api.nvidia.com/v1",
         api_key_env="NVIDIA_API_KEY",
-        default_model="meta/llama-3.3-70b-instruct",
-        fast_model="nvidia/llama-3.1-nemotron-nano-8b-v1",
-        coder_model="qwen/qwen2.5-coder-32b-instruct",
+        default_model="minimaxai/minimax-m3.1-flash",
+        fast_model="google/gemma-3-12b-it",
+        coder_model="moonshotai/kimi-k3.1-pro",
         hosting="cloud",
         local_only_safe=False,
         card_required=False,
@@ -264,9 +264,9 @@ VENDOR_CATALOG: dict[str, VendorSpec] = {
         display_name="SambaNova Cloud",
         base_url="https://api.sambanova.ai/v1",
         api_key_env="SAMBANOVA_API_KEY",
-        default_model="Meta-Llama-3.3-70B-Instruct",
-        fast_model="Meta-Llama-3.1-8B-Instruct",
-        coder_model="Qwen2.5-Coder-32B-Instruct",
+        default_model="gpt-oss-120b",
+        fast_model="MiniMax-M3.1-Flash",
+        coder_model="GLM-5.3",
         hosting="cloud",
         local_only_safe=False,
         card_required=True,
@@ -976,7 +976,7 @@ def call_vendor_chat(
                 retry_after=retry_after or DEFAULT_COOLDOWN_SEC,
                 ratelimit=err_rl,
             ) from None
-        if code in (401, 403, 404):
+        if code in (401, 402, 403, 404, 410):
             raise VendorCallError(
                 f"{rv.spec.vendor_id} rejected request (HTTP {code}): {safe}",
                 status_code=code,
@@ -1010,7 +1010,9 @@ def call_vendor_chat(
     msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
     content = ""
     if isinstance(msg, dict):
-        content = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
+        content = str(
+            msg.get("content") or msg.get("reasoning_content") or msg.get("reasoning") or ""
+        ).strip()
     if not content:
         raise VendorCallError(
             f"{rv.spec.vendor_id} returned empty response content",

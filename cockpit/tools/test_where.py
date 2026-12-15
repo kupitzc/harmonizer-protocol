@@ -229,6 +229,34 @@ class TestWhereScaler(unittest.TestCase):
         self.assertNotIn("Unclassified_Note", snapshot)
         self.assertNotIn("other-alias", snapshot)
 
+    def test_project_scoped_find_and_refresh_only_scans_target_shard(self) -> None:
+        scanned_paths: list[str] = []
+        real_scandir = os.scandir
+
+        def spy_scandir(path: str | os.PathLike[str] = "."):  # type: ignore[no-untyped-def]
+            scanned_paths.append(str(path))
+            return real_scandir(path)
+
+        with mock.patch("where.os.scandir", side_effect=spy_scandir):
+            rc, out, err = self._run_cli(
+                "find", "release-notes", "--project", "public-site", "--refresh", "--root", str(self.root)
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("release-notes.html", out)
+        self.assertTrue(any("public-site" in p for p in scanned_paths))
+        self.assertFalse(any("sample_engine" in p for p in scanned_paths))
+        self.assertTrue(where.shard_file_path(self.root.resolve(), "public-site").is_file())
+        self.assertFalse(where.shard_file_path(self.root.resolve(), "sample-engine").exists())
+
+        # Full build keeps dir_index.json manifest compact (no inline file lists).
+        rc_b, _, err_b = self._run_cli("build", "--root", str(self.root))
+        self.assertEqual(rc_b, 0, err_b)
+        manifest_obj = json.loads((self.root / ".cache" / "dir_index.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest_obj["version"], where.INDEX_VERSION)
+        for pmeta in manifest_obj["projects"]:
+            self.assertNotIn("files", pmeta)
+            self.assertIn("shard", pmeta)
+
 
 if __name__ == "__main__":
     unittest.main()
