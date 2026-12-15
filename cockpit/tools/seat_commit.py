@@ -14,6 +14,12 @@ statements. They do not prove identity or grant release authority.
   python -B tools/seat_commit.py commit --repo app --by claude --built neon \\
       --files src/a.py tests/test_a.py -m "Fix the parser"
   python -B tools/seat_commit.py log --repo app --unaudited
+
+A commit can't be changed after someone reviews it, so `log` also reads the campaign board: a review item its
+reader closed counts for the commits the item listed at that moment. An audit counts only from a seat that didn't
+build the commit and runs on a different model family. Before a push, check everything that would go out:
+
+  python -B tools/seat_commit.py log --repo app --range origin/main..HEAD --unaudited --check
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ import seat_flag
 
 BUILT, COMMITTED, AUDITED = "Built-by", "Committed-by", "Audited-by"
 NOT_RECORDED = "not recorded"
+MIN_ID = 7  # shorter commit IDs on the board are too easy to match by accident
 
 
 def _git(repo: Path, *args: str, stdin: str | None = None) -> str:
@@ -69,6 +76,24 @@ def _named_files(repo: Path, values: list[str]) -> list[str]:
     return list(dict.fromkeys(files))
 
 
+def _locked_by_others(root: Path, repo: Path, files: list[str], seats: list[str]) -> list[str]:
+    """Named files that a seat other than these holds a matrix freeze on. Advice only, so it never blocks."""
+    try:
+        import campaign
+
+        view = campaign.freeze_view(root)
+        base = repo.resolve().relative_to(root.resolve()).as_posix()
+        notes = []
+        for name in files:
+            scope = name if base == "." else f"{base}/{name}"
+            for hit in campaign.freeze_conflicts(root, seats[0], [f"FILE:{scope}"], view=view):
+                if hit["owner_seat"] not in seats:
+                    notes.append(f"{name} is locked by {hit['owner_seat']} until {hit['expires_utc']}")
+        return notes
+    except (ImportError, OSError, ValueError, KeyError, TypeError) as exc:
+        return [f"locks not checked: {exc}"]
+
+
 def cmd_commit(args: argparse.Namespace, repo: Path) -> dict:
     by = hzm_paths.clean_seat(args.by)
     built, audited = _seats(args.built), _seats(args.audited)
@@ -81,6 +106,7 @@ def cmd_commit(args: argparse.Namespace, repo: Path) -> dict:
     if not message.strip():
         raise ValueError("Commit message is empty.")
     files = _named_files(repo, args.files)
+    locked = _locked_by_others(args.workspace, repo, files, [by, *built])
 
     trailers = [f"{BUILT}: {s}" for s in built] + [f"{COMMITTED}: {by}"]
     trailers += [f"{AUDITED}: {s}" for s in audited or ["none"]]
@@ -92,23 +118,89 @@ def cmd_commit(args: argparse.Namespace, repo: Path) -> dict:
     return {
         "commit": _git(repo, "rev-parse", "--short", "HEAD").strip(),
         "built": built, "committed": by, "audited": audited, "files": files, "left_alone": _changed(repo),
+        "locked": locked,
     }
 
 
+def _board(root: Path, repo_arg: str) -> tuple[list[dict], str | None]:
+    """Campaign items that list commits, and why the board couldn't be read, if it couldn't."""
+    try:
+        import campaign
+
+        items = campaign.load_items(campaign.open_campaign(root, repo_arg))
+    except (ImportError, OSError, ValueError, KeyError, TypeError) as exc:
+        return [], str(exc)
+    return [i for i in items.values() if i.get("commits") or i.get("reviewed_commits")], None
+
+
+def _match(repo: Path, known: set[str], ids: list[str]) -> set[str]:
+    """Which of these full commit IDs are named. A short ID that fits more than one object names none."""
+    found = set()
+    for short in {i.lower() for i in ids if len(i) >= MIN_ID}:
+        hits = [k for k in known if k.startswith(short)]
+        if hits and _git(repo, "rev-parse", f"--disambiguate={short}").split() == hits:
+            found.add(hits[0])
+    return found
+
+
+def _board_links(repo: Path, items: list[dict], known: set[str]) -> tuple[dict, dict]:
+    """Per full commit ID: the reviews closed on it, and the items where it still waits for a reader."""
+    reviews: dict[str, list[dict]] = {}
+    waiting: dict[str, list[str]] = {}
+    for item in items:
+        if item["status"] == "done" and item.get("reviewer"):
+            for full in _match(repo, known, item.get("reviewed_commits", [])):
+                reviews.setdefault(full, []).append({"item": item["id"], "reviewer": item["reviewer"]})
+        elif item["status"] == "review-needed":
+            for full in _match(repo, known, item.get("commits", [])):
+                waiting.setdefault(full, []).append(item["id"])
+    return reviews, waiting
+
+
 def cmd_log(args: argparse.Namespace, repo: Path) -> dict:
+    if args.check and not args.range:
+        raise ValueError("--check needs --range, so a limit can't hide a commit. Try --range origin/main..HEAD.")
+    if args.range and (args.range.startswith("-") or ".." not in args.range):
+        raise ValueError("Give --range as OLD..NEW, such as origin/main..HEAD.")
     keys = (BUILT, COMMITTED, AUDITED)
     fields = "%x1f".join(f"%(trailers:key={k},valueonly,separator=%x2C)" for k in keys)
     rows = []
-    for line in _git(repo, "log", f"-{args.limit}", f"--format=%h%x1f%s%x1f{fields}").splitlines():
-        sha, subject, built, committed, audited = line.split("\x1f")
+    span = [args.range] if args.range else [f"-{args.limit}"]
+    log = [x.split("\x1f") for x in _git(repo, "log", *span, f"--format=%H%x1f%h%x1f%s%x1f{fields}", "--").splitlines()]
+    items, board_error = _board(args.workspace, args.repo)
+    reviews, waiting = _board_links(repo, items, {line[0] for line in log})
+
+    def independent_of(builders: list[str], seat: str) -> bool:
+        return bool(builders) and not any(seat_flag.independence_issue(args.workspace, b, seat) for b in builders)
+
+    for full, sha, subject, built, committed, audited in log:
         who = {k: [s.strip() for s in v.split(",") if s.strip()] for k, v in
                (("built", built), ("committed", committed), ("audited", audited))}
-        reviewers = [s for s in who["audited"] if s != "none"]
-        independent = [s for s in reviewers if s not in who["built"]] if who["built"] else []
+        reviewers = [s for s in who["audited"] if s != "none"] + [r["reviewer"] for r in reviews.get(full, [])]
+        independent = any(independent_of(who["built"], s) for s in reviewers)
         if args.unaudited and independent:
             continue
-        rows.append({"commit": sha, "subject": subject, **who, "independent_audit": bool(independent)})
-    return {"commits": rows}
+        rows.append({"commit": sha, "subject": subject, **who, "independent_audit": independent,
+                     "board_reviews": reviews.get(full, []), "waiting_for_review": waiting.get(full, [])})
+    result = {"commits": rows, "checked": len(log), "unaudited": sum(not r["independent_audit"] for r in rows)}
+    return {**result, "board_error": board_error} if board_error else result
+
+
+def _audit_text(row: dict) -> str:
+    """Who reviewed it, and why that doesn't count when it doesn't."""
+    named = [s for s in row["audited"] if s != "none"]
+    text = ", ".join(row["audited"]) or NOT_RECORDED
+    if named and not row["independent_audit"]:
+        if not row["built"]:
+            text += " (builder not recorded)"
+        else:
+            text += " (builder only)" if set(named) <= set(row["built"]) else " (same seat or model family)"
+    for r in row["board_reviews"]:
+        text += f" | board: {r['reviewer']} read it in {r['item']}"
+        text += "" if row["independent_audit"] else " (not independent)"
+    if row["waiting_for_review"] and not row["independent_audit"]:
+        text += f" | waiting for a reader: {', '.join(row['waiting_for_review'])}"
+    return text
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -129,7 +221,9 @@ def _parser() -> argparse.ArgumentParser:
     g = sub.add_parser("log", help="Show who built, committed and audited recent commits")
     g.add_argument("--repo", required=True, help="Project ID")
     g.add_argument("--limit", type=int, default=20)
-    g.add_argument("--unaudited", action="store_true", help="Only commits no seat besides the builder has audited")
+    g.add_argument("--range", help="Every commit in OLD..NEW instead of the latest few, such as origin/main..HEAD")
+    g.add_argument("--unaudited", action="store_true", help="Only commits without an independent audit")
+    g.add_argument("--check", action="store_true", help="Exit 1 if any commit in --range has no independent audit")
     g.add_argument("--json", action="store_true")
     g.set_defaults(func=cmd_log)
     return parser
@@ -139,7 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     hzm_paths.use_utf8_output()
     args = _parser().parse_args(argv)
     try:
-        _, repo, _ = seat_flag.resolve_repo(hzm_paths.discover_root(args.root), args.repo)
+        args.workspace = hzm_paths.discover_root(args.root)
+        _, repo, _ = seat_flag.resolve_repo(args.workspace, args.repo)
         if Path(_git(repo, "rev-parse", "--show-toplevel").strip()).resolve() != repo.resolve():
             raise ValueError(f"{args.repo} is not the top of its own Git repository.")
         result = args.func(args, repo)
@@ -153,14 +248,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{result['commit']}  built: {', '.join(result['built'])} | committed: {result['committed']} | audited: {audited}")
         if result["left_alone"]:
             print(f"Left alone ({len(result['left_alone'])} other changed): {', '.join(result['left_alone'][:8])}")
+        for note in result["locked"]:
+            print(f"Check: {note}")
         print("Not pushed.")
     else:
         for row in result["commits"]:
-            who = {k: ", ".join(row[k]) or NOT_RECORDED for k in ("built", "committed", "audited")}
-            if row["audited"] not in ([], ["none"]) and not row["independent_audit"]:
-                who["audited"] += " (builder only)" if row["built"] else " (builder not recorded)"
-            print(f"{row['commit']}  built: {who['built']} | committed: {who['committed']} | audited: {who['audited']}  {row['subject']}")
-    return 0
+            who = {k: ", ".join(row[k]) or NOT_RECORDED for k in ("built", "committed")}
+            print(f"{row['commit']}  built: {who['built']} | committed: {who['committed']} | audited: {_audit_text(row)}  {row['subject']}")
+        if result.get("board_error"):
+            print(f"Campaign board not read, so its reviews aren't counted: {result['board_error']}")
+        if args.range:
+            print(f"{result['unaudited']} of {result['checked']} commits have no independent audit.")
+    return 1 if args.cmd == "log" and args.check and result["unaudited"] else 0
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Tests for menu_check.py, and an acceptance test for seat start-up packets.
 
-The expected decisions below are written from what each change means, never from the pickup code. Run the report with
-    python -B cockpit/tools/test_menu_check.py [PICKUP ARGS, default --brief]
+The expected decisions below are written from what each change means, never from the pickup code. Run this before
+committing any change to what a start-up packet shows. It needs only plain Python and exits 1 if a decision is lost:
+    python -B cockpit/tools/test_menu_check.py [PICKUP ARGS, default: --brief, then --packet]
 """
 
 from __future__ import annotations
@@ -15,8 +16,7 @@ import sys
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-
-import pytest
+from typing import Any
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -66,22 +66,34 @@ def test_a_bigger_menu_never_needs_a_smaller_packet() -> None:
     assert r_small["distinct_decisions"] <= r_big["distinct_decisions"]
 
 
-@pytest.mark.parametrize("states", [
-    {}, _states(a=({}, {"p": 1})), _states(a=({}, {}), b=({}, {})), _states(a=({}, {"p": 1}), b=({}, {"q": 1})),
-])
-def test_bad_menus_are_refused(states: dict) -> None:
-    with pytest.raises(ValueError):
-        mc.check(states)
+def test_bad_menus_are_refused() -> None:
+    one, empty = _states(a=({}, {"p": 1})), _states(a=({}, {}), b=({}, {}))
+    for states in ({}, one, empty, _states(a=({}, {"p": 1}), b=({}, {"q": 1}))):
+        try:
+            mc.check(states)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {states}")
 
 
-def test_command_line_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_question_whose_answer_never_changes_is_not_a_pass() -> None:
+    r = mc.check(_states(a=({"x": 0}, {"p": 0, "q": 0}), b=({"x": 1}, {"p": 1, "q": 0})), pins=["typo"])
+    assert r["coarsest"] and r["untested"] == ["q"] and r["unmatched_pins"] == ["typo"]
+    assert not mc.passes(r, allow_split=True)
+    assert "UNTESTED" in mc.render(r) and "typo" in mc.render(r)
+
+
+def test_command_line_exit_codes(tmp_path: Path, capsys: Any) -> None:
     f = tmp_path / "cases.json"
-    f.write_text(json.dumps({"states": _states(a=({"t": 1}, {"e": 1}), b=({"t": 2}, {"e": 1}))}), encoding="utf-8")
+    three = _states(a=({"t": 1}, {"e": 1}), b=({"t": 2}, {"e": 1}), c=({"t": 3, "x": 1}, {"e": 2}))
+    f.write_text(json.dumps({"states": three}), encoding="utf-8")
     assert mc.main(["check", str(f)]) == 1
     assert mc.main(["check", str(f), "--allow-split"]) == 0
     assert mc.main(["check", str(f), "--pin", "t"]) == 0
     assert mc.main(["check", str(tmp_path / "missing.json")]) == 2
-    capsys.readouterr()
+    f.write_text(json.dumps({"states": three}).replace('"b": {', '"a": {', 1), encoding="utf-8")
+    assert mc.main(["check", str(f)]) == 2  # two states called "a": one would have vanished
+    assert "Named twice: a" in capsys.readouterr().err
 
 
 # --- A small workspace with one change at a time -------------------------------------------------------------------
@@ -127,6 +139,10 @@ def _item(root: Path, name: str, owner: str, coord: str = "NEW:proof") -> None:
           "--status", "review-needed", "--review")
 
 
+def _reserve(root: Path, name: str, seat: str, *extra: str) -> None:
+    _call(campaign, root, "add", "--repo", REPO, "--seat", "neon", "--coord", f"NEW:{name}", "--title", name, "--id", name, "--for", seat, *extra)
+
+
 def _start(root: Path, seat: str, task: str) -> str:
     return _call(seat_flag, root, "start", "--seat", seat, "--repo", REPO, "--task", task)["flag"]["run_id"]
 
@@ -148,13 +164,17 @@ CHANGES: dict[str, tuple[Callable[[Path], object], dict]] = {
     "delta changed": (lambda r: (r / REPO / ".hzm" / "PROJECT_DELTA.md").write_text("# Delta\n\nNew rule.\n", encoding="utf-8"), {"reread_delta": True}),
     "peer working": (lambda r: _start(r, "neon", "parser"), {"working_now": ["neon"]}),
     "peer blocked": (lambda r: _block(r, "neon"), {"blocked_peer": ["neon"]}),
-    "item reserved for me": (
-        lambda r: _call(campaign, r, "add", "--repo", REPO, "--seat", "neon", "--coord", "NEW:yours", "--title", "yours", "--id", "yours", "--for", SEAT),
-        {"my_item": ["yours"]}),
+    "item reserved for me": (lambda r: _reserve(r, "yours", SEAT), {"my_item": ["yours"]}),
+    # It is mine but not ready. Told only that it's mine, I'd start it too early.
+    "item reserved for me, not ready": (
+        lambda r: (_reserve(r, "first", "neon", "--owner", "neon", "--status", "in-progress"), _reserve(r, "yours", SEAT, "--depends", "first")),
+        {}),
     # None of these changes what I should do, so the packet should not change either.
     "lock has expired": (lambda r: _freeze(r, "neon", "NEW:alpha", "--ttl", "5", "--as-of", "2026-01-01T00:00:00Z"), {}),
     "message for someone else": (lambda r: _send(r, "mira"), {}),
     "review of my own work": (lambda r: _item(r, "my-proof", SEAT), {}),
+    # A bare count of planned items can't tell this one from "item reserved for me".
+    "item reserved for someone else": (lambda r: _reserve(r, "yours", "mira"), {}),
 }
 
 
@@ -197,26 +217,57 @@ def collect(tmp: Path, args: list[str]) -> dict[str, dict]:
     return out
 
 
-def supported(args: list[str]) -> bool:
-    with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
-        try:
-            seat_flag.build_parser().parse_args(["pickup", "--seat", SEAT, "--repo", REPO, *args])
-        except SystemExit:
-            return False
-    return True
+def test_my_own_work_is_named_not_just_counted(tmp_path: Path, capsys: Any) -> None:
+    """Checks what the packet says, not what its fields are called."""
+    build(tmp_path, tmp_path)
+    _reserve(tmp_path, "held-mine", SEAT)
+    _reserve(tmp_path, "held-mira", "mira")
+    run = _start(tmp_path, SEAT, "half done")
+    pick = ("pickup", "--seat", SEAT, "--repo", REPO, "--packet")
+    packet = json.dumps(_call(seat_flag, tmp_path, *pick))
+    assert run in packet and "held-mine" in packet and "held-mira" not in packet
+
+    capsys.readouterr()
+    assert seat_flag.main(["--root", str(tmp_path), *pick]) == 0
+    text = capsys.readouterr().out
+    assert run in text and "held-mine" in text and "held-mira" not in text
+
+    _call(seat_flag, tmp_path, "stop", "--seat", SEAT, "--repo", REPO, "--run-id", run, "--knows", "done", "--last-action", "done")
+    assert "half done" not in json.dumps(_call(seat_flag, tmp_path, *pick))
 
 
-@pytest.mark.parametrize("args", [["--brief"], ["--packet"]], ids=["brief", "packet"])
-def test_start_up_packet_keeps_every_decision(tmp_path: Path, args: list[str]) -> None:
-    if not supported(args):
-        pytest.skip(f"seat_flag.py pickup has no {args[0]} yet")
-    result = mc.check(collect(tmp_path, args), PINS)
-    assert result["exact"], mc.render(result)
+def test_board_summary_lists_work_held_for_this_seat(tmp_path: Path) -> None:
+    build(tmp_path, tmp_path)
+    _item(tmp_path, "my-proof", SEAT)
+    _reserve(tmp_path, "held-mine", SEAT)
+    _reserve(tmp_path, "held-mira", "mira")
+    brief = _call(seat_flag, tmp_path, "pickup", "--seat", SEAT, "--repo", REPO, "--brief")["campaign"]["yours"]
+    assert sorted(i["id"] for i in brief) == ["held-mine", "my-proof"]
+
+
+def _keeps_every_decision(tmp: Path, args: list[str]) -> tuple[bool, str]:
+    """Extra detail is allowed here: --brief carries some on purpose."""
+    result = mc.check(collect(tmp, args), PINS)
+    return mc.passes(result, allow_split=True), mc.render(result)
+
+
+def test_brief_pickup_keeps_every_decision(tmp_path: Path) -> None:
+    ok, report = _keeps_every_decision(tmp_path, ["--brief"])
+    assert ok, report
+
+
+def test_packet_pickup_keeps_every_decision(tmp_path: Path) -> None:
+    ok, report = _keeps_every_decision(tmp_path, ["--packet"])
+    assert ok, report
 
 
 if __name__ == "__main__":
     import tempfile
 
-    with tempfile.TemporaryDirectory() as d:
-        states = collect(Path(d), sys.argv[1:] or ["--brief"])
-    print(mc.render(mc.check(states, PINS)))
+    failed = False
+    for pickup in [sys.argv[1:]] if sys.argv[1:] else [["--brief"], ["--packet"]]:
+        with tempfile.TemporaryDirectory() as d:
+            good, text = _keeps_every_decision(Path(d), pickup)
+        print(f"pickup {' '.join(pickup)}: {text}")
+        failed = failed or not good
+    raise SystemExit(1 if failed else 0)

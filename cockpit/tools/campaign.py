@@ -71,7 +71,7 @@ TEXT_FIELDS = (
     "title", "next_step", "blocked_on", "owner", "reviewer", "for_seat",
     "created_utc", "created_by", "updated_utc", "updated_by",
 )
-LIST_FIELDS = ("scopes", "not_seats", "depends_on", "links", "commits")
+LIST_FIELDS = ("scopes", "not_seats", "depends_on", "links", "commits", "reviewed_commits")
 
 
 class Conflict(Exception):
@@ -293,6 +293,11 @@ def _excluded(item: dict, seat: str, root: Path | None = None) -> str | None:
     return None
 
 
+def held_for(item: dict, seat: str) -> bool:
+    """Work reserved for this seat that nobody has claimed yet."""
+    return item.get("for_seat") == seat and not item.get("owner") and item["status"] != "review-needed"
+
+
 def _require_allowed(item: dict, seat: str, root: Path | None = None) -> None:
     reason = _excluded(item, seat, root)
     if reason:
@@ -333,16 +338,28 @@ def _require_owner(item: dict, seat: str, args: argparse.Namespace, verb: str) -
     )
 
 
-def freeze_conflicts(root: Path, seat: str, scopes: list[str], as_of: datetime | None = None) -> list[dict]:
-    """Active freezes held by other seats that overlap these scopes or their source files."""
-    fdir = mf.default_freeze_dir(root, None)
+FreezeView = tuple[list[tuple[Path, dict]], dict[str, str]]
+
+
+def freeze_view(root: Path, as_of: datetime | None = None) -> FreezeView:
+    """Active freezes and the coordinate map, read once. Pass it to freeze_conflicts to check many items."""
     try:
         coords_map = mf.load_coords_map(mf.discover_coords_path(root, None))
     except (OSError, ValueError, KeyError, TypeError):
         coords_map = {}
+    active, _ = mf.load_leases(mf.default_freeze_dir(root, None), as_of or datetime.now(UTC))
+    return active, coords_map
+
+
+def freeze_conflicts(root: Path, seat: str, scopes: list[str], as_of: datetime | None = None,
+                     view: FreezeView | None = None) -> list[dict]:
+    """Active freezes held by other seats that overlap these scopes or their source files.
+
+    Without a view it reads the disk now. Claims and starts must do that, never reuse an earlier read.
+    """
+    active, coords_map = view if view is not None else freeze_view(root, as_of)
     parsed = [mf.parse_scope(s) for s in scopes]
     files = mf.resolve_scope_files(parsed, coords_map)
-    active, _ = mf.load_leases(fdir, as_of or datetime.now(UTC))
     return mf.find_conflicts(seat, parsed, files, active, coords_map)
 
 
@@ -577,6 +594,39 @@ def grid(
     return [fmt(header)] + [fmt(row) for row in table], outside
 
 
+def compact(item: dict, items: dict[str, dict], now: datetime, leases: list[dict],
+            stale_hours: float = STALE_HOURS) -> dict:
+    """The item without its history, plus what a reader couldn't work out from this reply alone:
+    unfinished dependencies (which may be closed items), a stale claim and any freeze on it."""
+    out = {k: v for k, v in item.items() if k != "history"}
+    extra = {
+        "waiting_on": _waiting_on(item, items) if item["status"] in OPEN else [],
+        "stale": _stale(item, now, stale_hours),
+        "freeze": _freeze_note(item, leases),
+    }
+    return {**out, **{k: v for k, v in extra.items() if v}}
+
+
+def _shown(root: Path, items: dict[str, dict], picked: list[dict], now: datetime, *, history: bool,
+           stale_hours: float = STALE_HOURS) -> dict:
+    """The items part of a JSON reply, with a note of anything left out and how to get it."""
+    leases = _active_leases(root, now)
+    short = [compact(i, items, now, leases, stale_hours) for i in picked]
+    if history:
+        short = [{**s, "history": i.get("history", [])} for s, i in zip(short, picked)]
+    out: dict = {"items": short}
+    left_out = {}
+    if not history and picked:
+        left_out["history"] = "--include-history, or show <id>"
+    ids = {i["id"] for i in picked}
+    closed = sum(1 for i in items.values() if i["status"] in CLOSED and i["id"] not in ids)
+    if closed:
+        left_out["closed"] = f"{closed} done or dropped: --closed"
+    if left_out:
+        out["left_out"] = left_out
+    return out
+
+
 def view_lines(ctx: Ctx, items: dict[str, dict], *, now: datetime | None, stale_hours: float = STALE_HOURS,
                all_rows: bool = False, seat: str | None = None) -> list[str]:
     register = read_register(ctx)
@@ -705,7 +755,7 @@ def pickup_summary(root: Path, ctx: Ctx, seat: str, *, brief: bool = False, now:
     def rows(selected: list[dict]) -> list[dict]:
         return [{"id": i["id"], "status": i["status"], "line": summary_line(i, items)} for i in selected]
 
-    yours = [i for i in open_items if seat in (i.get("owner"), i.get("reviewer"))]
+    yours = [i for i in open_items if seat in (i.get("owner"), i.get("reviewer")) or held_for(i, seat)]
     review = [
         i for i in open_items
         if i["status"] == "review-needed" and not i.get("reviewer")
@@ -864,7 +914,7 @@ def _claim(item, seat, ctx, when, args, items):
             note = "; ".join(n for n in (f"took the review over from {reviewer}: {args.reason.strip()}", family_note) if n)
         _require_no_freeze(ctx, seat, item, when)
         item["reviewer"] = seat
-        return note or "claimed the review", "Close it with done once read, or release it."
+        return note or "claimed the review", "Once read, close it with done --commit <each commit you read>, or release it."
     note = _require_owner(item, seat, args, "release")
     _require_allowed(item, seat, ctx.root)
     _require_no_freeze(ctx, seat, item, when)
@@ -938,10 +988,15 @@ def _done(item, seat, ctx, when, args, items):
         note = _require_owner(item, seat, args, "close")
         if not owner:
             _require_allowed(item, seat, ctx.root)
+    reviewed = item["status"] == "review-needed"
     item["status"] = "done"
     item["commits"] = item.get("commits", []) + [c for c in args.commit or [] if c not in item.get("commits", [])]
     item["links"] = item.get("links", []) + [x for x in args.link or [] if x not in item.get("links", [])]
-    return note, ""
+    if not reviewed:
+        return note, ""
+    # Fixed at the reader's close: the commits they name, else those listed now. One linked later can't borrow the review.
+    item["reviewed_commits"] = list(dict.fromkeys(args.commit or item["commits"]))
+    return note, f"Counted as read: {', '.join(item['reviewed_commits']) or 'no commits'}"
 
 
 def _drop(item, seat, ctx, when, args, items):
@@ -1001,6 +1056,9 @@ def cmd_view(args: argparse.Namespace, root: Path) -> int:
     _, when = _now(args)
     items = load_items(ctx)
     seat = sf._seat(args.seat) if getattr(args, "seat", None) else None
+    if args.depth == "D0":
+        return _pulse(args, root, ctx, items, seat, when)
+    full = args.depth == "D2"
     lines = view_lines(ctx, items, now=when, stale_hours=args.stale_hours, all_rows=args.all, seat=seat)
     payload = {
         "status": "PASS",
@@ -1008,14 +1066,37 @@ def cmd_view(args: argparse.Namespace, root: Path) -> int:
         "repo_id": ctx.repo_id,
         "headline": headline(items),
         "counts": _counts(items),
-        "items": sorted(items.values(), key=_sort_key),
-        "lines": lines,
+        **_shown(
+            root,
+            items,
+            [i for i in sorted(items.values(), key=_sort_key) if full or args.closed or i["status"] in OPEN],
+            when,
+            history=full or args.include_history,
+            stale_hours=args.stale_hours,
+        ),
     }
-    return _emit(payload, args.json, 0)
+    # The text board repeats the items, so JSON carries it only at full depth.
+    return _emit({**payload, "lines": lines} if full or not args.json else payload, args.json, 0)
+
+
+def _pulse(args: argparse.Namespace, root: Path, ctx: Ctx, items: dict[str, dict], seat: str | None,
+           when: datetime) -> int:
+    """D0: the counts and, for a seat, its own items and the reviews it may take."""
+    payload = {"status": "PASS", "action": "view", "repo_id": ctx.repo_id, "headline": headline(items),
+               "counts": _counts(items)}
+    lines = [f"Campaign · {ctx.repo_id} · {payload['headline']}"]
+    if seat:
+        mine = pickup_summary(root, ctx, seat, brief=True, now=when)
+        for key, label in (("yours", "Yours"), ("review_wanted", "Reviews you may take")):
+            payload[key] = mine[key]
+            if mine[key]:
+                lines += [f"{label}:"] + [f"  {row['line']}" for row in mine[key]]
+    return _emit(payload if args.json else {**payload, "lines": lines}, args.json, 0)
 
 
 def cmd_list(args: argparse.Namespace, root: Path) -> int:
     ctx = open_campaign(root, args.repo)
+    _, when = _now(args)
     items = load_items(ctx)
     picked = [
         i for i in sorted(items.values(), key=_sort_key)
@@ -1023,8 +1104,10 @@ def cmd_list(args: argparse.Namespace, root: Path) -> int:
         and (not args.owner or i.get("owner") == args.owner)
         and (args.closed or i["status"] in OPEN)
     ]
-    payload = {"status": "PASS", "action": "list", "items": picked,
-               "lines": [summary_line(i, items) for i in picked] or ["(none)"]}
+    payload = {"status": "PASS", "action": "list",
+               **_shown(root, items, picked, when, history=args.include_history)}
+    if not args.json:
+        payload["lines"] = [summary_line(i, items) for i in picked] or ["(none)"]
     return _emit(payload, args.json, 0)
 
 
@@ -1038,7 +1121,7 @@ def cmd_show(args: argparse.Namespace, root: Path) -> int:
     for key in ("owner", "reviewer", "for_seat", "next_step", "blocked_on", "created_utc", "updated_utc"):
         if item.get(key):
             lines.append(f"{key}: {item[key]}")
-    for key in ("not_seats", "depends_on", "links", "commits"):
+    for key in ("not_seats", "depends_on", "links", "commits", "reviewed_commits"):
         if item.get(key):
             lines.append(f"{key}: {', '.join(item[key])}")
     if item.get("needs_review"):
@@ -1060,6 +1143,8 @@ def cmd_next_review(args: argparse.Namespace, root: Path) -> int:
     if not seat:
         raise ValueError("Pass --seat or set HZM_SEAT to find eligible cross-family reviews.")
     items = load_items(ctx)
+    freezes = freeze_view(ctx.root, when)
+    leases = [lease for _, lease in freezes[0]]
     eligible: list[dict] = []
     skipped: list[dict[str, str]] = []
     for item in sorted(items.values(), key=_sort_key):
@@ -1077,7 +1162,7 @@ def cmd_next_review(args: argparse.Namespace, root: Path) -> int:
         if issue:
             skipped.append({"id": item["id"], "reason": issue})
             continue
-        frozen = freeze_conflicts(ctx.root, seat, item["scopes"], when)
+        frozen = freeze_conflicts(ctx.root, seat, item["scopes"], when, freezes)
         if frozen:
             holders = ", ".join(sorted({str(h.get("owner_seat") or "?") for h in frozen}))
             skipped.append({"id": item["id"], "reason": f"frozen by {holders}"})
@@ -1096,7 +1181,7 @@ def cmd_next_review(args: argparse.Namespace, root: Path) -> int:
             "repo_id": ctx.repo_id,
             "seat": seat,
             "eligible_count": len(eligible),
-            "items": picked,
+            "items": [compact(i, items, when, leases) for i in picked],
             "skipped": skipped,
             "lines": lines,
         },
@@ -1210,10 +1295,17 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--seat", default=os.environ.get("HZM_SEAT"), help="Mark your items")
     pv.add_argument("--all", action="store_true", help="Show every register row, not only rows with open work")
     pv.add_argument("--stale-hours", type=float, default=STALE_HOURS)
+    depth = pv.add_mutually_exclusive_group()
+    depth.add_argument("--depth", choices=["D0", "D1", "D2"], default="D1",
+                       help="D0: counts and your items. D1 (default): open items. D2: every item with its history")
+    depth.add_argument("--compact", dest="depth", action="store_const", const="D1", help="Same as --depth D1")
+    pv.add_argument("--closed", action="store_true", help="With --json, include done and dropped items")
     pl = sub.add_parser("list", parents=[common], help="One line per item")
     pl.add_argument("--status", nargs="*", choices=STATUSES)
     pl.add_argument("--owner")
     pl.add_argument("--closed", action="store_true", help="Include done and dropped items")
+    for sp in (pv, pl):
+        sp.add_argument("--include-history", action="store_true", help="With --json, include each item's history")
     ps = sub.add_parser("show", parents=[common], help="One item with its history")
     ps.add_argument("id")
     pnr = sub.add_parser(

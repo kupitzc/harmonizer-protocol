@@ -174,7 +174,7 @@ def test_view_grid_overlays_register_and_marks_stale_claims(tmp_path, monkeypatc
     add(tmp_path, "--coord", "R5·T4", "--title", "Missing trail", "--status", "blocked", "--why", "Ask Mira")
     add(tmp_path, "--coord", "R6", "--title", "Sign-off", "--for", "colin", "--id", "r6-signoff")
     add(tmp_path, "--coord", "SINGLETON:book_release", "--title", "Regenerate downloads", "--id", "downloads")
-    code, out = run(tmp_path, "view", "--repo", "sample", "--as-of", "2026-12-14T00:00:00Z")
+    code, out = run(tmp_path, "view", "--repo", "sample", "--as-of", "2026-12-14T00:00:00Z", "--depth", "D2")
     assert code == 0
     lines = out["lines"]
     head = next(line for line in lines if line.lstrip().startswith("Topic"))
@@ -372,3 +372,103 @@ def test_next_review_filters_cross_family_claimed_excluded_and_frozen(tmp_path, 
     assert "same-fam-neon" in skipped_ids
     assert "excl-google" in skipped_ids
     assert "frozen-item" in skipped_ids and "frozen" in skipped_ids["frozen-item"]
+
+
+def test_next_review_reads_the_freezes_once_however_many_items_wait(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    for n in range(1, 4):
+        add(tmp_path, "--coord", f"R6·T{n}", "--title", f"Draft {n}", "--status", "review-needed", "--owner", "claude", "--id", f"d{n}")
+    with redirect_stdout(io.StringIO()):
+        assert mf.main(["--root", str(tmp_path), "freeze", "--seat", "colin", "--scope", "R6·T2", "--ttl", "60"]) == 0
+    reads = {"leases": 0, "coords": 0}
+    real_leases, real_coords = mf.load_leases, mf.load_coords_map
+    monkeypatch.setattr(mf, "load_leases", lambda *a: (reads.update(leases=reads["leases"] + 1), real_leases(*a))[1])
+    monkeypatch.setattr(mf, "load_coords_map", lambda *a: (reads.update(coords=reads["coords"] + 1), real_coords(*a))[1])
+    _, out = run(tmp_path, "next-review", "--repo", "sample", "--seat", "mira")
+    assert [i["id"] for i in out["items"]] == ["d1", "d3"]
+    assert [s["id"] for s in out["skipped"]] == ["d2"]
+    assert reads == {"leases": 1, "coords": 1}
+    # A claim never trusts that earlier read: it checks the disk again.
+    assert run(tmp_path, "claim", "d2", "--repo", "sample", "--seat", "mira")[0] == 4
+
+
+def _board(tmp_path: Path) -> None:
+    add(tmp_path, "--coord", "R5·T1", "--title", "Finished", "--status", "in-progress", "--id", "finished")
+    add(tmp_path, "--coord", "R5·T2", "--title", "Given up", "--id", "given-up")
+    add(tmp_path, "--coord", "R6·T1", "--title", "Open", "--id", "open", "--depends", "finished", "given-up")
+    for argv in (["done", "finished"], ["drop", "given-up", "--why", "no need"]):
+        assert run(tmp_path, *argv, "--repo", "sample", "--seat", "claude")[0] == 0
+
+
+def test_json_leaves_out_history_and_closed_items_and_says_so(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    _board(tmp_path)
+    for cmd in (["view"], ["view", "--compact"], ["list"]):
+        _, out = run(tmp_path, *cmd, "--repo", "sample")
+        assert [i["id"] for i in out["items"]] == ["open"], cmd
+        assert "history" not in out["items"][0] and "lines" not in out
+        # "finished" is done and "given-up" never will be. Neither is in this reply, so the reply has to say which.
+        assert out["items"][0]["waiting_on"] == ["given-up"]
+        assert out["left_out"]["closed"].startswith("2 ") and "show" in out["left_out"]["history"]
+    _, out = run(tmp_path, "view", "--repo", "sample", "--closed")
+    assert len(out["items"]) == 3 and "closed" not in out["left_out"]
+    _, out = run(tmp_path, "view", "--repo", "sample", "--include-history")
+    assert out["items"][0]["history"][0]["action"] == "add"
+    _, out = run(tmp_path, "view", "--repo", "sample", "--depth", "D2")
+    assert "left_out" not in out and len(out["items"]) == 3 and all(i["history"] for i in out["items"]) and out["lines"]
+    # Nothing was removed from the record itself.
+    assert run(tmp_path, "show", "finished", "--repo", "sample")[1]["item"]["history"]
+
+
+def test_pulse_names_this_seats_work_and_reviews_only(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    add(tmp_path, "--coord", "R5·T1", "--title", "Mine", "--status", "in-progress", "--id", "mine")
+    add(tmp_path, "--coord", "R5·T2", "--title", "Read me", "--status", "review-needed", "--owner", "mira", "--id", "read-me")
+    add(tmp_path, "--coord", "R6·T1", "--title", "Not mine", "--owner", "neon", "--status", "in-progress", "--id", "theirs")
+    _, out = run(tmp_path, "view", "--repo", "sample", "--depth", "D0", "--seat", "claude")
+    assert [i["id"] for i in out["yours"]] == ["mine"] and [i["id"] for i in out["review_wanted"]] == ["read-me"]
+    assert "theirs" not in json.dumps(out) and out["counts"]["in-progress"] == 2
+    _, shown = text(tmp_path, "view", "--repo", "sample", "--depth", "D0", "--seat", "claude")
+    assert "mine" in shown and "read-me" in shown and "theirs" not in shown
+
+
+def test_compact_board_keeps_every_decision(tmp_path, monkeypatch):
+    """menu_check on the board: what a seat decides about one item must survive the compact reply."""
+    import menu_check as mc
+
+    quiet = {"can_start": True, "waiting_on": [], "take_over": False, "holder": None, "review_it": False}
+    late = "2026-12-14T00:00:00Z"
+
+    def dep(root, close):
+        add(root, "--coord", "R5·T1", "--title", "First", "--status", "in-progress", "--id", "first")
+        assert run(root, *close, "--repo", "sample", "--seat", "claude", "--as-of", T0)[0] == 0
+        assert run(root, "note", "it", "--depends", "first", "--repo", "sample", "--seat", "claude", "--as-of", T0)[0] == 0
+
+    def freeze(root):
+        with redirect_stdout(io.StringIO()):
+            assert mf.main(["--root", str(root), "freeze", "--seat", "neon", "--scope", "R6·T1", "--ttl", "60", "--as-of", late]) == 0
+
+    def step(root, *argv, seat="neon", at=T0):
+        assert run(root, argv[0], "it", *argv[1:], "--repo", "sample", "--seat", seat, "--as-of", at)[0] == 0
+
+    states = {}
+    for name, change, effect in (
+        ("free", lambda r: None, {}),
+        ("needs finished work", lambda r: dep(r, ["done", "first"]), {}),
+        ("needs dropped work", lambda r: dep(r, ["drop", "first", "--why", "no"]), {"can_start": False, "waiting_on": ["first"]}),
+        ("frozen", freeze, {"can_start": False, "holder": "neon"}),
+        ("held", lambda r: step(r, "claim", at=late), {"can_start": False, "holder": "neon"}),
+        ("held and stale", lambda r: step(r, "claim"), {"can_start": False, "holder": "neon", "take_over": True}),
+        ("wants a reader", lambda r: (step(r, "claim"), step(r, "review", at=late)), {"can_start": False, "holder": "neon", "review_it": True}),
+    ):
+        root = tmp_path / name.replace(" ", "-")
+        root.mkdir()
+        _workspace(root, monkeypatch)
+        add(root, "--coord", "R6·T1", "--title", "It", "--id", "it")
+        change(root)
+        _, out = run(root, "view", "--repo", "sample", "--as-of", late)
+        item = next(i for i in out["items"] if i["id"] == "it")
+        states[name] = {"packet": item, "decisions": {**quiet, **effect}}
+    result = mc.check(states, ["created_utc", "updated_utc", "updated_by"])
+    assert result["exact"], mc.render(result)
+    assert [s["states"] for s in result["split"]] == [["free", "needs finished work"], ["frozen", "held"]]

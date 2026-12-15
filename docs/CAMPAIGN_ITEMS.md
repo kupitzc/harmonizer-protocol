@@ -41,6 +41,7 @@ Item record (`harmonizer.campaign_item.v1`):
 | `needs_review` | Cannot close until a seat other than the owner reads it |
 | `blocked_on`, `depends_on` | What it waits for; items that must be done first |
 | `links`, `commits` | Repo-relative paths or URLs; commit IDs |
+| `reviewed_commits` | Commits the reader vouched for, fixed when they close the review |
 | `history` | Last 40 transitions: time, acting seat, action, status, note |
 
 Text passes the same guard as seat flags: no personal user paths, `local_private` references or secrets. Links must be repo-relative or URLs.
@@ -57,6 +58,7 @@ Text passes the same guard as seat flags: no personal user paths, `local_private
 
 ```text
 campaign.py --repo <id> view [--all] [--seat me]       grid + open items, live freezes, stale claims
+campaign.py --repo <id> view --depth D0 --seat me       counts, your items, reviews you may take
 campaign.py --repo <id> list [--status ...] [--closed]  one line per item
 campaign.py --repo <id> show <item>                      record and history
 campaign.py --repo <id> add --coord R34.T3 --title "..." [--next ...] [--review] [--for lead]
@@ -64,6 +66,8 @@ campaign.py --repo <id> add --coord R34.T3 --title "..." [--next ...] [--review]
 campaign.py --repo <id> claim|start|review|block|done|drop|release|note <item> --seat <seat> ...
 campaign.py --repo <id> render                           rewrite CAMPAIGN.md
 ```
+
+With `--json`, `view` and `list` give open items without their history. `left_out` says what's missing and how to get it: `--closed`, `--include-history`, or `view --depth D2` for everything. An item's `waiting_on`, `stale` and `freeze` appear only when they apply.
 
 `--seat` defaults to `HZM_SEAT`. Exit codes match `matrix_freeze.py`: 0 pass, 1 fail, 2 usage, 4 conflict.
 
@@ -85,8 +89,18 @@ Glyphs: `o` planned, `c` claimed, `>` in progress, `R` review needed (`R ?` unti
 1. `seat_flag.py pickup --seat me --repo <id>`: read the campaign block.
 2. `campaign.py --repo <id> claim <item> --seat me` (or `start <item> --freeze 60` when editing now).
 3. Work. `note <item> --next "..."` when the next step changes; `block <item> --why "..."` when stuck.
-4. `review <item>` for work that needs a reader, otherwise `done <item> --commit <sha>`.
+4. `review <item>` for work that needs a reader, otherwise `done <item> --commit <sha>`. List the commits first with `note <item> --commit <sha>`, using at least seven characters of each ID.
 5. Share these records only through the project's authorized private coordination storage.
+
+## Reviews and the commit log
+
+A commit can't be edited after someone reviews it, so its `Audited-by: none` line stays. `seat_commit.py log` fills the gap from this board. When a reader closes a review, the commits they name with `done --commit` count as audited. If they name none, the commits listed at that moment count. A commit linked afterwards doesn't. The reader must also be a different seat and model family from the commit's `Built-by`.
+
+Before a push, this exits 1 if any commit going out has no independent audit:
+
+```text
+seat_commit.py log --repo <id> --range origin/main..HEAD --unaudited --check
+```
 
 ## Not in scope
 

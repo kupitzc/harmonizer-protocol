@@ -8,16 +8,20 @@ decisions in each, this reports:
   merged   two states call for different decisions but get the same packet. The packet is missing something.
   split    two states call for the same decisions but get different packets. The packet carries something unneeded.
   unused   packet fields that can be dropped, one at a time, without merging anything.
+  untested questions with the same answer in every state. A pass says nothing about them, so add a state.
 
 "No merged pairs" is the exactness condition of R38 (Proposition 1). Adding "no split pairs" makes it the coarsest
-exact packet: it separates nothing the reader doesn't need. It can still be worded at length. Both are checked only on the states supplied: a pass is evidence about those
-states, not a proof about every workspace.
+exact packet: it separates nothing the reader doesn't need. It can still be worded at length. Both are checked only
+on the states supplied: a pass is evidence about those states, not a proof about every workspace. The usual way to
+fool it is a missing near miss: next to "an item is reserved for me", include "an item is reserved for someone else".
 
 Keep pins (commit hashes, timestamps, message IDs) out of the comparison with --pin. They are for tracing, and
 they change when no decision does.
 
 Usage:
   python tools/menu_check.py check cases.json [--pin repo_head --pin updated_utc] [--allow-split] [--json]
+
+Exit codes: 0 pass, 1 a merged or split pair or an untested question, 2 the cases can't be read.
 
 cases.json: {"states": {"name": {"packet": {...}, "decisions": {"question": answer}}}, "pins": ["repo_head"]}
 """
@@ -45,6 +49,23 @@ def strip_pins(value: Any, pins: frozenset[str]) -> Any:
     if isinstance(value, (list, tuple)):
         return [strip_pins(v, pins) for v in value]
     return value
+
+
+def _all_keys(value: Any) -> set[str]:
+    if isinstance(value, Mapping):
+        return set(value).union(*(_all_keys(v) for v in value.values()))
+    if isinstance(value, (list, tuple)):
+        return set().union(*(_all_keys(v) for v in value))
+    return set()
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict:
+    """JSON keeps only the last of two equal keys, which would silently drop a state."""
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        names = [k for k, _ in pairs]
+        raise ValueError(f"Named twice: {', '.join(sorted({n for n in names if names.count(n) > 1}))}")
+    return out
 
 
 def check(states: Mapping[str, Mapping[str, Any]], pins: list[str] | tuple[str, ...] = ()) -> dict:
@@ -80,6 +101,9 @@ def check(states: Mapping[str, Mapping[str, Any]], pins: list[str] | tuple[str, 
     if not merged and all(isinstance(p, dict) for p in packets.values()):
         unused = [f for f in sorted(set().union(*packets.values())) if not merges_without({f})]
     classes = len(set(want.values()))
+    present: set[str] = set()
+    for s in states.values():
+        present |= _all_keys(s["packet"])
     return {
         "exact": not merged,
         "coarsest": not merged and not split,
@@ -92,7 +116,13 @@ def check(states: Mapping[str, Mapping[str, Any]], pins: list[str] | tuple[str, 
         "merged": merged,
         "split": split,
         "unused_fields": unused,
+        "untested": sorted(q for q in menu if len({_key(s["decisions"][q]) for s in states.values()}) == 1),
+        "unmatched_pins": sorted(pinned - present),
     }
+
+
+def passes(r: dict, *, allow_split: bool = False) -> bool:
+    return (r["coarsest"] or (r["exact"] and allow_split)) and not r["untested"]
 
 
 def render(r: dict) -> str:
@@ -105,6 +135,10 @@ def render(r: dict) -> str:
         out.append(f"  MISSING  {m['states'][0]} and {m['states'][1]} look the same; reader can't settle: {', '.join(m['lost'])}")
     for s in r["split"]:
         out.append(f"  EXTRA    {s['states'][0]} and {s['states'][1]} look different; the decisions are the same")
+    if r["untested"]:
+        out.append(f"  UNTESTED the answer never changes, so add a state for: {', '.join(r['untested'])}")
+    if r["unmatched_pins"]:
+        out.append(f"  Pins that match no field: {', '.join(r['unmatched_pins'])}")
     if r["unused_fields"]:
         out.append(f"  Droppable one at a time: {', '.join(r['unused_fields'])}")
     return "\n".join(out)
@@ -122,13 +156,13 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     try:
-        doc = json.loads(args.cases.read_text(encoding="utf-8"))
+        doc = json.loads(args.cases.read_text(encoding="utf-8"), object_pairs_hook=_no_repeats)
         result = check(doc["states"], [*doc.get("pins", []), *args.pin])
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, ensure_ascii=False) if args.json else render(result))
-    return 0 if result["coarsest"] or (result["exact"] and args.allow_split) else 1
+    return 0 if passes(result, allow_split=args.allow_split) else 1
 
 
 if __name__ == "__main__":
