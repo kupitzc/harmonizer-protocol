@@ -1087,13 +1087,13 @@ def _packet_campaign_slice(
         seat_low = seat.lower()
         my_items: list[dict] = []
         eligible: list[dict] = []
+        try:
+            freezes = campaign.freeze_view(ctx.root, now)
+        except (OSError, ValueError, TypeError, KeyError):
+            freezes = None  # freeze_conflicts below hits the same error and falls back
         for item in sorted(items.values(), key=campaign._sort_key):
             status = item["status"]
             if status in ("done", "dropped"):
-                continue
-            if filter_coords and not any(
-                _coord_overlaps(sc, filter_coords) for sc in item["scopes"]
-            ):
                 continue
 
             # Actionable items owned by, reserved for, or claimed for review by this seat.
@@ -1113,7 +1113,16 @@ def _packet_campaign_slice(
                 for opt_key in ("owner", "reviewer", "for_seat", "blocked_on", "next_step"):
                     if item.get(opt_key):
                         my_entry[opt_key] = item[opt_key]
+                # Reserved but not ready is a different decision from ready to start.
+                if waiting := campaign._waiting_on(item, items):
+                    my_entry["waiting_on"] = waiting
                 my_items.append(my_entry)
+                continue
+
+            # --coord narrows the reviews on offer, never the work this seat already holds.
+            if filter_coords and not any(
+                _coord_overlaps(sc, filter_coords) for sc in item["scopes"]
+            ):
                 continue
 
             if status != "review-needed" or item.get("reviewer"):
@@ -1124,7 +1133,7 @@ def _packet_campaign_slice(
             if owner and independence_issue(root, owner, seat):
                 continue
             try:
-                frozen = bool(campaign.freeze_conflicts(ctx.root, seat, item["scopes"], now))
+                frozen = bool(campaign.freeze_conflicts(ctx.root, seat, item["scopes"], now, freezes))
             except (OSError, ValueError, TypeError, KeyError):
                 frozen = any(
                     str(fr.get("seat") or "").lower() != seat_low
@@ -1733,6 +1742,7 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                 print(
                     f"  * {item['id']} [{item['status']} · {' '.join(item['scopes'])}]: "
                     f"{item['title']}{tail}"
+                    + (f" (after {', '.join(item['waiting_on'])})" if item.get("waiting_on") else "")
                 )
         if reviews:
             more = (
