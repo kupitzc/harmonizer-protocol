@@ -610,7 +610,7 @@ HUD_HTML = r"""<!DOCTYPE html>
 
   /* Section Headers */
   .sec-head {
-    display: flex; align-items: center; justify-content: space-between;
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;
     margin: 14px 2px 9px; font-family: var(--mono); font-size: 11px;
     letter-spacing: 0.12em; color: var(--muted); text-transform: uppercase;
   }
@@ -689,11 +689,12 @@ HUD_HTML = r"""<!DOCTYPE html>
 
   /* Middle Split Grid: Campaigns + Seat Radar */
   .mid-grid {
-    display: grid; grid-template-columns: 1.15fr 1fr; gap: 12px; margin-top: 14px;
+    display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 12px; margin-top: 14px;
   }
-  @media (max-width: 980px) { .mid-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 980px) { .mid-grid { grid-template-columns: minmax(0, 1fr); } }
 
   .panel {
+    min-width: 0; overflow: hidden;
     border-radius: 14px; padding: 14px 16px;
     background: var(--panel); border: 1px solid var(--border);
   }
@@ -740,7 +741,7 @@ HUD_HTML = r"""<!DOCTYPE html>
   .beast-toggle {
     width: 100%; border: 0; background: linear-gradient(90deg, rgba(20,241,217,0.09), rgba(192,132,252,0.10), rgba(217,83,60,0.09));
     color: var(--text); padding: 12px 16px; cursor: pointer;
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; text-align: left;
     font-family: var(--mono); font-size: 12px; font-weight: 700; letter-spacing: 0.09em;
   }
   .beast-toggle:hover { filter: brightness(1.15); }
@@ -963,7 +964,7 @@ function renderFrontier(cards) {
             </svg>
             <div class="ring-val">
               <span class="ring-num">${shownPct}</span>
-              <span class="ring-lbl">${c.platform === "local_oss" ? "FREE VRAM" : (c.anchored ? "AVAIL" : "SET %")}</span>
+              <span class="ring-lbl">${c.platform === "local_oss" ? "VRAM" : (c.anchored ? "AVAIL" : "SET %")}</span>
             </div>
           </div>
           <div class="vstats">${statsHtml}</div>
