@@ -131,6 +131,17 @@ python -B tools/campaign_inbox.py dispatch --purge
 
 Every dispatch archives a verbatim timestamped copy under `human-project-management/archive/`, appends project blocks to `projects/<slug>/HUMAN_NOTES.md`, delivers seat directives to `seat_bus.py` (`_global` `inbox--<seat>`), refreshes `human-project-management/INDEX.md`, and optionally resets the drop-box buffer in place.
 
+## Live RGB allocation & campaign HUD (`cockpit_hud.py`)
+
+Monitor frontier vendor pools (`google` / Antigravity, `gemini_app`, `openai`, `anthropic`, and local GPU / Ollama), active seat flags, matrix freezes, campaign hubs, publish channel readiness, and the expandable 11-vendor free-compute swarmer drawer from a zero-dependency loopback dashboard (`http://127.0.0.1:8787/`):
+
+```sh
+python -B tools/cockpit_hud.py
+python -B tools/cockpit_hud.py --once
+```
+
+Loopback-only by default, CSRF-protected for inline `alloc_watch.py` anchor calibration, zero external CDN calls, and auto-paused whenever the browser tab is hidden.
+
 ## Optional open checks
 
 The free Harmonizer Protocol distribution supplies the separate `hzm` command. From a trusted installation, a human can run `hzm check identity.json --seat writer --seat reviewer --skip-disk --json` on a local HZM identity declaration. Zero means the requested static checks passed. A failed or incomplete check calls for inspecting the stated gap. Follow the upstream instructions for disk checks. A registered seat has no automatic access to a person's records.
