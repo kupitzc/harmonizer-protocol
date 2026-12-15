@@ -302,6 +302,34 @@ def test_reviews_need_another_seat_and_model_family(tmp_path, monkeypatch):
     assert code == 0 and out["item"]["status"] == "done"
 
 
+def test_work_reserved_for_a_seat_can_still_be_reviewed_by_another(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    monkeypatch.delenv("HZM_ADAPTERS_FILE", raising=False)
+    base = ["--repo", "sample"]
+    add(tmp_path, "--coord", "R5·T3", "--title", "Neon's prediction", "--for", "neon", "--id", "predict")
+    # The reservation covers the work itself.
+    assert run(tmp_path, "claim", "predict", *base, "--seat", "claude")[0] == 4
+    assert run(tmp_path, "claim", "predict", *base, "--seat", "neon")[0] == 0
+    assert run(tmp_path, "review", "predict", *base, "--seat", "neon")[0] == 0
+    # The author still can't review it, but an outside seat now can.
+    assert run(tmp_path, "done", "predict", *base, "--seat", "neon-2")[0] == 4
+    _code, out = run(tmp_path, "next-review", *base, "--seat", "claude")
+    assert [i["id"] for i in out["items"]] == ["predict"]
+    assert run(tmp_path, "done", "predict", *base, "--seat", "claude")[0] == 0
+
+    # A review reserved for one seat stays reserved.
+    add(tmp_path, "--coord", "R5·T1", "--title", "Read by Claude", "--review", "--for", "claude",
+        "--id", "read")
+    assert run(tmp_path, "claim", "read", *base, "--seat", "mira")[0] == 4
+    assert run(tmp_path, "claim", "read", *base, "--seat", "claude")[0] == 0
+
+    # Colin's sign-offs are never open to a seat.
+    add(tmp_path, "--coord", "R6", "--title", "Sign-off", "--status", "review-needed", "--owner", "colin",
+        "--for", "colin", "--id", "signoff")
+    assert run(tmp_path, "claim", "signoff", *base, "--seat", "claude")[0] == 4
+    assert run(tmp_path, "done", "signoff", *base, "--seat", "claude")[0] == 4
+
+
 def test_family_exclusion_and_repo_before_subcommand(tmp_path, monkeypatch):
     _workspace(tmp_path, monkeypatch)
     add(tmp_path, "--coord", "R6·T3", "--title", "Independent read of Mira's draft", "--not",

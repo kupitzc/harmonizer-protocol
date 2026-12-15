@@ -272,8 +272,13 @@ def _log(item: dict, stamp: str, seat: str, action: str, note: str) -> None:
 
 
 def _excluded(item: dict, seat: str, root: Path | None = None) -> str | None:
-    if item.get("for_seat") and seat != item["for_seat"]:
-        return f"{item['id']} is for {item['for_seat']}"
+    holder = item.get("for_seat")
+    if holder and seat != holder:
+        # The hold covers doing the work. Once the holder asks for a review, someone else has to
+        # read it. A hold for Colin, or for a chosen reader, never opens.
+        wants_reader = item.get("status") == "review-needed" and holder == item.get("owner")
+        if not wants_reader or sf.seat_family(root, holder) == "human":
+            return f"{item['id']} is for {holder}"
     for pattern in item.get("not_seats", []):
         # "family:openai" excludes every seat of that model family (e.g. the drafter's).
         if pattern.startswith("family:"):
