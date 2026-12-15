@@ -126,3 +126,79 @@ def test_refuses_vault_inside_root(
     rc = cockpit_init.main(["--root", str(root), "--vault", str(bad_vault), "--non-interactive"])
     assert rc == 2
     assert "inside HZM_ROOT" in capsys.readouterr().err
+
+
+def test_install_shims_windows_posix_and_idempotent_shell_rc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "ws"
+    vault = tmp_path / "vault"
+    win_bin = tmp_path / "win_bin"
+    posix_bin = tmp_path / "posix_bin"
+    monkeypatch.setattr(cockpit_hud, "_probe_nvidia_gpu", lambda: {"available": False})
+
+    # Opt-in --install-shims with --no-persist-env (zero Registry / host rc mutation!)
+    rc = cockpit_init.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "--install-shims",
+            "--bin-dir",
+            str(win_bin),
+            "--no-persist-env",
+            "--non-interactive",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "hzm-hud" in payload["shims"]["commands"]
+    assert "hzm-swarm" in payload["shims"]["commands"]
+    assert "env_persisted" not in payload
+
+    # Explicit POSIX shim generation check
+    posix_res = cockpit_init.install_shims(
+        tools_dir=TOOLS_DIR,
+        root=root,
+        vault=vault,
+        bin_dir=posix_bin,
+        platform_name="posix",
+    )
+    assert posix_res["platform"] == "posix"
+    hud_sh = (posix_bin / "hzm-hud").read_text(encoding="utf-8")
+    assert "--detach" in hud_sh and "cockpit_hud.py" in hud_sh
+
+    # Explicit Windows shim generation check
+    win_res = cockpit_init.install_shims(
+        tools_dir=TOOLS_DIR,
+        root=root,
+        vault=vault,
+        bin_dir=win_bin,
+        platform_name="nt",
+    )
+    assert win_res["platform"] == "windows"
+    hud_cmd = (win_bin / "hzm-hud.cmd").read_text(encoding="utf-8")
+    assert "--detach" in hud_cmd and "--stop" in hud_cmd
+
+    # Refuse bin-dir inside a Git repository
+    bad_git = tmp_path / "git_bin"
+    (bad_git / ".git").mkdir(parents=True)
+    with pytest.raises(ValueError, match="inside Git repository"):
+        cockpit_init.install_shims(
+            tools_dir=TOOLS_DIR,
+            root=root,
+            vault=vault,
+            bin_dir=bad_git / "bin",
+        )
+
+    # Idempotent POSIX shell rc persistence (updating twice writes block once)
+    rc_file = tmp_path / ".bashrc"
+    rc_file.write_text("# user alias\nalias ll='ls -la'\n", encoding="utf-8")
+    cockpit_init.persist_user_env(root=root, vault=vault, bin_dir=posix_bin, rc_file=rc_file)
+    cockpit_init.persist_user_env(root=root, vault=vault, bin_dir=posix_bin, rc_file=rc_file)
+    rc_text = rc_file.read_text(encoding="utf-8")
+    assert rc_text.count("# >>> harmonizer-cockpit >>>") == 1
+    assert "alias ll='ls -la'" in rc_text
+    assert str(root) in rc_text

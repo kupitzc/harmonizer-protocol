@@ -98,11 +98,11 @@ For a first task, confirm the current revision and assigned files. Record the wo
 ### Stand up the Open-Source Cockpit locally ([5-minute walkthrough](cockpit/GETTING_STARTED.md))
 
 ```sh
-# 1. Guided 60-second setup: sets private/public/local-only boundaries, auth vault & drop-box
+# 1. Guided 60-second setup (choose [1] Manual copy-paste OR [2] --floodgates full auto)
 python -B cockpit/tools/cockpit_init.py
 
-# 2. Launch the Live RGB Alloc, CPU/GPU & Campaign HUD (http://127.0.0.1:8787/)
-python -B cockpit/tools/cockpit_hud.py --detach
+# 2. Launch the silent Live RGB Alloc, CPU/GPU & Campaign HUD (http://127.0.0.1:8787/)
+python -B cockpit/tools/cockpit_hud.py --detach   # or `hzm-hud` after --floodgates
 
 # 3. Rehearse a synthetic two-editor handoff or run the Cockpit test suite (zero setup)
 python -B cockpit/tools/demo.py

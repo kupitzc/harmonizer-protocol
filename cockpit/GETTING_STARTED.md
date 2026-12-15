@@ -4,23 +4,33 @@ Zero external Python dependencies (Python 3.11+ stdlib only). Follow these five 
 
 ---
 
-## Step 1 — Run the 60-Second Workspace Bootstrapper
+## Step 1 — Run the 60-Second Workspace Bootstrapper (Choose Your Automation Level)
 
-Clone `harmonizer-cockpit` (or `harmonizer-protocol`) and run the guided setup script:
+Clone `harmonizer-cockpit` (or `harmonizer-protocol`) and run the guided setup script — it asks whether you want **Option 1: Manual copy-paste** (zero edits to your shell profile, PATH, or Windows Registry) or **Option 2: Open the floodgates** (installs global `hzm-hud`, `hzm-flag`, `hzm-swarm`, `hzm-publish`, `hzm-inbox` commands into `~/.local/bin`, persists `HZM_ROOT` / `HZM_AUTH_DIR`, and launches the silent RGB HUD automatically):
 
 ```sh
+# Guided interactive setup (prompts for boundaries + Manual vs Floodgates mode)
 python -B tools/cockpit_init.py
 ```
 
-*(Non-interactive example:)*
+*(Non-interactive examples:)*
 
 ```sh
+# Path A — Manual / zero-surprise (touches ONLY --root and --vault; prints copy-paste env lines)
 python -B tools/cockpit_init.py \
   --root ~/my-cockpit \
   --private-repo lab=~/code/my-private-lab \
   --public-repo site=~/code/my-public-site \
   --local-only vault=~/my-cockpit/local_private \
   --non-interactive
+
+# Path B — Open the floodgates (also installs global hzm-* commands, persists env/PATH, launches HUD)
+python -B tools/cockpit_init.py \
+  --root ~/my-cockpit \
+  --private-repo lab=~/code/my-private-lab \
+  --public-repo site=~/code/my-public-site \
+  --local-only vault=~/my-cockpit/local_private \
+  --floodgates --non-interactive
 ```
 
 What this sets up and verifies automatically:
