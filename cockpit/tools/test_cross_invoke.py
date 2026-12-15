@@ -750,3 +750,123 @@ def test_openai_compat_api_security_and_local_loopback_audit(tmp_path: Path, mon
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_guide_mode_ref_none_and_prompt_budget_warning(tmp_path: Path) -> None:
+    root = _make_workspace(tmp_path)
+    mirror = root / "guides"
+    subprocess.run(["git", "init", "-q", str(mirror)], check=True)
+    (root / "pub" / "README.md").write_text("SECRET_GUIDE_BODY " * 80, encoding="utf-8")
+    (root / "pub" / "USAGE.md").write_text("USAGE_GUIDE_BODY " * 40, encoding="utf-8")
+    project_guide.sync(root, "pub-proj", "README.md", "USAGE.md", mirror)
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(
+            seat="mock-cli",
+            driver="claude_cli",
+            binary="/bin/claude",
+            model="sonnet",
+            model_family="anthropic",
+            hosting="cloud",
+            supports_write=True,
+            enforceable_read_only=True,
+        ),
+    )
+
+    inline_res = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="mock-cli",
+        repo_arg="pub-proj",
+        prompt="Short task",
+        authorized_by="colin",
+        dry_run=True,
+        guide_mode="inline",
+    )
+    ref_res = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="mock-cli",
+        repo_arg="pub-proj",
+        prompt="Short task",
+        authorized_by="colin",
+        dry_run=True,
+        guide_mode="ref",
+    )
+    none_res = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="mock-cli",
+        repo_arg="pub-proj",
+        prompt="Short task",
+        authorized_by="colin",
+        dry_run=True,
+        guide_mode="none",
+    )
+    assert "SECRET_GUIDE_BODY" in inline_res["envelope_preview"]
+    assert "SECRET_GUIDE_BODY" not in ref_res["envelope_preview"]
+    assert "project_guide_ref=pub-proj" in ref_res["envelope_preview"]
+    assert ref_res["project_guide_sha256"] == inline_res["project_guide_sha256"]
+    assert ref_res["prompt_bytes"] < inline_res["prompt_bytes"]
+    assert none_res["project_guide_sha256"] is None
+    assert "project_guide_ref=" not in none_res["envelope_preview"]
+    assert ref_res["prompt_budget_warning"] is None
+
+    big_res = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="mock-cli",
+        repo_arg="pub-proj",
+        prompt="X" * 17000,
+        authorized_by="colin",
+        dry_run=True,
+        guide_mode="none",
+    )
+    assert big_res["prompt_bytes"] > cross_invoke.PROMPT_BUDGET_WARN_BYTES
+    assert big_res["prompt_budget_warning"] is not None
+    assert "--guide-mode ref" in big_res["prompt_budget_warning"]
+
+
+def test_timeout_salvages_partial_stdout_into_receipt_and_bus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _make_workspace(tmp_path)
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(
+            seat="slow-peer",
+            driver="command",
+            cmd_template=[sys.executable, "-c", "pass"],
+            model_family="openai",
+            hosting="cloud",
+            supports_write=False,
+            enforceable_read_only=True,
+        ),
+    )
+
+    def _fake_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd=args[0],
+            timeout=5,
+            output="PARTIAL REASONING: found bug in line 42 before timeout",
+            stderr="still thinking...",
+        )
+
+    monkeypatch.setattr(cross_invoke.subprocess, "run", _fake_timeout)
+    res = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="slow-peer",
+        repo_arg="priv-proj",
+        prompt="Audit line 42",
+        authorized_by="colin",
+        timeout_sec=5,
+        ignore_alloc=True,
+    )
+    assert res["status"] == "TIMEOUT"
+    assert res["exit_code"] == 124
+    assert "found bug in line 42" in (res["partial_output"] or "")
+    assert "[PARTIAL OUTPUT BEFORE TIMEOUT]" in res["reply_text"]
+    run_dir = Path(res["receipt_path"]).parent
+    assert "found bug in line 42" in (run_dir / "stdout.log").read_text(encoding="utf-8")
+    assert "still thinking..." in (run_dir / "stderr.log").read_text(encoding="utf-8")
+    inbox = seat_bus.list_inbox(root, repo_arg="priv-proj", seat="neon", unread_only=True)
+    assert any("found bug in line 42" in m["body"] for m in inbox["messages"])

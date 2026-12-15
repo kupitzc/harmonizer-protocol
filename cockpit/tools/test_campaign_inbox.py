@@ -130,3 +130,62 @@ def test_public_repo_mirror_refused(tmp_path: Path) -> None:
     root, _ = _make_workspace(tmp_path)
     with pytest.raises(ValueError, match="Privacy boundary"):
         campaign_inbox._ensure_public_safe_mirror(root, root / "pub_repo" / "HUMAN_NOTES.md")
+
+
+def test_raw_bytes_archived_and_directive_delivered_at_most_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, _hub = _make_workspace(tmp_path)
+    inbox = root / "active-campaign-plans.txt"
+    raw_bytes = b"\xef\xbb\xbfTop note.\r\nFor Pip: run audit once.\r\n"
+    inbox.write_bytes(raw_bytes)
+
+    # First dispatch (non-destructive)
+    rc1 = campaign_inbox.main(["--root", str(root), "dispatch", "--json"])
+    assert rc1 == 0
+    rec1 = json.loads(capsys.readouterr().out)
+    assert rec1["status"] == "dispatched"
+    assert rec1["purged"] is False
+    # Exact raw bytes preserved in archive (including BOM and CRLF)
+    assert Path(rec1["archive_file"]).read_bytes() == raw_bytes
+    assert len(rec1["dispatched_directives"]) == 1
+
+    # Second dispatch on same snapshot without --force is a clean noop
+    rc2 = campaign_inbox.main(["--root", str(root), "dispatch", "--json"])
+    assert rc2 == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "noop"
+
+    # Even a forced/retried dispatch on the same snapshot delivers each directive at most once
+    rc3 = campaign_inbox.main(["--root", str(root), "dispatch", "--force", "--json"])
+    assert rc3 == 0
+    rec3 = json.loads(capsys.readouterr().out)
+    assert rec3["dispatched_directives"] == []
+    assert len(rec3["skipped_directives"]) == 1
+    pip_inbox = seat_bus.list_inbox(root, repo_arg="_global", seat="pip", unread_only=True)
+    assert len(pip_inbox["messages"]) == 1
+
+
+def test_concurrent_edit_during_dispatch_prevents_purge_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, _ = _make_workspace(tmp_path)
+    inbox = root / "active-campaign-plans.txt"
+    inbox.write_text("For Pip: first task.\n", encoding="utf-8")
+
+    real_send = seat_bus.send_message
+
+    def _send_with_concurrent_human_edit(*args, **kwargs):
+        res = real_send(*args, **kwargs)
+        # Simulate the owner saving a brand-new note before --purge runs
+        inbox.write_text("For Pip: first task.\nFor Mira: brand new urgent note!\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(seat_bus, "send_message", _send_with_concurrent_human_edit)
+    rc = campaign_inbox.main(["--root", str(root), "dispatch", "--purge", "--json"])
+    assert rc == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["status"] == "dispatched"
+    assert receipt["purged"] is False
+    assert receipt["purge_skipped"] == "concurrent_edit_detected"
+    # Newer human text was preserved intact
+    assert "brand new urgent note!" in inbox.read_text(encoding="utf-8")

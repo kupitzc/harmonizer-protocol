@@ -34,14 +34,16 @@ import json
 import os
 import secrets
 import shutil
-import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -55,6 +57,9 @@ import publish_gate
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+HUD_APP_ID = "harmonizer_cockpit_hud"
+ENV_INSTANCE_ID = "HZM_HUD_INSTANCE_ID"
+ENV_SHUTDOWN_TOKEN = "HZM_HUD_SHUTDOWN_TOKEN"
 
 # Estimated free daily request/call budget used strictly as a visual gauge denominator
 # (honestly labeled as estimated daily free headroom in the UI).
@@ -1493,7 +1498,15 @@ setInterval(refresh, 3000);
 """
 
 
-def make_handler(root: Path, csrf_token: str, cache: _CacheBox) -> type[http.server.BaseHTTPRequestHandler]:
+def make_handler(
+    root: Path,
+    csrf_token: str,
+    cache: _CacheBox,
+    *,
+    instance_id: str = "",
+    shutdown_token: str = "",
+    shutdown_cb: Callable[[], None] | None = None,
+) -> type[http.server.BaseHTTPRequestHandler]:
     html_bytes = HUD_HTML.replace("__CSRF_TOKEN__", csrf_token).encode("utf-8")
 
     class _HUDHandler(http.server.BaseHTTPRequestHandler):
@@ -1516,6 +1529,17 @@ def make_handler(root: Path, csrf_token: str, cache: _CacheBox) -> type[http.ser
                 self.end_headers()
                 self.wfile.write(html_bytes)
                 return
+            if path == "/api/health":
+                self._send_json(
+                    200,
+                    {
+                        "app": HUD_APP_ID,
+                        "instance_id": instance_id,
+                        "pid": os.getpid(),
+                        "root": str(root),
+                    },
+                )
+                return
             if path == "/api/state":
                 self._send_json(200, collect_telemetry(root, cache=cache))
                 return
@@ -1533,6 +1557,18 @@ def make_handler(root: Path, csrf_token: str, cache: _CacheBox) -> type[http.ser
 
         def do_POST(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/shutdown":
+                supplied = (self.headers.get("X-HZM-Shutdown-Token") or "").strip()
+                if not shutdown_token or not hmac.compare_digest(supplied, shutdown_token):
+                    self._send_json(403, {"error": "invalid shutdown token"})
+                    return
+                self._send_json(
+                    200,
+                    {"status": "shutting_down", "instance_id": instance_id, "pid": os.getpid()},
+                )
+                if shutdown_cb is not None:
+                    threading.Thread(target=shutdown_cb, daemon=True).start()
+                return
             if path != "/api/anchor":
                 self._send_json(404, {"error": "not found"})
                 return
@@ -1572,6 +1608,10 @@ def _pid_file(root: Path) -> Path:
     return root / "audit_lane" / "cockpit_hud.pid"
 
 
+def _url_host(host: str) -> str:
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
 def _is_port_live(host: str, port: int, timeout: float = 0.4) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -1580,54 +1620,140 @@ def _is_port_live(host: str, port: int, timeout: float = 0.4) -> bool:
         return False
 
 
-def _write_pid_file(root: Path, pid: int, host: str, port: int) -> None:
+def _probe_hud_health(host: str, port: int, timeout: float = 0.6) -> dict[str, Any] | None:
+    """Return verified HUD health dict from ``GET /api/health``, or ``None`` if unreachable/non-HUD."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url = f"http://{_url_host(host)}:{port}/api/health"
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("app") != HUD_APP_ID:
+        return None
+    return data
+
+
+def _request_hud_shutdown(host: str, port: int, shutdown_token: str, timeout: float = 1.5) -> bool:
+    """Send token-authenticated ``POST /api/shutdown`` to a verified loopback HUD instance."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        f"http://{_url_host(host)}:{port}/api/shutdown",
+        data=b"",
+        headers={"X-HZM-Shutdown-Token": shutdown_token},
+        method="POST",
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return isinstance(data, dict) and data.get("status") == "shutting_down"
+    except (urllib.error.URLError, OSError, ValueError, TypeError):
+        return False
+
+
+def _write_pid_file(
+    root: Path,
+    pid: int,
+    host: str,
+    port: int,
+    *,
+    instance_id: str = "",
+    shutdown_token: str = "",
+) -> None:
     pf = _pid_file(root)
     pf.parent.mkdir(parents=True, exist_ok=True)
     if pf.is_symlink():
         return
-    pf.write_text(
-        json.dumps({"pid": pid, "host": host, "port": port, "utc": hzm_paths.utc_now_str()}),
-        encoding="utf-8",
+    hzm_paths.atomic_write_json(
+        pf,
+        {
+            "app": HUD_APP_ID,
+            "pid": pid,
+            "host": host,
+            "port": port,
+            "instance_id": instance_id,
+            "shutdown_token": shutdown_token,
+            "utc": hzm_paths.utc_now_str(),
+        },
     )
+    if os.name != "nt":
+        try:
+            os.chmod(pf, 0o600)
+        except OSError:
+            pass
 
 
-def _stop_daemon(root: Path) -> int:
+def _stop_daemon_detailed(root: Path, *, wait_timeout: float = 3.0) -> tuple[int, str]:
+    """Stop a verified HUD instance via ``POST /api/shutdown``; never blindly kills an unverified PID."""
     pf = _pid_file(root)
     if not pf.is_file() or pf.is_symlink():
         print("Harmonizer HUD is not tracked as running (no PID file).")
-        return 0
+        return 0, "not_running"
     try:
         info = json.loads(pf.read_text(encoding="utf-8"))
         pid = int(info.get("pid") or 0)
-    except (OSError, ValueError, TypeError):
-        pid = 0
-    if pid <= 0:
-        pf.unlink(missing_ok=True)
-        print("Cleared invalid HUD PID file.")
-        return 0
-    stopped = False
-    if os.name == "nt":
-        proc = subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        host = str(info.get("host") or "").strip().lower()
+        port = int(info.get("port") or 0)
+        instance_id = str(info.get("instance_id") or "").strip()
+        shutdown_token = str(info.get("shutdown_token") or "").strip()
+    except (OSError, ValueError, TypeError, AttributeError):
+        pid, host, port, instance_id, shutdown_token = 0, "", 0, "", ""
+
+    if pid <= 0 or port <= 0 or host not in ALLOWED_LOOPBACK_HOSTS or not instance_id or not shutdown_token:
+        print(
+            f"error: stale or unverified HUD PID file at {pf} (missing instance identity/token); "
+            "refused blind PID termination.",
+            file=sys.stderr,
         )
-        stopped = proc.returncode == 0
-    else:
-        try:
-            os.kill(pid, signal.SIGTERM)
-            stopped = True
-        except OSError:
-            stopped = False
-    pf.unlink(missing_ok=True)
-    if stopped:
-        print(f"Stopped Harmonizer Live Alloc HUD (pid={pid}).")
-    else:
-        print(f"HUD process pid={pid} was already stopped; cleaned stale PID file.")
-    return 0
+        return 1, "stale_identity"
+
+    health = _probe_hud_health(host, port, timeout=0.6)
+    if (
+        health is None
+        or str(health.get("instance_id") or "") != instance_id
+        or int(health.get("pid") or -1) != pid
+    ):
+        print(
+            f"error: HUD identity mismatch on {host}:{port} (saved pid={pid}, instance={instance_id[:8]}); "
+            f"refused blind PID termination. Remove stale {pf} after confirming no HUD is running.",
+            file=sys.stderr,
+        )
+        return 1, "stale_identity"
+
+    if not _request_hud_shutdown(host, port, shutdown_token, timeout=1.5):
+        print(
+            f"error: verified HUD at {host}:{port} (pid={pid}) rejected or failed shutdown request.",
+            file=sys.stderr,
+        )
+        return 1, "shutdown_failed"
+
+    deadline = time.monotonic() + wait_timeout
+    while time.monotonic() < deadline:
+        cur = _probe_hud_health(host, port, timeout=0.3)
+        if cur is None or str(cur.get("instance_id") or "") != instance_id:
+            try:
+                if pf.is_file() and json.loads(pf.read_text(encoding="utf-8")).get("instance_id") == instance_id:
+                    pf.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+            print(f"Stopped Harmonizer Live Alloc HUD (pid={pid}, instance={instance_id[:8]}).")
+            return 0, "stopped"
+        time.sleep(0.08)
+
+    print(
+        f"error: HUD at {host}:{port} (pid={pid}) did not finish shutting down within {wait_timeout:.1f}s.",
+        file=sys.stderr,
+    )
+    return 1, "shutdown_failed"
+
+
+def _stop_daemon(root: Path, *, wait_timeout: float = 3.0) -> int:
+    code, _status = _stop_daemon_detailed(root, wait_timeout=wait_timeout)
+    return code
 
 
 def _pick_silent_python() -> str:
@@ -1641,13 +1767,44 @@ def _pick_silent_python() -> str:
     return sys.executable
 
 
-def _spawn_detached(root: Path, host: str, port: int, *, open_browser: bool) -> int:
-    url = f"http://{host}:{port}/"
-    if _is_port_live(host, port):
-        print(f"Harmonizer Live Alloc HUD is already running at {url}")
+def _terminate_child(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=1.5)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _spawn_detached(
+    root: Path,
+    host: str,
+    port: int,
+    *,
+    open_browser: bool,
+    wait_timeout: float = 4.5,
+) -> int:
+    url = f"http://{_url_host(host)}:{port}/"
+    existing = _probe_hud_health(host, port, timeout=0.5)
+    if existing is not None:
+        print(f"Harmonizer Live Alloc HUD is already running at {url} (pid={existing.get('pid')})")
         if open_browser:
             webbrowser.open(url)
         return 0
+    if _is_port_live(host, port, timeout=0.4):
+        print(
+            f"error: port {host}:{port} is already occupied by a non-HUD listener; refusing to launch.",
+            file=sys.stderr,
+        )
+        return 1
+
+    instance_id = secrets.token_hex(12)
+    shutdown_token = secrets.token_urlsafe(24)
     exe = _pick_silent_python()
     cmd = [
         exe,
@@ -1662,11 +1819,15 @@ def _spawn_detached(root: Path, host: str, port: int, *, open_browser: bool) -> 
         "--no-browser",
         "--foreground",
     ]
+    child_env = os.environ.copy()
+    child_env[ENV_INSTANCE_ID] = instance_id
+    child_env[ENV_SHUTDOWN_TOKEN] = shutdown_token
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
+        "env": child_env,
     }
     if os.name == "nt":
         flags = (
@@ -1678,16 +1839,27 @@ def _spawn_detached(root: Path, host: str, port: int, *, open_browser: bool) -> 
     else:
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **kwargs)
-    _write_pid_file(root, proc.pid, host, port)
-    deadline = time.monotonic() + 4.0
+    deadline = time.monotonic() + wait_timeout
+    confirmed: dict[str, Any] | None = None
     while time.monotonic() < deadline:
-        if _is_port_live(host, port, timeout=0.25):
-            break
         if proc.poll() is not None:
             print(f"error: background HUD exited early (code {proc.returncode}).", file=sys.stderr)
             return 1
+        health = _probe_hud_health(host, port, timeout=0.35)
+        if health is not None and str(health.get("instance_id") or "") == instance_id:
+            confirmed = health
+            break
         time.sleep(0.1)
-    print(f"Harmonizer Live Alloc HUD running silently in background at {url} (pid={proc.pid})")
+    if confirmed is None:
+        _terminate_child(proc)
+        print(
+            f"error: background HUD did not answer /api/health with matching instance identity within "
+            f"{wait_timeout:.1f}s; terminated unready child.",
+            file=sys.stderr,
+        )
+        return 1
+    confirmed_pid = int(confirmed.get("pid") or proc.pid)
+    print(f"Harmonizer Live Alloc HUD running silently in background at {url} (pid={confirmed_pid})")
     if open_browser:
         webbrowser.open(url)
     return 0
@@ -1729,19 +1901,47 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.restart:
-        _stop_daemon(root)
-        time.sleep(0.2)
+        stop_code, stop_status = _stop_daemon_detailed(root)
+        if stop_code != 0 or stop_status in ("stale_identity", "shutdown_failed"):
+            return 1
+        time.sleep(0.15)
         return _spawn_detached(root, host, args.port, open_browser=not args.no_browser)
 
     if args.detach and not args.foreground:
         return _spawn_detached(root, host, args.port, open_browser=not args.no_browser)
 
     csrf = secrets.token_urlsafe(24)
+    instance_id = (os.environ.get(ENV_INSTANCE_ID) or "").strip() or secrets.token_hex(12)
+    shutdown_token = (os.environ.get(ENV_SHUTDOWN_TOKEN) or "").strip() or secrets.token_urlsafe(24)
     cache = _CacheBox()
-    server = http.server.ThreadingHTTPServer((host, args.port), make_handler(root, csrf, cache))
+    server_box: list[http.server.ThreadingHTTPServer] = []
+
+    def _shutdown_server() -> None:
+        if server_box:
+            server_box[0].shutdown()
+
+    server = http.server.ThreadingHTTPServer(
+        (host, args.port),
+        make_handler(
+            root,
+            csrf,
+            cache,
+            instance_id=instance_id,
+            shutdown_token=shutdown_token,
+            shutdown_cb=_shutdown_server,
+        ),
+    )
+    server_box.append(server)
     actual_port = int(server.server_address[1])
-    _write_pid_file(root, os.getpid(), host, actual_port)
-    url = f"http://{host}:{actual_port}/"
+    _write_pid_file(
+        root,
+        os.getpid(),
+        host,
+        actual_port,
+        instance_id=instance_id,
+        shutdown_token=shutdown_token,
+    )
+    url = f"http://{_url_host(host)}:{actual_port}/"
     print(f"Harmonizer Live Alloc HUD running at {url} (Ctrl+C to stop)")
     if not args.no_browser:
         webbrowser.open(url)
@@ -1753,8 +1953,10 @@ def main(argv: list[str] | None = None) -> int:
         server.server_close()
         pf = _pid_file(root)
         try:
-            if pf.is_file() and json.loads(pf.read_text(encoding="utf-8")).get("pid") == os.getpid():
-                pf.unlink(missing_ok=True)
+            if pf.is_file():
+                saved = json.loads(pf.read_text(encoding="utf-8"))
+                if saved.get("instance_id") == instance_id:
+                    pf.unlink(missing_ok=True)
         except (OSError, ValueError):
             pass
     return 0

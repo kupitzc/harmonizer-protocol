@@ -5,18 +5,22 @@ Bridges a single canonical human scratchpad file (for example
 ``<HZM_ROOT>/active-campaign-plans.txt`` configured in
 ``<HZM_ROOT>/human-project-management/routing.json``) into:
 
-1. Verbatim timestamped archives under ``<hub>/archive/`` (never loses text).
+1. Exact raw-byte timestamped archives under ``<hub>/archive/`` (never loses text).
 2. Per-project human note logs under ``<hub>/projects/<slug>/HUMAN_NOTES.md``
    (workspace-local; never commits raw human notes into ``public`` checkouts).
 3. Seat-directed directives (``Pip, do X!``, ``For Mira: ...``, ``@claude ...``,
    ``Neon: ...``) dispatched straight to ``seat_bus.py`` (``inbox--<seat>`` on
-   ``_global``) AND logged under ``<hub>/seat_directives/<seat>.md``.
+   ``_global``) AND logged under ``<hub>/seat_directives/<seat>.md`` with
+   durable per-directive delivery IDs so concurrent or retried dispatches
+   deliver at most once.
 4. An auto-generated human master index ``<hub>/INDEX.md`` linking every project's
    notes, scripts, repo paths, and active directives.
 
-The canonical drop-box file stays permanently at its configured path. With
-``dispatch --purge``, its body is reset to a clean ready-to-type template ONLY
-after archival, project routing, and seat_bus delivery all succeed.
+The canonical drop-box file stays permanently at its configured path. Unattended
+polling should use non-destructive ``dispatch``. Reserve ``dispatch --purge``
+for deliberate interactive clears: it resets the body to a clean template ONLY
+after archival, project routing, and seat_bus delivery all succeed AND the file
+bytes still match the archived snapshot (newer concurrent edits are preserved).
 
 Commands:
   python -B tools/campaign_inbox.py init-hub [--inbox FILE] [--json]
@@ -49,8 +53,10 @@ PURGE_MARKER = "<!-- HZM-CAMPAIGN-INBOX-READY -->"
 PURGE_TEMPLATE = """\
 # Active Campaign Plans & Seat Directives
 <!-- HZM-CAMPAIGN-INBOX-READY -->
-# Drop free-form notes below, leave this file here, and let any seat (or Pip)
-# run `hzm-inbox dispatch --purge` to archive, route, and clear the buffer.
+# Drop free-form notes below and leave this file here. Unattended seats run
+# non-destructive `hzm-inbox dispatch`; use `hzm-inbox dispatch --purge` for
+# a deliberate interactive clear (archives exact raw bytes first and skips
+# purging if newer edits arrive mid-dispatch).
 #
 # Quick syntax (optional -- plain notes route to general/HUMAN_NOTES.md):
 #   Pip, do X!            | For Mira: ... | @claude ... | Neon: ...
@@ -438,32 +444,35 @@ def cmd_render_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def _directive_delivery_id(content_sha256: str, seat: str, raw_line: str, occurrence: int) -> str:
+    payload = f"{content_sha256}:{seat}:{occurrence}:{raw_line.strip()}".encode()
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
 def cmd_dispatch(args: argparse.Namespace) -> int:
     root = hzm_paths.discover_root(args.root)
     hub = resolve_hub_dir(root, args.hub)
     routing = load_routing(root, hub)
     inbox_path = resolve_inbox_path(root, routing, args.inbox)
-    if not inbox_path.is_file():
-        raise FileNotFoundError(f"Campaign inbox file not found: {inbox_path}")
-
-    raw_text = inbox_path.read_text(encoding="utf-8-sig")
-    parsed = parse_inbox_text(raw_text, routing)
-    if not parsed["has_content"]:
-        out = {"status": "noop", "reason": "inbox is already clean", "inbox_file": str(inbox_path)}
-        print(json.dumps(out, indent=2) if args.json else "Campaign inbox is already clean (nothing to dispatch).")
-        return 0
-
-    state = _load_state(hub)
-    if not args.force and state.get("last_dispatched_sha256") == parsed["content_sha256"]:
-        out = {
-            "status": "noop",
-            "reason": "content hash already dispatched (pass --force to re-dispatch)",
-            "content_sha256": parsed["content_sha256"],
-        }
-        print(json.dumps(out, indent=2) if args.json else "Content already dispatched (no-op; pass --force to re-run).")
-        return 0
 
     if args.dry_run:
+        if not inbox_path.is_file():
+            raise FileNotFoundError(f"Campaign inbox file not found: {inbox_path}")
+        raw_text = inbox_path.read_bytes().decode("utf-8-sig")
+        parsed = parse_inbox_text(raw_text, routing)
+        if not parsed["has_content"]:
+            out = {"status": "noop", "reason": "inbox is already clean", "inbox_file": str(inbox_path)}
+            print(json.dumps(out, indent=2) if args.json else "Campaign inbox is already clean (nothing to dispatch).")
+            return 0
+        state = _load_state(hub)
+        if not args.force and state.get("last_dispatched_sha256") == parsed["content_sha256"]:
+            out = {
+                "status": "noop",
+                "reason": "content hash already dispatched (pass --force to re-dispatch)",
+                "content_sha256": parsed["content_sha256"],
+            }
+            print(json.dumps(out, indent=2) if args.json else "Content already dispatched (no-op; pass --force to re-run).")
+            return 0
         preview = {
             "dry_run": True,
             "inbox_file": str(inbox_path),
@@ -478,21 +487,43 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     hub.mkdir(parents=True, exist_ok=True)
     lock_path = hub / ".inbox.lock"
-    utc_now = hzm_paths.utc_now_str()
-    compact = hzm_paths.utc_compact_str()
-    short_hash = parsed["content_sha256"][:8]
     owner_seat = hzm_paths.clean_seat(str(routing.get("owner_seat") or "owner"))
     projects_cfg = routing.get("projects") if isinstance(routing.get("projects"), dict) else {}
 
     with hzm_paths.file_lock(lock_path):
-        # 1. Archive verbatim raw inbox snapshot BEFORE mutating anything.
+        if not inbox_path.is_file():
+            raise FileNotFoundError(f"Campaign inbox file not found: {inbox_path}")
+
+        raw_bytes = inbox_path.read_bytes()
+        raw_text = raw_bytes.decode("utf-8-sig")
+        parsed = parse_inbox_text(raw_text, routing)
+        if not parsed["has_content"]:
+            out = {"status": "noop", "reason": "inbox is already clean", "inbox_file": str(inbox_path)}
+            print(json.dumps(out, indent=2) if args.json else "Campaign inbox is already clean (nothing to dispatch).")
+            return 0
+
+        state = _load_state(hub)
+        if not args.force and state.get("last_dispatched_sha256") == parsed["content_sha256"]:
+            out = {
+                "status": "noop",
+                "reason": "content hash already dispatched (pass --force to re-dispatch)",
+                "content_sha256": parsed["content_sha256"],
+            }
+            print(json.dumps(out, indent=2) if args.json else "Content already dispatched (no-op; pass --force to re-run).")
+            return 0
+
+        utc_now = hzm_paths.utc_now_str()
+        compact = hzm_paths.utc_compact_str()
+        short_hash = parsed["content_sha256"][:8]
+
+        # 1. Archive exact raw inbox bytes BEFORE mutating anything.
         archive_dir = hub / "archive"
         archive_dir.mkdir(parents=True, exist_ok=True)
         archive_name = f"{compact}_{short_hash}_{inbox_path.name}"
         archive_path = archive_dir / archive_name
         if archive_path.is_symlink():
             raise ValueError(f"Refusing symlink archive target: {archive_path}")
-        archive_path.write_text(raw_text, encoding="utf-8", newline="\n")
+        archive_path.write_bytes(raw_bytes)
 
         # 2. Route project blocks verbatim into per-project HUMAN_NOTES.md (and safe private mirror if configured).
         routed_projects: list[dict[str, str]] = []
@@ -532,11 +563,23 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             _append_markdown_entry(gpath, "General Human Campaign Notes", g_entry)
             general_file = str(gpath)
 
-        # 4. Deliver every seat directive onto seat_bus.py (_global inbox--<seat>) AND seat_directives/<seat>.md.
+        # 4. Deliver every seat directive at most once via durable delivery IDs.
+        delivered_ids: list[str] = [str(x) for x in (state.get("delivered_directive_ids") or []) if str(x)]
+        delivered_set = set(delivered_ids)
+        seen_occ: dict[tuple[str, str], int] = {}
         dispatched_directives: list[dict[str, Any]] = []
+        skipped_directives: list[dict[str, Any]] = []
         for item in parsed["directives"]:
             seat = item["seat"]
             text = item["text"]
+            occ_key = (seat, item["raw_line"].strip())
+            occ = seen_occ.get(occ_key, 0)
+            seen_occ[occ_key] = occ + 1
+            did = _directive_delivery_id(parsed["content_sha256"], seat, item["raw_line"], occ)
+            if did in delivered_set:
+                skipped_directives.append({"seat": seat, "text": text, "directive_id": did, "reason": "already_delivered"})
+                continue
+
             dpath = hub / "seat_directives" / f"{seat}.md"
             d_entry = (
                 f"## Directive — {utc_now}\n"
@@ -559,36 +602,61 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     body=f"{item['raw_line']}\n\nArchive: human-project-management/archive/{archive_name}",
                 )
                 bus_msg_id = str((res.get("message") or {}).get("id") or "")
+
+            delivered_ids.append(did)
+            delivered_set.add(did)
+            # Persist delivered directive ID immediately so a crash mid-loop never redelivers on retry.
+            interim_state = dict(state)
+            interim_state["schema"] = SCHEMA_STATE
+            interim_state["delivered_directive_ids"] = delivered_ids[-500:]
+            hzm_paths.atomic_write_json(hub / ".state.json", interim_state)
+
             dispatched_directives.append(
-                {"seat": seat, "text": text, "directive_file": str(dpath), "bus_message_id": bus_msg_id}
+                {
+                    "seat": seat,
+                    "text": text,
+                    "directive_id": did,
+                    "directive_file": str(dpath),
+                    "bus_message_id": bus_msg_id,
+                }
             )
 
-        # 5. Refresh master hub INDEX.md and record dispatch state.
+        # 5. Refresh master hub INDEX.md.
         index_path = render_hub_index(root, hub, routing)
+
+        # 6. Purge inbox text in-place ONLY if bytes still match the archived snapshot (preserve newer concurrent edits).
+        purged = False
+        purge_skipped: str | None = None
+        if args.purge:
+            current_bytes = inbox_path.read_bytes() if inbox_path.is_file() else b""
+            if current_bytes == raw_bytes:
+                inbox_path.write_text(PURGE_TEMPLATE, encoding="utf-8", newline="\n")
+                purged = True
+            else:
+                purge_skipped = "concurrent_edit_detected"
+
+        # 7. Record final dispatch state atomically inside the lock.
         dispatches = list(state.get("dispatches") or [])
-        dispatches.append(
-            {
-                "utc": utc_now,
-                "content_sha256": parsed["content_sha256"],
-                "archive": str(archive_path),
-                "projects": [p["project"] for p in routed_projects],
-                "directives": len(dispatched_directives),
-                "purged": bool(args.purge),
-            }
-        )
+        dispatch_rec: dict[str, Any] = {
+            "utc": utc_now,
+            "content_sha256": parsed["content_sha256"],
+            "archive": str(archive_path),
+            "projects": [p["project"] for p in routed_projects],
+            "directives": len(dispatched_directives),
+            "skipped_directives": len(skipped_directives),
+            "purged": purged,
+        }
+        if purge_skipped:
+            dispatch_rec["purge_skipped"] = purge_skipped
+        dispatches.append(dispatch_rec)
         new_state = {
             "schema": SCHEMA_STATE,
             "last_dispatch_utc": utc_now,
             "last_dispatched_sha256": parsed["content_sha256"],
+            "delivered_directive_ids": delivered_ids[-500:],
             "dispatches": dispatches[-100:],
         }
         hzm_paths.atomic_write_json(hub / ".state.json", new_state)
-
-        # 6. Purge inbox text in-place (leaving the file right where it lives!) ONLY after all writes succeed.
-        purged = False
-        if args.purge:
-            inbox_path.write_text(PURGE_TEMPLATE, encoding="utf-8", newline="\n")
-            purged = True
 
     receipt = {
         "status": "dispatched",
@@ -599,7 +667,9 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "general_file": general_file,
         "routed_projects": routed_projects,
         "dispatched_directives": dispatched_directives,
+        "skipped_directives": skipped_directives,
         "purged": purged,
+        "purge_skipped": purge_skipped,
     }
     if args.json:
         print(json.dumps(receipt, indent=2, ensure_ascii=False))
@@ -610,8 +680,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         for d in dispatched_directives:
             bus_note = f" (seat_bus: {d['bus_message_id']})" if d["bus_message_id"] else ""
             print(f"  [seat:{d['seat']}] -> {d['directive_file']}{bus_note}")
+        if skipped_directives:
+            print(f"  Skipped {len(skipped_directives)} already-delivered directive(s).")
         if purged:
             print(f"Purged body in-place (file kept at {inbox_path}).")
+        elif purge_skipped:
+            print(f"Skipped purge ({purge_skipped}): newer edits in {inbox_path} were preserved.")
     return 0
 
 

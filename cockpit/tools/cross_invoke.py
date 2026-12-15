@@ -92,6 +92,11 @@ VALID_DRIVERS = (
 VALID_MODES = ("read-only", "workspace-write")
 VALID_ROLES = ("worker", "builder", "auditor", "third_man", "watchman", "advisor")
 VALID_HOSTINGS = ("cloud", "local", "manual")
+VALID_GUIDE_MODES = ("inline", "ref", "none")
+PROMPT_BUDGET_WARN_BYTES = 16384
+LOCAL_DISK_DRIVERS = frozenset(
+    {"claude_cli", "codex_cli", "wsl_codex_cli", "agy_cli", "gemini_cli", "opencode_cli", "aider_cli"}
+)
 ENFORCEABLE_READ_ONLY_DRIVERS = frozenset(
     {"claude_cli", "codex_cli", "wsl_codex_cli", "agy_cli", "openai_compat_api", "ollama_cli", "mailbox_bridge"}
 )
@@ -750,6 +755,7 @@ def build_prompt_envelope(
     coords: list[str],
     refs: list[str],
     guide: dict[str, Any] | None = None,
+    guide_mode: str = "inline",
 ) -> str:
     """Compact structured header wrapping the task prompt so any interface/CLI gets exact context."""
     lines = [
@@ -773,9 +779,11 @@ def build_prompt_envelope(
         lines.append("constraint=READ-ONLY: inspect and respond without mutating workspace files.")
     elif mode == "workspace-write" and owned_files:
         lines.append(f"constraint=WRITE-SCOPED: modify ONLY declared owned_files ({', '.join(owned_files)}).")
-    if guide:
+    if guide and guide_mode == "inline":
         lines.extend(["--- PROJECT REFERENCE (documentation only) ---", guide["text"],
                       "--- END PROJECT REFERENCE ---"])
+    elif guide and guide_mode == "ref":
+        lines.append(f"project_guide_ref={repo_id} sha256={json.dumps(guide['sha256'], sort_keys=True)}")
     lines.extend(["--- TASK ---", prompt.strip()])
     return "\n".join(lines) + "\n"
 
@@ -1288,6 +1296,7 @@ def invoke_seat(
     post_to_bus: bool = True,
     dry_run: bool = False,
     ignore_alloc: bool = False,
+    guide_mode: str = "inline",
 ) -> dict[str, Any]:
     caller = clean_seat(from_seat)
     target = clean_seat(to_seat)
@@ -1295,6 +1304,8 @@ def invoke_seat(
         raise ValueError(f"Invalid mode {mode!r}; expected one of {', '.join(VALID_MODES)}")
     if role not in VALID_ROLES:
         raise ValueError(f"Invalid role {role!r}; expected one of {', '.join(VALID_ROLES)}")
+    if guide_mode not in VALID_GUIDE_MODES:
+        raise ValueError(f"Invalid guide_mode {guide_mode!r}; expected one of {', '.join(VALID_GUIDE_MODES)}")
     if not prompt.strip():
         raise ValueError("Invocation prompt must be non-empty")
 
@@ -1389,7 +1400,7 @@ def invoke_seat(
     coords_list = list(coords or [])
     refs_list = list(refs or [])
     guide = None
-    if repo_id != GLOBAL_REPO_ID and repo_id in load_projects_index(root):
+    if guide_mode != "none" and repo_id != GLOBAL_REPO_ID and repo_id in load_projects_index(root):
         guide = project_guide.load_project_guide(root, repo_id)
     guide_hashes = guide["sha256"] if guide else None
 
@@ -1441,7 +1452,15 @@ def invoke_seat(
         coords=coords_list,
         refs=refs_list,
         guide=guide,
+        guide_mode=guide_mode,
     )
+    prompt_bytes = len(envelope_text.encode("utf-8"))
+    prompt_budget_warning: str | None = None
+    if prompt_bytes > PROMPT_BUDGET_WARN_BYTES and spec.driver in LOCAL_DISK_DRIVERS:
+        prompt_budget_warning = (
+            f"Prompt envelope is {prompt_bytes} bytes (>{PROMPT_BUDGET_WARN_BYTES}) for disk-enabled "
+            f"driver {spec.driver!r}; consider file references or --guide-mode ref."
+        )
 
     if dry_run:
         return {
@@ -1466,6 +1485,9 @@ def invoke_seat(
             "planned_cmd": cmd_preview,
             "planned_request": planned_request,
             "envelope_preview": envelope_text,
+            "guide_mode": guide_mode,
+            "prompt_bytes": prompt_bytes,
+            "prompt_budget_warning": prompt_budget_warning,
             "project_guide_sha256": guide_hashes,
             "timestamp_utc": utc_now_str(),
         }
@@ -1520,12 +1542,23 @@ def invoke_seat(
             coords=coords_list,
             refs=refs_list,
             guide=guide,
+            guide_mode=guide_mode,
+        )
+        prompt_bytes = len(envelope_text.encode("utf-8"))
+        prompt_budget_warning = (
+            f"Prompt envelope is {prompt_bytes} bytes (>{PROMPT_BUDGET_WARN_BYTES}) for disk-enabled "
+            f"driver {spec.driver!r}; consider file references or --guide-mode ref."
+            if prompt_bytes > PROMPT_BUDGET_WARN_BYTES and spec.driver in LOCAL_DISK_DRIVERS
+            else None
         )
 
         run_dir.mkdir(parents=True, exist_ok=True)
         prompt_file.write_text(envelope_text, encoding="utf-8", newline="\n")
         request_record = {
             "project_guide_sha256": guide_hashes,
+            "guide_mode": guide_mode,
+            "prompt_bytes": prompt_bytes,
+            "prompt_budget_warning": prompt_budget_warning,
             "schema_version": RECEIPT_SCHEMA,
             "run_id": run_id,
             "from_seat": caller,
@@ -1659,7 +1692,28 @@ def invoke_seat(
         except subprocess.TimeoutExpired as exc:
             status = "TIMEOUT"
             exit_code = 124
-            error_text = f"Timed out after {timeout_sec}s: {exc}"
+            raw_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            if raw_out:
+                (run_dir / "stdout.log").write_text(raw_out, encoding="utf-8", newline="\n")
+            if raw_err:
+                (run_dir / "stderr.log").write_text(raw_err, encoding="utf-8", newline="\n")
+            salvaged, remote_session_id, partial_meta = parse_driver_output(spec.driver, raw_out, output_file)
+            if partial_meta:
+                driver_meta.update(partial_meta)
+            if not salvaged and raw_out.strip():
+                salvaged = raw_out.strip()
+            if not salvaged and output_file.is_file():
+                try:
+                    salvaged = output_file.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    salvaged = ""
+            if salvaged:
+                driver_meta["partial_output"] = salvaged[-8000:]
+                reply_text = f"[PARTIAL OUTPUT BEFORE TIMEOUT]\n{salvaged[-8000:]}"
+                error_text = f"Timed out after {timeout_sec}s (salvaged {len(salvaged)} chars): {exc}"
+            else:
+                error_text = f"Timed out after {timeout_sec}s: {exc}"
         except OSError as exc:
             status = "FAILED"
             exit_code = 1
@@ -1685,7 +1739,12 @@ def invoke_seat(
     reply_msg_id: str | None = None
     if post_to_bus and status in ("COMPLETED", "FAILED", "TIMEOUT") and (reply_text or error_text):
         reply_kind = "audit_verdict" if (role == "auditor" and status == "COMPLETED") else ("escalation" if status != "COMPLETED" else "reply")
-        body_to_post = reply_text if status == "COMPLETED" else f"[{status} exit={exit_code}]\n{error_text}"
+        if status == "COMPLETED":
+            body_to_post = reply_text
+        elif status == "TIMEOUT" and reply_text:
+            body_to_post = f"[{status} exit={exit_code}]\n{error_text}\n\n{reply_text}"
+        else:
+            body_to_post = f"[{status} exit={exit_code}]\n{error_text}"
         # Redact any accidental personal user path from raw CLI stderr before posting to Git-tracked channel
         safe_body = _redact_for_channel(body_to_post) if vis in ("private", "commercial") else body_to_post
         posted = seat_bus.send_message(
@@ -1739,6 +1798,10 @@ def invoke_seat(
         "remote_session_id": remote_session_id,
         "provider_handle": remote_session_id,
         "driver_meta": driver_meta,
+        "guide_mode": guide_mode,
+        "prompt_bytes": prompt_bytes,
+        "prompt_budget_warning": prompt_budget_warning,
+        "partial_output": driver_meta.get("partial_output") or None,
         "alloc_warning": alloc_warning,
         "reply_text": reply_text,
         "error": error_text,
@@ -1870,6 +1933,12 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--no-bus", action="store_true")
     pi.add_argument("--dry-run", action="store_true")
     pi.add_argument("--ignore-alloc", action="store_true", help="Bypass per-platform allocation floor check")
+    pi.add_argument(
+        "--guide-mode",
+        default="inline",
+        choices=VALID_GUIDE_MODES,
+        help="Project guide delivery: inline (default), ref (compact SHA-256 reference), or none",
+    )
     return p
 
 
@@ -1965,6 +2034,7 @@ def main(argv: list[str] | None = None) -> int:
                 post_to_bus=not args.no_bus,
                 dry_run=args.dry_run,
                 ignore_alloc=args.ignore_alloc,
+                guide_mode=args.guide_mode,
             )
             code = 0 if res["status"] in ("COMPLETED", "DRY_RUN", "QUEUED_MANUAL", "DISPATCHED_ASYNC") else 1
             if args.cmd == "call" and res["status"] in ("QUEUED_MANUAL", "DISPATCHED_ASYNC"):

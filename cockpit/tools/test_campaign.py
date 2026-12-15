@@ -312,3 +312,35 @@ def test_family_exclusion_and_repo_before_subcommand(tmp_path, monkeypatch):
     with redirect_stdout(buf):
         code = cp.main(["--root", str(tmp_path), "--json", "--repo", "sample", "claim", "read", "--seat", "neon"])
     assert code == 0 and json.loads(buf.getvalue())["item"]["owner"] == "neon"
+
+
+def test_next_review_filters_cross_family_claimed_excluded_and_frozen(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    monkeypatch.delenv("HZM_ADAPTERS_FILE", raising=False)
+    base = ["--repo", "sample"]
+    # 1. Eligible cross-family review item owned by OpenAI family (mira-pinky)
+    add(tmp_path, "--coord", "R5·T1", "--title", "Eligible Mira draft", "--status", "in-progress",
+        "--owner", "mira-pinky", "--review", "--id", "eligible-mira")
+    assert run(tmp_path, "review", "eligible-mira", *base, "--seat", "mira-pinky")[0] == 0
+    # 2. Same-family item owned by neon (should be skipped for neon)
+    add(tmp_path, "--coord", "R5·T2", "--title", "Same family Neon draft", "--status", "in-progress",
+        "--owner", "neon", "--review", "--id", "same-fam-neon")
+    assert run(tmp_path, "review", "same-fam-neon", *base, "--seat", "neon")[0] == 0
+    # 3. Excluded via --not family:google
+    add(tmp_path, "--coord", "R5·T3", "--title", "No google review", "--status", "in-progress",
+        "--owner", "claude", "--not", "family:google", "--review", "--id", "excl-google")
+    assert run(tmp_path, "review", "excl-google", *base, "--seat", "claude")[0] == 0
+    # 4. Frozen scope item
+    add(tmp_path, "--coord", "R6·T1", "--title", "Frozen draft", "--status", "in-progress",
+        "--owner", "mira-pinky", "--review", "--id", "frozen-item")
+    assert run(tmp_path, "review", "frozen-item", *base, "--seat", "mira-pinky")[0] == 0
+    with redirect_stdout(io.StringIO()):
+        assert mf.main(["--root", str(tmp_path), "freeze", "--seat", "claude", "--scope", "R6·T1", "--ttl", "60"]) == 0
+
+    code, out = run(tmp_path, "next-review", *base, "--seat", "neon")
+    assert code == 0
+    assert [i["id"] for i in out["items"]] == ["eligible-mira"]
+    skipped_ids = {s["id"]: s["reason"] for s in out["skipped"]}
+    assert "same-fam-neon" in skipped_ids
+    assert "excl-google" in skipped_ids
+    assert "frozen-item" in skipped_ids and "frozen" in skipped_ids["frozen-item"]

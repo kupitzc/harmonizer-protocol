@@ -1047,6 +1047,59 @@ def cmd_show(args: argparse.Namespace, root: Path) -> int:
     return _emit({"status": "PASS", "action": "show", "item": item, "lines": lines}, args.json, 0)
 
 
+def cmd_next_review(args: argparse.Namespace, root: Path) -> int:
+    """List unclaimed review-needed items eligible for cross-family review by ``--seat``."""
+    ctx = open_campaign(root, args.repo)
+    _, when = _now(args)
+    seat = sf._seat(args.seat) if getattr(args, "seat", None) else None
+    if not seat:
+        raise ValueError("Pass --seat or set HZM_SEAT to find eligible cross-family reviews.")
+    items = load_items(ctx)
+    eligible: list[dict] = []
+    skipped: list[dict[str, str]] = []
+    for item in sorted(items.values(), key=_sort_key):
+        if item["status"] != "review-needed":
+            continue
+        if item.get("reviewer"):
+            skipped.append({"id": item["id"], "reason": f"already claimed by {item['reviewer']}"})
+            continue
+        excl = _excluded(item, seat, root)
+        if excl:
+            skipped.append({"id": item["id"], "reason": excl})
+            continue
+        owner = item.get("owner") or ""
+        issue = sf.independence_issue(root, owner, seat) if owner else None
+        if issue:
+            skipped.append({"id": item["id"], "reason": issue})
+            continue
+        frozen = freeze_conflicts(ctx.root, seat, item["scopes"], when)
+        if frozen:
+            holders = ", ".join(sorted({str(h.get("owner_seat") or "?") for h in frozen}))
+            skipped.append({"id": item["id"], "reason": f"frozen by {holders}"})
+            continue
+        eligible.append(item)
+    limit = max(1, int(getattr(args, "limit", 5) or 5))
+    picked = eligible[:limit]
+    lines = [
+        f"{summary_line(i, items)}  -> claim: hzm-campaign claim {i['id']} --repo {ctx.repo_id} --seat {seat}"
+        for i in picked
+    ] or [f"(no eligible cross-family review-needed items for {seat})"]
+    return _emit(
+        {
+            "status": "PASS",
+            "action": "next-review",
+            "repo_id": ctx.repo_id,
+            "seat": seat,
+            "eligible_count": len(eligible),
+            "items": picked,
+            "skipped": skipped,
+            "lines": lines,
+        },
+        args.json,
+        0,
+    )
+
+
 def cmd_render(args: argparse.Namespace, root: Path) -> int:
     ctx = open_campaign(root, args.repo)
     with campaign_lock(ctx.items):
@@ -1158,6 +1211,13 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--closed", action="store_true", help="Include done and dropped items")
     ps = sub.add_parser("show", parents=[common], help="One item with its history")
     ps.add_argument("id")
+    pnr = sub.add_parser(
+        "next-review",
+        parents=[common],
+        help="List unclaimed review-needed items eligible for cross-family review by --seat",
+    )
+    pnr.add_argument("--seat", default=os.environ.get("HZM_SEAT"), help="Candidate reviewer seat (default HZM_SEAT)")
+    pnr.add_argument("--limit", type=int, default=5, help="Maximum eligible items to return (default 5)")
     sub.add_parser("render", parents=[common], help="Rewrite CAMPAIGN.md from the item records")
     return p
 
@@ -1167,6 +1227,7 @@ HANDLERS = {
     "view": cmd_view,
     "list": cmd_list,
     "show": cmd_show,
+    "next-review": cmd_next_review,
     "render": cmd_render,
     "claim": lambda a, r: _mutate(a, r, _claim),
     "start": lambda a, r: _mutate(a, r, _start),

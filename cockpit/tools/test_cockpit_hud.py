@@ -357,3 +357,168 @@ def test_community_compute_node_appears_in_hud_without_leaking_token(
     assert by_vendor["donor-gpu"]["ready"] is True
     assert by_vendor["donor-gpu"]["is_community_node"] is True
     assert "donor_top_secret_key_777" not in json.dumps(data)
+
+
+def test_detach_refuses_unrelated_listener_and_never_ready_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+
+    # 1. Start a non-HUD HTTP server occupying a loopback port
+    class _OtherHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            raw = b'{"app": "some_other_service"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    other_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OtherHandler)
+    busy_port = int(other_srv.server_address[1])
+    t = threading.Thread(target=other_srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        rc = cockpit_hud._spawn_detached(root, "127.0.0.1", busy_port, open_browser=False, wait_timeout=0.5)
+        assert rc == 1
+        assert "non-HUD listener" in capsys.readouterr().err
+    finally:
+        other_srv.shutdown()
+        other_srv.server_close()
+        t.join(timeout=2)
+
+    # 2. Never-ready child times out, gets terminated, and exits non-zero (never claims success)
+    terminated = {"called": False}
+
+    class _HungChild:
+        pid = 999999
+
+        def poll(self) -> int | None:
+            return 0 if terminated["called"] else None
+
+        def terminate(self) -> None:
+            terminated["called"] = True
+
+        def wait(self, timeout: float = 1.0) -> int:
+            return 0
+
+        def kill(self) -> None:
+            terminated["called"] = True
+
+    monkeypatch.setattr(cockpit_hud, "_probe_hud_health", lambda host, port, timeout=0.6: None)
+    monkeypatch.setattr(cockpit_hud, "_is_port_live", lambda host, port, timeout=0.4: False)
+    monkeypatch.setattr(cockpit_hud.subprocess, "Popen", lambda *a, **kw: _HungChild())
+    rc2 = cockpit_hud._spawn_detached(root, "127.0.0.1", 59999, open_browser=False, wait_timeout=0.25)
+    assert rc2 == 1
+    assert terminated["called"] is True
+    assert "did not answer /api/health" in capsys.readouterr().err
+
+
+def test_stale_identity_produces_no_termination_or_restart_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    pf = cockpit_hud._pid_file(root)
+    # Legacy/stale PID file lacking instance identity and shutdown token
+    pf.write_text(json.dumps({"pid": 424242, "host": "127.0.0.1", "port": 59998}), encoding="utf-8")
+
+    # Guard: neither subprocess.run (taskkill) nor os.kill may ever be called!
+    def _forbid(*args: object, **kwargs: object) -> None:
+        raise AssertionError("blind PID termination must never be invoked")
+
+    monkeypatch.setattr(cockpit_hud.subprocess, "run", _forbid)
+    if hasattr(cockpit_hud.os, "kill"):
+        monkeypatch.setattr(cockpit_hud.os, "kill", _forbid)
+
+    rc_stop = cockpit_hud.main(["--root", str(root), "--stop"])
+    assert rc_stop == 1
+    io_stop = capsys.readouterr()
+    assert "Stopped Harmonizer" not in io_stop.out
+    assert "refused blind PID termination" in io_stop.err
+
+    # Mismatched instance_id against a real HUD also refuses termination & refuses restart claim
+    pf.write_text(
+        json.dumps(
+            {
+                "app": cockpit_hud.HUD_APP_ID,
+                "pid": 424242,
+                "host": "127.0.0.1",
+                "port": 59998,
+                "instance_id": "stale-instance-aaa",
+                "shutdown_token": "stale-token-bbb",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cockpit_hud,
+        "_probe_hud_health",
+        lambda host, port, timeout=0.6: {
+            "app": cockpit_hud.HUD_APP_ID,
+            "instance_id": "different-instance-zzz",
+            "pid": 777777,
+        },
+    )
+    rc_restart = cockpit_hud.main(["--root", str(root), "--restart", "--no-browser"])
+    assert rc_restart == 1
+    io_restart = capsys.readouterr()
+    assert "running silently" not in io_restart.out
+    assert "Stopped Harmonizer" not in io_restart.out
+    assert "identity mismatch" in io_restart.err
+
+
+def test_verified_hud_health_and_token_shutdown_closes_real_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    instance_id = "inst-verified-123456"
+    shutdown_token = "shutdown-secret-987654"
+    server_box: list[http.server.ThreadingHTTPServer] = []
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        cockpit_hud.make_handler(
+            root,
+            "csrf-tok",
+            cockpit_hud._CacheBox(),
+            instance_id=instance_id,
+            shutdown_token=shutdown_token,
+            shutdown_cb=lambda: server_box[0].shutdown(),
+        ),
+    )
+    server_box.append(server)
+    port = int(server.server_address[1])
+    cockpit_hud._write_pid_file(
+        root,
+        cockpit_hud.os.getpid(),
+        "127.0.0.1",
+        port,
+        instance_id=instance_id,
+        shutdown_token=shutdown_token,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        health = cockpit_hud._probe_hud_health("127.0.0.1", port)
+        assert health is not None
+        assert health["app"] == cockpit_hud.HUD_APP_ID
+        assert health["instance_id"] == instance_id
+        assert health["pid"] == cockpit_hud.os.getpid()
+
+        # Wrong shutdown token is rejected with 403 and leaves server alive
+        assert cockpit_hud._request_hud_shutdown("127.0.0.1", port, "wrong-token") is False
+        assert cockpit_hud._probe_hud_health("127.0.0.1", port) is not None
+
+        # Verified --stop closes the real server gracefully and removes PID file
+        rc = cockpit_hud._stop_daemon(root, wait_timeout=3.0)
+        assert rc == 0
+        assert "Stopped Harmonizer Live Alloc HUD" in capsys.readouterr().out
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        assert not cockpit_hud._pid_file(root).exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

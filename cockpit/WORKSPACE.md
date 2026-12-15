@@ -126,10 +126,11 @@ Keep one canonical human scratchpad file at the workspace root and route free-fo
 ```sh
 python -B tools/campaign_inbox.py init-hub --inbox active-campaign-plans.txt
 python -B tools/campaign_inbox.py status
-python -B tools/campaign_inbox.py dispatch --purge
+python -B tools/campaign_inbox.py dispatch         # unattended/safe non-destructive dispatch
+python -B tools/campaign_inbox.py dispatch --purge # deliberate interactive clear (preserves newer concurrent edits)
 ```
 
-Every dispatch archives a verbatim timestamped copy under `human-project-management/archive/`, appends project blocks to `projects/<slug>/HUMAN_NOTES.md`, delivers seat directives to `seat_bus.py` (`_global` `inbox--<seat>`), refreshes `human-project-management/INDEX.md`, and optionally resets the drop-box buffer in place.
+Every dispatch runs end-to-end under `.inbox.lock`, archives exact raw bytes under `human-project-management/archive/`, appends project blocks to `projects/<slug>/HUMAN_NOTES.md`, delivers each seat directive at most once to `seat_bus.py` (`_global` `inbox--<seat>`) via durable delivery IDs, refreshes `human-project-management/INDEX.md`, and on `--purge` clears the buffer in place only when the file bytes still match the archived snapshot.
 
 ## Live RGB allocation & campaign HUD (`cockpit_hud.py`)
 

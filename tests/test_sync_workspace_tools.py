@@ -48,3 +48,36 @@ def test_sync_copies_drift_and_keeps_target_only_files(tmp_path):
 def test_refuses_canonical_as_target(tmp_path):
     src, _ = _tree(tmp_path)
     assert sync.main([str(src), "--source", str(src)]) == 2
+
+
+def test_refuses_dirty_git_canonical_without_allow_dirty(tmp_path, capsys):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    src = repo / "cockpit" / "tools"
+    dst = tmp_path / "dst"
+    src.mkdir(parents=True)
+    dst.mkdir()
+    (src / "tool.py").write_text("v1 = 1\n", encoding="utf-8")
+    (dst / "tool.py").write_text("v0 = 0\n", encoding="utf-8")
+
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    # Clean committed canonical file syncs normally
+    assert sync.main([str(dst), "--source", str(src)]) == 0
+    assert (dst / "tool.py").read_text(encoding="utf-8") == "v1 = 1\n"
+
+    # Uncommitted edit is refused by default
+    (src / "tool.py").write_text("v2_dirty = 2\n", encoding="utf-8")
+    assert sync.main([str(dst), "--source", str(src)]) == 2
+    err = capsys.readouterr().err
+    assert "refusing to sync uncommitted" in err and "tool.py" in err
+    assert (dst / "tool.py").read_text(encoding="utf-8") == "v1 = 1\n"
+
+    # Explicit --allow-dirty permits copying uncommitted edit
+    assert sync.main([str(dst), "--source", str(src), "--allow-dirty"]) == 0
+    assert (dst / "tool.py").read_text(encoding="utf-8") == "v2_dirty = 2\n"
