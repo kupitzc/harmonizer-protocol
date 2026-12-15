@@ -271,3 +271,32 @@ def test_http_endpoints_and_csrf_protected_anchor(
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_header_ratelimit_overrides_estimate_and_ui_keeps_both_calibrate_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _, state = _make_isolated_env(tmp_path, monkeypatch)
+    # Append a newer usage entry containing vendor-reported ratelimit headers
+    with (state / "usage.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "utc": hzm_paths.utc_now_str(),
+                    "vendor": "groq",
+                    "outcome": "ok",
+                    "usage": {"total_tokens": 200},
+                    "ratelimit": {"remaining_requests": 840, "limit_requests": 1000},
+                }
+            )
+            + "\n"
+        )
+    data = cockpit_hud.collect_telemetry(root)
+    by_vendor = {v["vendor"]: v for v in data["free_swarm"]["vendors"]}
+    assert by_vendor["groq"]["quota_source"] == "header"
+    assert by_vendor["groq"]["est_remaining_pct"] == 84.0
+    assert by_vendor["groq"]["ratelimit"]["remaining_requests"] == 840
+
+    # Verify HUD HTML keeps BOTH 1-tap quickCal pills AND openCal full modal
+    assert "quickCal(" in cockpit_hud.HUD_HTML
+    assert "openCal(" in cockpit_hud.HUD_HTML

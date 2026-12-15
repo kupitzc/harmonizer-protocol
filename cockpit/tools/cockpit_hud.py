@@ -346,7 +346,18 @@ def _scan_free_swarm_usage(hours: float = 24.0) -> dict[str, dict[str, Any]]:
         if ts < cutoff:
             continue
         vid = str(rec.get("vendor") or "unknown")
-        bucket = by_vendor.setdefault(vid, {"ok": 0, "rate_limited": 0, "error": 0, "tokens": 0, "last_429_utc": ""})
+        bucket = by_vendor.setdefault(
+            vid,
+            {
+                "ok": 0,
+                "rate_limited": 0,
+                "error": 0,
+                "tokens": 0,
+                "last_429_utc": "",
+                "ratelimit": None,
+                "ratelimit_utc": "",
+            },
+        )
         outcome = str(rec.get("outcome") or "error")
         if outcome == "ok":
             bucket["ok"] += 1
@@ -359,6 +370,10 @@ def _scan_free_swarm_usage(hours: float = 24.0) -> dict[str, dict[str, Any]]:
         toks = usage.get("total_tokens")
         if isinstance(toks, int):
             bucket["tokens"] += toks
+        rl = rec.get("ratelimit")
+        if isinstance(rl, dict) and rl:
+            bucket["ratelimit"] = rl
+            bucket["ratelimit_utc"] = str(rec.get("utc") or "")
     return by_vendor
 
 
@@ -456,14 +471,45 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
     total_free_tokens_24h = 0
     for item in free_base:
         vid = item["vendor"]
-        u = free_usage.get(vid, {"ok": 0, "rate_limited": 0, "error": 0, "tokens": 0, "last_429_utc": ""})
+        u = free_usage.get(
+            vid,
+            {
+                "ok": 0,
+                "rate_limited": 0,
+                "error": 0,
+                "tokens": 0,
+                "last_429_utc": "",
+                "ratelimit": None,
+                "ratelimit_utc": "",
+            },
+        )
         total_free_calls_24h += u["ok"]
         total_free_tokens_24h += u["tokens"]
         cap = FREE_DAILY_EST_CALLS.get(vid, 200)
+        rl = u.get("ratelimit") if isinstance(u.get("ratelimit"), dict) else None
+        quota_source = "est"
         if not item["ready"]:
             rel_pct = 0.0
+            quota_source = "unarmed"
         elif cap <= 0:
             rel_pct = gpu["vram_free_pct"] if (vid == "ollama" and gpu.get("available")) else 100.0
+            quota_source = "local"
+        elif (
+            rl
+            and isinstance(rl.get("remaining_requests"), int)
+            and isinstance(rl.get("limit_requests"), int)
+            and rl["limit_requests"] > 0
+        ):
+            rel_pct = round(max(0.0, min(100.0, 100.0 * rl["remaining_requests"] / rl["limit_requests"])), 1)
+            quota_source = "header"
+        elif (
+            rl
+            and isinstance(rl.get("remaining_tokens"), int)
+            and isinstance(rl.get("limit_tokens"), int)
+            and rl["limit_tokens"] > 0
+        ):
+            rel_pct = round(max(0.0, min(100.0, 100.0 * rl["remaining_tokens"] / rl["limit_tokens"])), 1)
+            quota_source = "header"
         else:
             rel_pct = round(max(0.0, 100.0 * (1.0 - (u["ok"] / cap))), 1)
         free_cards.append(
@@ -476,6 +522,9 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
                 "last_429_utc": u["last_429_utc"],
                 "est_daily_cap": cap,
                 "est_remaining_pct": rel_pct,
+                "quota_source": quota_source,
+                "ratelimit": rl,
+                "ratelimit_utc": u.get("ratelimit_utc") or "",
             }
         )
 
@@ -675,9 +724,23 @@ HUD_HTML = r"""<!DOCTYPE html>
   .st-UNKNOWN { background: rgba(148,163,184,0.15); color: #cbd5e1; }
 
   .vcard-foot {
-    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;
     padding-top: 8px; border-top: 1px solid rgba(148,163,184,0.10);
     font-family: var(--mono); font-size: 10px; color: var(--muted);
+  }
+  .quick-cal {
+    display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .qpill {
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700; padding: 2px 6px; border-radius: 5px;
+    border: 1px solid rgba(148,163,184,0.22); background: rgba(255,255,255,0.04);
+    color: var(--muted); cursor: pointer; transition: border-color 0.12s, color 0.12s, background 0.12s;
+  }
+  .qpill:hover {
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
   }
   .cal-btn {
     font-family: var(--mono); font-size: 10px; padding: 3px 8px; border-radius: 6px;
@@ -853,7 +916,7 @@ HUD_HTML = r"""<!DOCTYPE html>
     </button>
     <div class="beast-body">
       <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-bottom:10px;">
-        Relative bars show estimated 24h free-tier headroom from local <code>hzm-free-swarm</code> usage logs (Ollama = unlimited local GPU).
+        Live vendor HTTP rate-limit headers (<code>HDR</code>) override estimated 24h free caps automatically after any <code>hzm-swarm</code> call (Ollama = unlimited local GPU).
       </div>
       <div class="free-grid" id="freeGrid"></div>
     </div>
@@ -947,6 +1010,12 @@ function renderFrontier(cards) {
     const footLeft = c.platform === "local_oss"
       ? (c.gpu && c.gpu.available ? esc(c.gpu.name) : "Unlimited local")
       : (c.anchored ? `anchored ${fmtRelTime(c.anchor_utc)}` : "unanchored · click calibrate");
+    const quickRow = c.platform === "local_oss"
+      ? ""
+      : `<div class="quick-cal">
+          <span style="font-family:var(--mono);font-size:9px;color:var(--muted);margin-right:2px;">5H TAP:</span>
+          ${[100, 75, 50, 25, 0].map(v => `<button class="qpill" type="button" onclick="quickCal('${esc(c.platform)}',${v},5)">${v}%</button>`).join("")}
+        </div>`;
     const calBtn = c.platform === "local_oss"
       ? `<span style="color:var(--emerald)">∞ LOCAL</span>`
       : `<button class="cal-btn" type="button" onclick="openCal('${esc(c.platform)}','${esc(c.label)}',${pct ?? 100})">CALIBRATE %</button>`;
@@ -969,6 +1038,7 @@ function renderFrontier(cards) {
           </div>
           <div class="vstats">${statsHtml}</div>
         </div>
+        ${quickRow}
         <div class="vcard-foot"><span>${footLeft}</span>${calBtn}</div>
       </article>`;
   }).join("");
@@ -1036,8 +1106,15 @@ function renderFreeSwarm(fs) {
   document.getElementById("beastSummary").textContent =
     `${fs.armed_count}/${fs.total_count} ARMED · ${fs.calls_24h} CALLS / ${fs.tokens_24h.toLocaleString()} TOK (24H) · ${open ? "COLLAPSE ▴" : "EXPAND ▾"}`;
   document.getElementById("freeGrid").innerHTML = (fs.vendors || []).map(v => {
-    const capTxt = v.est_daily_cap <= 0 ? "∞ LOCAL" : `${v.calls_24h}/${v.est_daily_cap} est`;
-    const badge = !v.ready ? "UNARMED" : (v.rate_limits_24h > 0 ? `429×${v.rate_limits_24h}` : "READY");
+    let capTxt = v.est_daily_cap <= 0 ? "∞ LOCAL" : `${v.calls_24h}/${v.est_daily_cap} est`;
+    if (v.quota_source === "header" && v.ratelimit) {
+      if (typeof v.ratelimit.remaining_requests === "number" && typeof v.ratelimit.limit_requests === "number") {
+        capTxt = `<span style="color:var(--teal)">${v.ratelimit.remaining_requests}/${v.ratelimit.limit_requests} req · HDR</span>`;
+      } else if (typeof v.ratelimit.remaining_tokens === "number" && typeof v.ratelimit.limit_tokens === "number") {
+        capTxt = `<span style="color:var(--teal)">${Math.round(v.ratelimit.remaining_tokens/1000)}k/${Math.round(v.ratelimit.limit_tokens/1000)}k tok · HDR</span>`;
+      }
+    }
+    const badge = !v.ready ? "UNARMED" : (v.rate_limits_24h > 0 ? `429×${v.rate_limits_24h}` : (v.quota_source === "header" ? "LIVE HDR" : "READY"));
     return `<div class="fcard ${v.ready ? "" : "unarmed"}" style="--faccent:${esc(v.color)}">
       <div class="fhead"><span style="color:${esc(v.color)}">${esc(v.vendor.toUpperCase())}</span><span>${badge}</span></div>
       <div class="fmodel" title="${esc(v.model)}">${esc(v.model)}</div>
@@ -1080,6 +1157,15 @@ async function refresh() {
     renderPublish(data.publish || {});
   } catch (_) {}
 }
+
+window.quickCal = async function(platform, pct, resetHours) {
+  const resp = await fetch("/api/anchor", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-HZM-Token": CSRF_TOKEN },
+    body: JSON.stringify({ platform, remaining_pct: pct, reset_in_hours: resetHours }),
+  });
+  if (resp.ok) await refresh();
+};
 
 window.openCal = function(platform, label, currentPct) {
   activeCalPlatform = platform;

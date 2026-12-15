@@ -646,6 +646,7 @@ class VendorCallError(RuntimeError):
         rate_limited: bool = False,
         retry_after: float | None = None,
         disable_vendor: bool = False,
+        ratelimit: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -653,6 +654,7 @@ class VendorCallError(RuntimeError):
         self.rate_limited = rate_limited
         self.retry_after = retry_after
         self.disable_vendor = disable_vendor
+        self.ratelimit = ratelimit or {}
 
 
 def _parse_retry_after(headers: Any) -> float | None:
@@ -665,6 +667,95 @@ def _parse_retry_after(headers: Any) -> float | None:
         return max(1.0, min(MAX_COOLDOWN_SEC, float(str(raw).strip())))
     except ValueError:
         return None
+
+
+def extract_ratelimit_headers(headers: Any) -> dict[str, Any]:
+    """Extract normalized vendor rate-limit headers safely (no secrets, bounded strings)."""
+    if not headers or not hasattr(headers, "items"):
+        return {}
+    lower: dict[str, str] = {}
+    for k, v in headers.items():
+        if k is None or v is None:
+            continue
+        lk = str(k).strip().lower()
+        if lk.startswith(("x-ratelimit-", "ratelimit-")) or lk == "retry-after":
+            lower[lk] = str(v).strip()[:48]
+
+    def _first_int(*keys: str) -> int | None:
+        for key in keys:
+            raw = lower.get(key)
+            if raw is None:
+                continue
+            try:
+                val = int(float(raw))
+                if val >= 0:
+                    return val
+            except ValueError:
+                continue
+        return None
+
+    def _first_str(*keys: str) -> str | None:
+        for key in keys:
+            raw = lower.get(key)
+            if raw:
+                return raw
+        return None
+
+    out: dict[str, Any] = {}
+    lim_req = _first_int(
+        "x-ratelimit-limit-requests-day",
+        "x-ratelimit-limit-requests",
+        "ratelimit-limit-requests",
+        "x-ratelimit-limit",
+        "ratelimit-limit",
+    )
+    rem_req = _first_int(
+        "x-ratelimit-remaining-requests-day",
+        "x-ratelimit-remaining-requests",
+        "ratelimit-remaining-requests",
+        "x-ratelimit-remaining",
+        "ratelimit-remaining",
+    )
+    rst_req = _first_str(
+        "x-ratelimit-reset-requests-day",
+        "x-ratelimit-reset-requests",
+        "ratelimit-reset-requests",
+        "x-ratelimit-reset",
+        "ratelimit-reset",
+    )
+    lim_tok = _first_int(
+        "x-ratelimit-limit-tokens-day",
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-limit-tokens-minute",
+        "ratelimit-limit-tokens",
+    )
+    rem_tok = _first_int(
+        "x-ratelimit-remaining-tokens-day",
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-remaining-tokens-minute",
+        "ratelimit-remaining-tokens",
+    )
+    rst_tok = _first_str(
+        "x-ratelimit-reset-tokens-day",
+        "x-ratelimit-reset-tokens",
+        "x-ratelimit-reset-tokens-minute",
+        "ratelimit-reset-tokens",
+    )
+    if lim_req is not None:
+        out["limit_requests"] = lim_req
+    if rem_req is not None:
+        out["remaining_requests"] = rem_req
+    if rst_req:
+        out["reset_requests"] = rst_req
+    if lim_tok is not None:
+        out["limit_tokens"] = lim_tok
+    if rem_tok is not None:
+        out["remaining_tokens"] = rem_tok
+    if rst_tok:
+        out["reset_tokens"] = rst_tok
+    if "retry-after" in lower:
+        out["retry_after"] = lower["retry-after"]
+    return out
 
 
 def list_vendor_models(rv: ResolvedVendor, timeout_sec: int = 15) -> list[str]:
@@ -739,15 +830,18 @@ def call_vendor_chat(
         headers=headers,
     )
     t0 = time.monotonic()
+    ratelimit: dict[str, Any] = {}
     try:
         with _http_opener().open(req, timeout=timeout_sec) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             status_code = getattr(resp, "status", 200)
+            ratelimit = extract_ratelimit_headers(getattr(resp, "headers", None))
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
         safe = redact_secrets(err_body[:500], [rv.api_key])
         code = exc.code
         retry_after = _parse_retry_after(exc.headers)
+        err_rl = extract_ratelimit_headers(exc.headers)
         if code == 429:
             raise VendorCallError(
                 f"{rv.spec.vendor_id} rate-limited (HTTP 429): {safe}",
@@ -755,6 +849,7 @@ def call_vendor_chat(
                 retryable=True,
                 rate_limited=True,
                 retry_after=retry_after or DEFAULT_COOLDOWN_SEC,
+                ratelimit=err_rl,
             ) from None
         if code in (401, 403, 404):
             raise VendorCallError(
@@ -762,11 +857,13 @@ def call_vendor_chat(
                 status_code=code,
                 retryable=True,
                 disable_vendor=True,
+                ratelimit=err_rl,
             ) from None
         raise VendorCallError(
             f"{rv.spec.vendor_id} HTTP {code}: {safe}",
             status_code=code,
             retryable=(code >= 500 or code == 408),
+            ratelimit=err_rl,
         ) from None
     except (TimeoutError, OSError) as exc:
         safe = redact_secrets(str(exc), [rv.api_key])
@@ -779,13 +876,23 @@ def call_vendor_chat(
     parsed = json.loads(raw)
     choices = parsed.get("choices") if isinstance(parsed, dict) else None
     if not isinstance(choices, list) or not choices:
-        raise VendorCallError(f"{rv.spec.vendor_id} returned malformed payload (missing choices)", retryable=True)
+        raise VendorCallError(
+            f"{rv.spec.vendor_id} returned malformed payload (missing choices)",
+            status_code=status_code,
+            retryable=True,
+            ratelimit=ratelimit,
+        )
     msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
     content = ""
     if isinstance(msg, dict):
         content = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
     if not content:
-        raise VendorCallError(f"{rv.spec.vendor_id} returned empty response content", retryable=True)
+        raise VendorCallError(
+            f"{rv.spec.vendor_id} returned empty response content",
+            status_code=status_code,
+            retryable=True,
+            ratelimit=ratelimit,
+        )
     usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
     return {
         "vendor": rv.spec.vendor_id,
@@ -798,6 +905,7 @@ def call_vendor_chat(
             "completion_tokens": usage.get("completion_tokens"),
             "total_tokens": usage.get("total_tokens"),
         },
+        "ratelimit": ratelimit,
     }
 
 
@@ -949,33 +1057,33 @@ def execute_task_with_failover(
                     timeout_sec=timeout_sec,
                 )
                 with log_lock:
-                    _append_usage_log(
-                        state_dir,
-                        {
-                            "task_id": task_id,
-                            "vendor": vid,
-                            "model": result["model"],
-                            "outcome": "ok",
-                            "elapsed_ms": result["elapsed_ms"],
-                            "usage": result["usage"],
-                            "verify_round": verify_round,
-                        },
-                    )
+                    ok_rec: dict[str, Any] = {
+                        "task_id": task_id,
+                        "vendor": vid,
+                        "model": result["model"],
+                        "outcome": "ok",
+                        "elapsed_ms": result["elapsed_ms"],
+                        "usage": result["usage"],
+                        "verify_round": verify_round,
+                    }
+                    if result.get("ratelimit"):
+                        ok_rec["ratelimit"] = result["ratelimit"]
+                    _append_usage_log(state_dir, ok_rec)
                 break
             except VendorCallError as exc:
                 last_error = str(exc)
                 attempts.append({"vendor": vid, "verify_round": verify_round, "error": last_error})
                 with log_lock:
-                    _append_usage_log(
-                        state_dir,
-                        {
-                            "task_id": task_id,
-                            "vendor": vid,
-                            "outcome": "rate_limited" if exc.rate_limited else "error",
-                            "http_status": exc.status_code,
-                            "error": last_error[:300],
-                        },
-                    )
+                    err_rec: dict[str, Any] = {
+                        "task_id": task_id,
+                        "vendor": vid,
+                        "outcome": "rate_limited" if exc.rate_limited else "error",
+                        "http_status": exc.status_code,
+                        "error": last_error[:300],
+                    }
+                    if exc.ratelimit:
+                        err_rec["ratelimit"] = exc.ratelimit
+                    _append_usage_log(state_dir, err_rec)
                 if exc.disable_vendor:
                     scheduler.mark_disabled(vid)
                 elif exc.rate_limited:

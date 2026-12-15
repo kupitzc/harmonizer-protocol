@@ -255,3 +255,37 @@ def test_fanout_rejects_path_traversal(tmp_path: Path, monkeypatch: pytest.Monke
             ]
         )
     assert rc == 2
+
+
+def test_extract_ratelimit_headers_normalizes_and_ignores_secrets() -> None:
+    groq_hdrs = {
+        "x-ratelimit-limit-requests": "14400",
+        "x-ratelimit-remaining-requests": "14388",
+        "x-ratelimit-reset-requests": "1m12s",
+        "x-ratelimit-limit-tokens": "6000",
+        "x-ratelimit-remaining-tokens": "5400",
+        "Authorization": "Bearer secret_never_copy",
+        "Set-Cookie": "sid=secret_cookie",
+    }
+    rl = free_swarm.extract_ratelimit_headers(groq_hdrs)
+    assert rl == {
+        "limit_requests": 14400,
+        "remaining_requests": 14388,
+        "reset_requests": "1m12s",
+        "limit_tokens": 6000,
+        "remaining_tokens": 5400,
+    }
+    assert "secret_never_copy" not in json.dumps(rl)
+    assert "secret_cookie" not in json.dumps(rl)
+
+    cerebras_hdrs = {
+        "x-ratelimit-limit-requests-day": "14400",
+        "x-ratelimit-remaining-requests-day": "14000",
+        "x-ratelimit-limit-requests": "30",
+        "x-ratelimit-remaining-requests": "29",
+        "Retry-After": "12",
+    }
+    crl = free_swarm.extract_ratelimit_headers(cerebras_hdrs)
+    assert crl["limit_requests"] == 14400
+    assert crl["remaining_requests"] == 14000
+    assert crl["retry_after"] == "12"
