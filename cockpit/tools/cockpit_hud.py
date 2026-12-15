@@ -34,6 +34,8 @@ import json
 import os
 import secrets
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -253,6 +255,7 @@ def _probe_nvidia_gpu() -> dict[str, Any]:
             text=True,
             timeout=3,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return {"available": False}
@@ -1529,6 +1532,131 @@ def make_handler(root: Path, csrf_token: str, cache: _CacheBox) -> type[http.ser
     return _HUDHandler
 
 
+def _pid_file(root: Path) -> Path:
+    return root / "audit_lane" / "cockpit_hud.pid"
+
+
+def _is_port_live(host: str, port: int, timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _write_pid_file(root: Path, pid: int, host: str, port: int) -> None:
+    pf = _pid_file(root)
+    pf.parent.mkdir(parents=True, exist_ok=True)
+    if pf.is_symlink():
+        return
+    pf.write_text(
+        json.dumps({"pid": pid, "host": host, "port": port, "utc": hzm_paths.utc_now_str()}),
+        encoding="utf-8",
+    )
+
+
+def _stop_daemon(root: Path) -> int:
+    pf = _pid_file(root)
+    if not pf.is_file() or pf.is_symlink():
+        print("Harmonizer HUD is not tracked as running (no PID file).")
+        return 0
+    try:
+        info = json.loads(pf.read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+    except (OSError, ValueError, TypeError):
+        pid = 0
+    if pid <= 0:
+        pf.unlink(missing_ok=True)
+        print("Cleared invalid HUD PID file.")
+        return 0
+    stopped = False
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        stopped = proc.returncode == 0
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
+        except OSError:
+            stopped = False
+    pf.unlink(missing_ok=True)
+    if stopped:
+        print(f"Stopped Harmonizer Live Alloc HUD (pid={pid}).")
+    else:
+        print(f"HUD process pid={pid} was already stopped; cleaned stale PID file.")
+    return 0
+
+
+def _pick_silent_python() -> str:
+    if os.name == "nt":
+        sibling = Path(sys.executable).with_name("pythonw.exe")
+        if sibling.is_file():
+            return str(sibling)
+        found = shutil.which("pythonw")
+        if found:
+            return found
+    return sys.executable
+
+
+def _spawn_detached(root: Path, host: str, port: int, *, open_browser: bool) -> int:
+    url = f"http://{host}:{port}/"
+    if _is_port_live(host, port):
+        print(f"Harmonizer Live Alloc HUD is already running at {url}")
+        if open_browser:
+            webbrowser.open(url)
+        return 0
+    exe = _pick_silent_python()
+    cmd = [
+        exe,
+        "-B",
+        str(Path(__file__).resolve()),
+        "--root",
+        str(root),
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--no-browser",
+        "--foreground",
+    ]
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    _write_pid_file(root, proc.pid, host, port)
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        if _is_port_live(host, port, timeout=0.25):
+            break
+        if proc.poll() is not None:
+            print(f"error: background HUD exited early (code {proc.returncode}).", file=sys.stderr)
+            return 1
+        time.sleep(0.1)
+    print(f"Harmonizer Live Alloc HUD running silently in background at {url} (pid={proc.pid})")
+    if open_browser:
+        webbrowser.open(url)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="cockpit_hud.py",
@@ -1539,6 +1667,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port to listen on (default: 8787).")
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab on start.")
     ap.add_argument("--once", action="store_true", help="Print live JSON telemetry snapshot once and exit.")
+    ap.add_argument("--detach", action="store_true", help="Launch silently in the background and return.")
+    ap.add_argument("--foreground", "--fg", action="store_true", help="Run in the current foreground console.")
+    ap.add_argument("--stop", action="store_true", help="Stop the background HUD daemon.")
+    ap.add_argument("--restart", action="store_true", help="Restart the silent background HUD daemon.")
     return ap
 
 
@@ -1552,15 +1684,28 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(collect_telemetry(root), indent=2, ensure_ascii=False))
         return 0
 
+    if args.stop:
+        return _stop_daemon(root)
+
     host = args.host.strip().lower()
     if host not in ALLOWED_LOOPBACK_HOSTS:
         print(f"error: refusing non-loopback host {args.host!r}; HUD is strictly local.", file=sys.stderr)
         return 2
 
+    if args.restart:
+        _stop_daemon(root)
+        time.sleep(0.2)
+        return _spawn_detached(root, host, args.port, open_browser=not args.no_browser)
+
+    if args.detach and not args.foreground:
+        return _spawn_detached(root, host, args.port, open_browser=not args.no_browser)
+
     csrf = secrets.token_urlsafe(24)
     cache = _CacheBox()
     server = http.server.ThreadingHTTPServer((host, args.port), make_handler(root, csrf, cache))
-    url = f"http://{host}:{server.server_address[1]}/"
+    actual_port = int(server.server_address[1])
+    _write_pid_file(root, os.getpid(), host, actual_port)
+    url = f"http://{host}:{actual_port}/"
     print(f"Harmonizer Live Alloc HUD running at {url} (Ctrl+C to stop)")
     if not args.no_browser:
         webbrowser.open(url)
@@ -1570,6 +1715,12 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()
+        pf = _pid_file(root)
+        try:
+            if pf.is_file() and json.loads(pf.read_text(encoding="utf-8")).get("pid") == os.getpid():
+                pf.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
     return 0
 
 

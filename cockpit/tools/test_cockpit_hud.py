@@ -310,3 +310,13 @@ def test_header_ratelimit_overrides_estimate_and_ui_keeps_both_calibrate_modes(
     assert sys_block["cpu"]["cores"] >= 1
     assert isinstance(sys_block["history"], list) and len(sys_block["history"]) >= 1
     assert sys_block["history"][-1]["gpu_pct"] == 12
+
+
+def test_stop_when_not_running_and_detach_loopback_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    assert cockpit_hud.main(["--root", str(root), "--stop"]) == 0
+    assert "no PID file" in capsys.readouterr().out
+    assert cockpit_hud.main(["--root", str(root), "--detach", "--host", "0.0.0.0"]) == 2
+    assert "refusing non-loopback" in capsys.readouterr().err

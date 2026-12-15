@@ -860,6 +860,7 @@ def _probe_github() -> dict[str, Any]:
                 text=True,
                 timeout=10,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             helpers = [line.strip() for line in gproc.stdout.splitlines() if line.strip()]
             cred_helper = ",".join(helpers)
@@ -880,6 +881,7 @@ def _probe_github() -> dict[str, Any]:
             text=True,
             timeout=10,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as exc:
         return {
