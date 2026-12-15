@@ -536,3 +536,27 @@ def test_p1_7_expanded_secret_scanner_and_non_echo(secret_val: str) -> None:
     errs = validate_full(bad, "human-identity-boundary.v1.schema.json")
     assert any("Raw secret pattern detected" in e for e in errs)
     assert all(secret_val not in e for e in errs)
+
+
+def test_zone_lock_prefix_overlap_and_closed_commit_pinning() -> None:
+    lock = load_json_file(VALID_DIR / "zone-mission-lock.json")
+
+    nested_owned = copy.deepcopy(lock)
+    nested_owned["owned_files"] = ["open-core/schemas", "open-core/schemas/workspace.json"]
+    assert any(
+        "overlapping owned_files" in e
+        for e in validate_full(nested_owned, "zone-mission-lock.v1.schema.json")
+    )
+
+    singleton_overlap = copy.deepcopy(lock)
+    singleton_overlap["owned_files"] = ["open-core/docs"]
+    singleton_overlap["shared_singletons"] = ["open-core/docs/BOARD.md"]
+    assert any(
+        "Singleton ownership conflict" in e
+        for e in validate_full(singleton_overlap, "zone-mission-lock.v1.schema.json")
+    )
+
+    closed_no_commit = copy.deepcopy(lock)
+    closed_no_commit["status"] = "closed"
+    closed_no_commit["result_commit"] = None
+    assert validate_full(closed_no_commit, "zone-mission-lock.v1.schema.json")

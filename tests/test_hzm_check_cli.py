@@ -809,3 +809,25 @@ def test_seat_lookup_rejects_wrong_owner(tmp_path):
     )
     assert result.status == "FAIL"
     assert result.coverage["HZM.SEATS"] != "PASS"
+
+
+def test_zone_locks_reject_directory_prefix_containment_overlap(tmp_path):
+    lock1 = load_json_file(VALID_DIR / "zone-mission-lock.json")
+    lock1["mission_id"] = "OPEN-CORE__DIR-CLAIM__R01"
+    lock1["owned_files"] = ["open-core/src"]
+    lock1["shared_singletons"] = []
+
+    lock2 = load_json_file(VALID_DIR / "zone-mission-lock.json")
+    lock2["mission_id"] = "OPEN-CORE__FILE-CLAIM__R01"
+    lock2["owned_files"] = ["open-core/src/validator.py"]
+    lock2["shared_singletons"] = []
+
+    p1 = tmp_path / "lock1.json"
+    p2 = tmp_path / "lock2.json"
+    p1.write_text(json.dumps(lock1), encoding="utf-8")
+    p2.write_text(json.dumps(lock2), encoding="utf-8")
+
+    result = run_check(p1, skip_disk=True, zone_lock_paths=[p2])
+    assert result.status == "FAIL"
+    assert result.coverage["HZM.LOCKS"] == "FAIL"
+    assert any("conflicting mission ID or path ownership" in e for e in result.errors)

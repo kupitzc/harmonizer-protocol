@@ -19,6 +19,7 @@ from .validator import (
     check_identity_profile_consistency,
     detect_schema_name,
     norm_rel,
+    path_overlaps,
     validate_document,
 )
 
@@ -110,7 +111,7 @@ def _companions(
             check_sensitive(path, root, ws, visibility)
         res.mark("HZM.PROFILE." + PROFILES[kind], before)
 
-    owned: set[str] = set()
+    owned: list[str] = []
     missions: set[str] = set()
     for i, path in enumerate(locks):
         before = res.counts()
@@ -121,10 +122,14 @@ def _companions(
             raise Unsafe("Invalid mission lock")
         mission = lock["mission_id"].casefold()
         claims = [norm_rel(p) for p in [*lock["owned_files"], *lock.get("shared_singletons", [])]]
-        if mission in missions or owned.intersection(claims) or len(claims) != len(set(claims)):
+        has_intra_overlap = any(
+            path_overlaps(a, b) for idx, a in enumerate(claims) for b in claims[idx + 1 :]
+        )
+        has_cross_overlap = any(path_overlaps(prev, cur) for prev in owned for cur in claims)
+        if mission in missions or has_intra_overlap or has_cross_overlap:
             res.errors.append("HZM.LOCK conflicting mission ID or path ownership")
         missions.add(mission)
-        owned.update(claims)
+        owned.extend(claims)
         res.mark(f"HZM.LOCK[{i}]", before)
 
 

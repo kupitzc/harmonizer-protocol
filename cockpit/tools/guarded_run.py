@@ -57,6 +57,60 @@ def _check_json_type(val: Any, expected_type: str) -> bool:
     return isinstance(val, py_t)
 
 
+def _json_equal(actual: Any, expected: Any) -> bool:
+    """Strict JSON equality that never equates bool with int/float (e.g. True != 1)."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return isinstance(actual, bool) and isinstance(expected, bool) and actual is expected
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _json_equal(actual[k], expected[k]) for k in actual
+        )
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _json_equal(a, b) for a, b in zip(actual, expected, strict=True)
+        )
+    return actual == expected
+
+
+def _validate_guard(guard: Any) -> str | None:
+    if not isinstance(guard, dict) or guard.get("type") not in VALID_GUARD_TYPES:
+        return f"invalid guard {guard!r}"
+    gtype = guard["type"]
+    if gtype == "exit_code":
+        exp = guard.get("expected", 0)
+        if type(exp) is not int:
+            return "exit_code guard expected must be an integer"
+    elif gtype == "file_exists":
+        if not isinstance(guard.get("path"), str) or not guard["path"].strip():
+            return "file_exists guard requires non-empty string path"
+    elif gtype in ("stdout_contains", "stdout_not_contains"):
+        if not isinstance(guard.get("text"), str):
+            return f"{gtype} guard requires string text"
+    elif gtype == "stdout_regex":
+        pat = guard.get("pattern")
+        if not isinstance(pat, str) or not pat:
+            return "stdout_regex guard requires non-empty string pattern"
+        try:
+            re.compile(pat)
+        except re.error as exc:
+            return f"stdout_regex invalid pattern: {exc}"
+    elif gtype == "json_field_eq":
+        if not isinstance(guard.get("field"), str) or not guard["field"].strip():
+            return "json_field_eq guard requires non-empty string field"
+        if "expected" not in guard:
+            return "json_field_eq guard requires expected value"
+        if "path" in guard and guard["path"] is not None and not isinstance(guard["path"], str):
+            return "json_field_eq guard path must be a string"
+    elif (
+        gtype in ("json_schema", "json_keys")
+        and "path" in guard
+        and guard["path"] is not None
+        and not isinstance(guard["path"], str)
+    ):
+        return f"{gtype} guard path must be a string"
+    return None
+
+
 def utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -95,8 +149,9 @@ def validate_recipe(recipe: dict[str, Any]) -> list[str]:
             errors.append(f"node {nid!r}: guards must be a nonempty list")
         else:
             for g in guards:
-                if not isinstance(g, dict) or g.get("type") not in VALID_GUARD_TYPES:
-                    errors.append(f"node {nid!r}: invalid guard {g!r}")
+                g_err = _validate_guard(g)
+                if g_err is not None:
+                    errors.append(f"node {nid!r}: {g_err}")
         if node.get("on_fail") == "DONE":
             errors.append(f"node {nid!r}: failed checks cannot lead directly to DONE")
         if "cwd" in node and not isinstance(node["cwd"], str):
@@ -122,7 +177,9 @@ def validate_recipe(recipe: dict[str, Any]) -> list[str]:
 def eval_guard(guard: dict[str, Any], proc: subprocess.CompletedProcess[str], cwd: Path) -> tuple[bool, str]:
     gtype = guard["type"]
     if gtype == "exit_code":
-        exp = int(guard.get("expected", 0))
+        exp = guard.get("expected", 0)
+        if type(exp) is not int:
+            return False, f"exit_code expected must be int, got {type(exp).__name__}"
         ok = proc.returncode == exp
         return ok, f"exit_code={proc.returncode} (expected {exp})"
     if gtype == "file_exists":
@@ -149,7 +206,7 @@ def eval_guard(guard: dict[str, Any], proc: subprocess.CompletedProcess[str], cw
             obj: Any = json.loads(raw)
             for key in str(guard["field"]).split("."):
                 obj = obj[key]
-            ok = obj == guard["expected"]
+            ok = _json_equal(obj, guard["expected"])
             return ok, f"json_field_eq({guard['field']})={obj!r} (expected {guard['expected']!r})"
         except (OSError, json.JSONDecodeError, KeyError, TypeError, IndexError) as exc:
             return False, f"json_field_eq({guard.get('field')}) error: {exc}"
@@ -181,7 +238,7 @@ def eval_guard(guard: dict[str, Any], proc: subprocess.CompletedProcess[str], cw
                 cur_val: Any = obj
                 for part in str(dotted).split("."):
                     cur_val = cur_val[part]
-                if cur_val != expected:
+                if not _json_equal(cur_val, expected):
                     return False, f"{gtype}: {dotted}={cur_val!r} (expected {expected!r})"
             return True, f"{gtype}: strict JSON object valid ({len(obj)} keys)"
         except (OSError, json.JSONDecodeError, KeyError, TypeError, IndexError) as exc:
@@ -192,9 +249,10 @@ def eval_guard(guard: dict[str, Any], proc: subprocess.CompletedProcess[str], cw
 def run_recipe(recipe: dict[str, Any], cwd: Path, max_steps: int = 32) -> dict[str, Any]:
     errs = validate_recipe(recipe)
     if errs:
+        name = recipe.get("name", "<invalid>") if isinstance(recipe, dict) else "<invalid>"
         return {
             "schema_version": SCHEMA_VERSION,
-            "name": recipe.get("name", "<invalid>"),
+            "name": name,
             "status": "INVALID_RECIPE",
             "errors": errs,
             "timestamp_utc": utc_now(),

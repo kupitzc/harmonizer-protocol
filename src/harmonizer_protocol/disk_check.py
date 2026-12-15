@@ -181,6 +181,8 @@ def check_sensitive(path: Path, root: Path, ws: dict, visibility: str) -> None:
     if zone and path.is_relative_to(root / zone["local_root"]):
         raise Unsafe("Sensitive file inside Zone")
     for entry in [*ws.get("agent_targets", []), *ws.get("skill_sources", [])]:
+        if entry["path"].startswith("${HOME}/"):
+            continue
         if path.is_relative_to(root / entry["path"]):
             raise Unsafe("Sensitive file inside skill or target tree")
 

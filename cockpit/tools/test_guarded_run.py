@@ -173,3 +173,40 @@ def test_json_schema_boundary_passes_and_rejects_prose(tmp_path: Path) -> None:
         ],
     }
     assert gr.run_recipe(recipe_bool, tmp_path)["status"] == "ESCALATE"
+
+
+def test_guarded_run_non_dict_bool_equality_and_guard_validation(tmp_path: Path) -> None:
+    # Non-dict recipe must return INVALID_RECIPE cleanly without AttributeError
+    rec_bad = gr.run_recipe(["not", "a", "dict"], tmp_path)  # type: ignore[arg-type]
+    assert rec_bad["status"] == "INVALID_RECIPE"
+    assert rec_bad["name"] == "<invalid>"
+
+    # Guard definitions missing required fields or with bool exit_code / bad regex fail validate_recipe
+    for bad_guard in (
+        {"type": "exit_code", "expected": True},
+        {"type": "file_exists"},
+        {"type": "stdout_regex", "pattern": "[unclosed"},
+        {"type": "json_field_eq", "field": "ok"},
+    ):
+        bad_recipe = {
+            "schema_version": gr.SCHEMA_VERSION,
+            "name": "bad-guard",
+            "nodes": [{"id": "n1", "cmd": ["{python}", "-c", "pass"], "guards": [bad_guard]}],
+        }
+        assert gr.validate_recipe(bad_recipe) != []
+
+    # True must NOT match expected int 1 in json_field_eq or json_schema.equals
+    recipe_bool_eq = {
+        "schema_version": gr.SCHEMA_VERSION,
+        "name": "reject-true-eq-1",
+        "nodes": [
+            {
+                "id": "emit",
+                "cmd": ["{python}", "-c", "import json; print(json.dumps({'ok': True}))"],
+                "guards": [{"type": "json_field_eq", "field": "ok", "expected": 1}],
+                "on_pass": "DONE",
+                "on_fail": "ESCALATE",
+            }
+        ],
+    }
+    assert gr.run_recipe(recipe_bool_eq, tmp_path)["status"] == "ESCALATE"

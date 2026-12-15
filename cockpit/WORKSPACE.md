@@ -10,6 +10,10 @@ python -B tools/demo.py
 
 This makes a temporary project and discards it on exit. A writer and reviewer encounter two references to the same source. The writer leaves an unresolved question for the owner. The reviewer completes a separate check without clearing that question. The demo also checks private flag placement, a stale session and a failing command. No accounts or network are needed.
 
+## Inbound seat scale-up (dense vocabulary & boot)
+
+Every fresh thread or model seat starts cold. Before editing any shared target, align on the exact operational vocabulary in [Harmonizer Lexicon](https://github.com/kupitzc/harmonizer-lexicon) (`python -B tools/lexicon.py brief`) so `seat`, `delta`, `kappa`, `flag`, `freeze`, `audit`, `receipt`, `claim_closure`, and `forward_node` carry identical meaning across every model family. Minimal boot loop: read lexicon brief -> read project `START_HERE.md` -> `seat_flag.py pickup --brief` -> `where.py find` -> `seat_flag.py start --mode ... --role ...` (+ `matrix_freeze.py freeze` for shared writes) -> execute & test -> `thaw` + `seat_flag.py stop --knows ... --next ...`.
+
 ## Select the workspace
 
 Set HZM_ROOT or pass --root explicitly before the subcommand. Choose an owner controlled directory outside public repositories and cloud sync. Keep every notebook outside this workspace. Keep only projects the collaborating seats may see in its trusted `projects.json`. Each path points to an existing directory relative to this root or an absolute path. Here is a sample with a private manual and its public site.

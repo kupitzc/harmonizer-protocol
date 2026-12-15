@@ -243,8 +243,9 @@
         "required": ["status", "operating_mode"]
       },
       "then": {
-        "required": ["review_contract"],
+        "required": ["result_commit", "review_contract"],
         "properties": {
+          "result_commit": { "type": "string", "minLength": 4 },
           "review_contract": {
             "type": "object",
             "required": ["record"],

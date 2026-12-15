@@ -872,23 +872,26 @@ def _semantics(
     # 4. Zone mission lock
     elif sv == "harmonizer.zone_mission.v1":
         repo_id = doc["repo_id"]
-        seen_owned: set[str] = set()
+        seen_owned: list[str] = []
         for fpath in doc.get("owned_files", []):
             res.errors.extend(check_safe_path(fpath))
             if not fpath.startswith(repo_id + "/"):
                 res.errors.append("owned_files entry must begin with repo_id prefix")
             normed = norm_rel(fpath)
-            if normed in seen_owned:
-                res.errors.append("Duplicate owned_files entry after case-folding normalization")
-            seen_owned.add(normed)
+            if any(path_overlaps(prev, normed) for prev in seen_owned):
+                res.errors.append(
+                    "Duplicate or overlapping owned_files entry after path normalization"
+                )
+            seen_owned.append(normed)
         if doc.get("git_worktree"):
             res.errors.extend(check_safe_path(doc["git_worktree"]))
 
         for fpath in doc.get("shared_singletons", []):
             res.errors.extend(check_safe_path(fpath, is_target=True))
-            if norm_rel(fpath) in seen_owned:
+            normed = norm_rel(fpath)
+            if any(path_overlaps(prev, normed) for prev in seen_owned):
                 res.errors.append("Singleton ownership conflict")
-            seen_owned.add(norm_rel(fpath))
+            seen_owned.append(normed)
         rc = doc.get("review_contract")
         if rc:
             if rc["human_final_clearance"]["assurance_mode"] != "cooperative_local_record":
@@ -897,6 +900,12 @@ def _semantics(
                 r"[0-9a-f]{40}|[0-9a-f]{64}", doc["result_commit"]
             ):
                 res.errors.append("Full result commit required")
+            if (
+                doc.get("status") in ("ready_for_human", "closed")
+                and doc.get("operating_mode") in ("audit_prep", "campaign_multi_agent")
+                and not doc.get("result_commit")
+            ):
+                res.errors.append("Full result commit required for reviewed or closed mission")
             contributors = {c.strip().casefold() for c in rc["contributors"]}
             if doc["owner_seat"].strip().casefold() not in contributors:
                 res.errors.append("owner_seat must appear in review_contract.contributors")

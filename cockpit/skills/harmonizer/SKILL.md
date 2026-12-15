@@ -28,6 +28,10 @@ On every prompt that inspects or modifies a project in a shared workspace, maint
 3. **Placement and privacy:** Private or commercial repos store flags under `<repo>/.hzm/seats/<seat>.json` (excluded from public exports); public, local-only, and unclassified repos store flags only in the private workspace Zone (`audit_lane/seat_flags/<repo_id>/seats/<seat>.json`). Never write secrets, personal paths, or private profiles into flags.
 4. **Applies in every mode:** **Get Shit Done** skips formal mission claims, packets, and review rounds—never the start/stop knowledge flag.
 
+## Abstraction interaction
+
+When someone corrects your reading of an idea (“closer, but …”), or asks to work out an abstraction together, state the relation you think they mean, the nearest plausible misunderstanding and why it misses, and one concrete case where the readings give different answers. Do this in a few sentences. If the correction already resolves the meaning, apply it directly. Carry a one-clause correction forward and resume the work. The speaker can settle what they meant. A prediction about the world needs its own test. In a blind round, seal the reasoning you expect and what would count as a miss. At reveal, quote the speaker and score the verdict, explanation and external test separately. When the speaker rules out a reading, leave their own explanation open until they give it. See the [worked exchange and optional prospective check](references/abstraction-interaction.md).
+
 ## Operating Modes (Quick Flag)
 
 Use the human's explicit flag when given. **Standing defaults:** every new thread or seat starts in **Get Shit Done (Fast / Solo)**, which is usually good enough, and switches only when the human asks directly, with one automatic exception: any auditing context switches to **Do It Right**. Check once if there is a concrete sign of another writer. When the work seems to need independent audit or active coordination, say so and suggest the higher mode. Ask only when the choice would materially change scope, review, or who does the work and the context does not resolve it. State the mode in one phrase when it helps set expectations, especially at a handoff or when switching. A mode never authorizes extra seats, sharing, or external actions.
@@ -50,6 +54,7 @@ Apply the same evidence check at proportionate scale in every mode. Separate wha
 
 A new seat knows nothing about the project. **Fix that once, so nobody has to explain it twice.** Offer to set this up the first time a project uses more than one seat:
 
+0. **Shared vocabulary (inbound scale-up).** Point inbound seats to [Harmonizer Lexicon](https://github.com/kupitzc/harmonizer-lexicon) (`python -B tools/lexicon.py brief`) so operational terms (`seat`, `delta`, `kappa`, `flag`, `freeze`, `audit`, `receipt`, `forward_node`, `claim_closure`) mean the exact same thing across threads and model families before work starts.
 1. **One startup file.** Keep `START_HERE.md` in the project: the goal, who does what, the rules, what's happening now, and what's next. Copy [the template](references/start-here-template.md). Keep it under a page.
 2. **A pointer each app reads by itself.** Add one line, "Read `START_HERE.md` before your first reply," to `CLAUDE.md` (Claude Code), `AGENTS.md` (Codex), and `GEMINI.md` (Gemini). Add to these files. Never replace what's there.
 3. **An onboarding pack** for any seat that can't open your files, like a web chat. Put `START_HERE.md` and the skills that seat needs into one file the human can paste or upload. Leave out passwords and private notes, and let the human see it before it goes anywhere. Rebuild it whenever its sources change.
