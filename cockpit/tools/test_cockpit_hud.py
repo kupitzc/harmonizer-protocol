@@ -244,11 +244,16 @@ def test_http_endpoints_and_csrf_protected_anchor(
             urllib.request.urlopen(bad_req, timeout=5)
         assert exc_info.value.code == 403
 
-        # POST /api/anchor WITH valid CSRF token anchors gemini_app in alloc_watch
+        # POST /api/anchor WITH valid CSRF token anchors gemini_app + burn note into alloc_watch + LIVE_ALLOC.md
         good_req = urllib.request.Request(
             f"{base}/api/anchor",
             data=json.dumps(
-                {"platform": "gemini_app", "remaining_pct": 72, "reset_in_hours": 5}
+                {
+                    "platform": "gemini_app",
+                    "remaining_pct": 72,
+                    "reset_in_hours": 5,
+                    "note": "burn up to 30% on demo",
+                }
             ).encode("utf-8"),
             headers={"Content-Type": "application/json", "X-HZM-Token": csrf},
             method="POST",
@@ -259,6 +264,15 @@ def test_http_endpoints_and_csrf_protected_anchor(
             assert anchored["platform"]["platform"] == "gemini_app"
             assert anchored["platform"]["anchor_pct"] == 72.0
             assert anchored["platform"]["est_remaining_pct"] == 72.0
+            assert (root / "audit_lane" / "LIVE_ALLOC.md").is_file()
+
+        # GET /api/alloc.md returns the live self-monitoring markdown file
+        with urllib.request.urlopen(f"{base}/api/alloc.md", timeout=5) as resp:
+            assert resp.status == 200
+            md_txt = resp.read().decode("utf-8")
+            assert "Live Calibrated Allocations" in md_txt
+            assert "72.0%" in md_txt
+            assert "burn up to 30% on demo" in md_txt
 
         # Subsequent GET /api/state reflects the new anchor on gemini_app (not google!)
         with urllib.request.urlopen(f"{base}/api/state", timeout=5) as resp:

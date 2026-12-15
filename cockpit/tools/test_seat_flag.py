@@ -604,3 +604,66 @@ def test_auditor_on_own_family_work_is_flagged(tmp_path, monkeypatch):
     assert sf.independence_issue(tmp_path, "claude", "claude-2") == "claude-2 and claude are the same seat"
     assert sf.independence_issue(tmp_path, "mira-pinky", "mira") == "mira and mira-pinky share model family openai"
     assert sf.independence_issue(tmp_path, "claude", "neon") is None
+
+
+def test_pickup_always_shows_how_to_send_a_seat_message(tmp_path):
+    _workspace(tmp_path)
+    argv = ["pickup", "--repo", "sample", "--seat", "worker"]
+    for extra in ([], ["--brief"]):
+        _, payload = _run(tmp_path, [*argv, *extra])
+        command = payload["send_command"]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            sf.main(["--root", str(tmp_path), *argv, *extra])
+        assert f"Send a seat message: {command}" in buf.getvalue()
+
+    import seat_bus
+
+    argv = command.replace("TARGET", "peer").replace('"TITLE"', "Hi").replace('"TEXT"', "Note").split()
+    assert argv[:3] == ["python", "-B", "tools/seat_bus.py"]
+    with redirect_stdout(io.StringIO()):
+        assert seat_bus.main(["--root", str(tmp_path), *argv[3:]]) == 0
+    inbox = seat_bus.list_inbox(tmp_path, repo_arg="sample", seat="peer", unread_only=True)
+    assert [m["from_seat"] for m in inbox["messages"]] == ["worker"]
+
+
+def test_inbound_start_and_outbound_stop_update_live_alloc_doc(tmp_path):
+    _workspace(tmp_path)
+    (tmp_path / "audit_lane").mkdir(exist_ok=True)
+    import alloc_watch
+
+    alloc_watch.set_anchor(tmp_path, platform="neon", remaining_pct=100.0, reset_in_hours=5.0, source="cockpit_hud")
+
+    code, started = _run(tmp_path, ["start", "--repo", "sample", "--seat", "neon", "--task", "Check burn tracking"])
+    assert code == 0
+    run_id = started["flag"]["run_id"]
+    assert started["alloc"]["platform"] == "google"
+    assert started["alloc"]["est_remaining_pct"] == 98.5
+    live_md = tmp_path / "audit_lane" / "LIVE_ALLOC.md"
+    assert live_md.is_file()
+    assert "98.5%" in live_md.read_text(encoding="utf-8")
+
+    # Outbound stop settles run cleanly and supports optional fresh --alloc-pct + --alloc-note re-anchor
+    code2, stopped = _run(
+        tmp_path,
+        [
+            "stop",
+            "--repo",
+            "sample",
+            "--seat",
+            "neon",
+            "--run-id",
+            run_id,
+            "--knows",
+            "Finished pass",
+            "--alloc-pct",
+            "64",
+            "--alloc-note",
+            "save rest for audit",
+        ],
+    )
+    assert code2 == 0
+    assert stopped["alloc"]["est_remaining_pct"] == 64.0
+    md_after = live_md.read_text(encoding="utf-8")
+    assert "64.0%" in md_after
+    assert "save rest for audit" in md_after

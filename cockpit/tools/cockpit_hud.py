@@ -574,6 +574,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
                 "runs_last_24h": int(info.get("runs_last_24h") or 0),
                 "pct_per_run_est": float(info.get("pct_per_run_est") or 0.0),
                 "throttled": bool(info.get("throttled", False)),
+                "note": str(info.get("note") or ""),
                 "active_seats": active_by_family.get(pid, 0),
                 "gpu": gpu if pid == "local_oss" else None,
             }
@@ -717,6 +718,11 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
             "cpu": cpu,
             "gpu": gpu,
             "history": hw_history,
+        },
+        "alloc_files": {
+            "markdown": str(alloc_watch.live_alloc_doc_path(root)),
+            "json": str(hzm_paths.alloc_state_path(root)),
+            "endpoint": "/api/alloc.md",
         },
     }
 
@@ -1062,6 +1068,7 @@ HUD_HTML = r"""<!DOCTYPE html>
       <span class="pill live" id="activePill">0 ACTIVE SEATS</span>
       <span class="pill" id="gpuPill">GPU: --</span>
       <span class="pill" id="inboxPill">INBOX: --</span>
+      <a class="pill" id="allocFilePill" href="/api/alloc.md" target="_blank" rel="noopener" style="text-decoration:none;border-color:rgba(56,189,248,0.4);color:var(--aqua);" title="Live calibrated alloc file for seat self-monitoring (audit_lane/LIVE_ALLOC.md)">LIVE_ALLOC.md ↗</a>
       <button class="btn" id="themeBtn" title="Toggle RGB animation">RGB: SPECTRUM</button>
       <button class="btn" id="refreshBtn">REFRESH</button>
     </div>
@@ -1136,7 +1143,7 @@ HUD_HTML = r"""<!DOCTYPE html>
 <div class="modal-bg" id="calModal">
   <div class="modal">
     <h3 id="calTitle">Calibrate Vendor</h3>
-    <p>Reads from AGY <code>/usage</code>, Gemini App, ChatGPT/Codex, or Claude UI save directly into <code>alloc_watch.py</code>.</p>
+    <p>Saves straight into <code>audit_lane/alloc_state.json</code> + <code>audit_lane/LIVE_ALLOC.md</code> so every AI seat self-monitors your real quota &amp; burn budget.</p>
     <div class="field">
       <label>Remaining Allocation: <b id="calPctOut" style="color:var(--teal)">100%</b></label>
       <input type="range" id="calRange" min="0" max="100" step="1" value="100">
@@ -1144,6 +1151,10 @@ HUD_HTML = r"""<!DOCTYPE html>
     <div class="field">
       <label>Window resets in (hours, optional — e.g. 5 for 5h bucket)</label>
       <input type="number" id="calReset" min="0.1" max="168" step="0.5" placeholder="5">
+    </div>
+    <div class="field">
+      <label>Burn / problem budget note (optional — seats read this in LIVE_ALLOC.md)</label>
+      <input type="text" id="calNote" maxlength="120" placeholder="e.g. burn up to 30% on R38, save rest for audit" style="width:100%;padding:7px 9px;border-radius:7px;font-family:var(--mono);background:#070b16;color:var(--text);border:1px solid var(--border);">
     </div>
     <div class="modal-actions">
       <button class="btn" id="calCancel" type="button">CANCEL</button>
@@ -1205,11 +1216,13 @@ function renderFrontier(cards) {
         <div>Seats active: <b>${c.active_seats}</b></div>`;
     } else {
       const resetTxt = c.reset_utc ? fmtRelTime(c.reset_utc) : "not set";
+      const noteLine = c.note ? `<div style="color:var(--aqua);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(c.note)}">Note: <b>${esc(c.note)}</b></div>` : "";
       statsHtml = `
         <div><span class="status-chip st-${esc(c.status)}">${esc(c.status)}</span></div>
         <div>Runs: <b>${c.runs_last_5h}</b> (5h) · <b>${c.runs_last_24h}</b> (24h)</div>
         <div>Reset: <b>${esc(resetTxt)}</b></div>
-        <div>Active seats: <b>${c.active_seats}</b></div>`;
+        <div>Active seats: <b>${c.active_seats}</b></div>
+        ${noteLine}`;
     }
     const footLeft = c.platform === "local_oss"
       ? (c.gpu && c.gpu.available ? esc(c.gpu.name) : "Unlimited local")
@@ -1401,6 +1414,11 @@ async function refresh() {
     ip.textContent = `INBOX: ${inb.state || "N/A"}${inb.directive_count ? ` (${inb.directive_count} dir)` : ""}`;
     ip.className = "pill" + (inb.state === "PENDING" ? " warn" : "");
 
+    const afp = document.getElementById("allocFilePill");
+    if (afp && data.alloc_files && data.alloc_files.markdown) {
+      afp.title = `Live calibrated alloc file: ${data.alloc_files.markdown}`;
+    }
+
     renderSystemRail(data.system || {}, data.gpu || {});
     renderFrontier(data.frontier || []);
     renderCampaigns(data);
@@ -1426,6 +1444,8 @@ window.openCal = function(platform, label, currentPct) {
   rng.value = Math.round(currentPct);
   document.getElementById("calPctOut").textContent = `${rng.value}%`;
   document.getElementById("calReset").value = "";
+  const noteEl = document.getElementById("calNote");
+  if (noteEl) noteEl.value = "";
   document.getElementById("calModal").classList.add("open");
 };
 
@@ -1439,8 +1459,10 @@ document.getElementById("calSave").addEventListener("click", async () => {
   if (!activeCalPlatform) return;
   const pct = Number(document.getElementById("calRange").value);
   const resetRaw = document.getElementById("calReset").value.trim();
+  const noteRaw = (document.getElementById("calNote")?.value || "").trim();
   const payload = { platform: activeCalPlatform, remaining_pct: pct };
   if (resetRaw) payload.reset_in_hours = Number(resetRaw);
+  if (noteRaw) payload.note = noteRaw;
   const resp = await fetch("/api/anchor", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-HZM-Token": CSRF_TOKEN },
@@ -1497,6 +1519,16 @@ def make_handler(root: Path, csrf_token: str, cache: _CacheBox) -> type[http.ser
             if path == "/api/state":
                 self._send_json(200, collect_telemetry(root, cache=cache))
                 return
+            if path == "/api/alloc.md":
+                snap = alloc_watch.write_live_snapshot(root)
+                raw_md = str(snap.get("markdown") or "").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw_md)))
+                self.end_headers()
+                self.wfile.write(raw_md)
+                return
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
@@ -1516,11 +1548,13 @@ def make_handler(root: Path, csrf_token: str, cache: _CacheBox) -> type[http.ser
                 platform = str(body.get("platform") or "").strip()
                 pct = float(body.get("remaining_pct"))
                 reset_h = body.get("reset_in_hours")
+                note = str(body.get("note") or "").strip()[:120]
                 res = alloc_watch.set_anchor(
                     root,
                     platform=platform,
                     remaining_pct=pct,
                     reset_in_hours=float(reset_h) if reset_h is not None else None,
+                    note=note,
                     source="cockpit_hud",
                 )
             except (ValueError, TypeError, KeyError) as exc:

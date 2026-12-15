@@ -83,13 +83,121 @@ PLATFORM_ALIASES = {
     "mistral-free": "mistral",
 }
 
-DEFAULT_PLATFORMS = ("anthropic", "openai", "google", "local_oss")
+DEFAULT_PLATFORMS = ("anthropic", "openai", "google", "gemini_app", "local_oss")
 DEFAULT_WARN_PCT = 20.0
 DEFAULT_CRITICAL_PCT = 8.0
 DEFAULT_HARD_FLOOR_PCT = 5.0
 DEFAULT_PCT_PER_RUN = 1.5
 DEFAULT_MAX_AGE_SEC = 300
 MAX_SETTLED_HISTORY = 500
+LIVE_ALLOC_FILENAME = "LIVE_ALLOC.md"
+
+PLATFORM_SEAT_HINTS: dict[str, str] = {
+    "google": "neon / agy",
+    "gemini_app": "gemini-app / live",
+    "openai": "mira / codex",
+    "anthropic": "claude",
+    "local_oss": "pip / ollama",
+}
+
+
+def live_alloc_doc_path(root: Path) -> Path:
+    """Return the canonical human- and AI-readable calibrated allocation file."""
+    return root / "audit_lane" / LIVE_ALLOC_FILENAME
+
+
+def render_live_alloc_markdown(state: dict[str, Any], now: datetime | None = None) -> str:
+    """Render calibrated allocation state to a compact self-monitoring Markdown file."""
+    ts = now or datetime.now(UTC)
+    thresholds = state.get("thresholds") or {
+        "warn_pct": DEFAULT_WARN_PCT,
+        "critical_pct": DEFAULT_CRITICAL_PCT,
+        "hard_floor_pct": DEFAULT_HARD_FLOOR_PCT,
+    }
+    floor_pct = float(thresholds.get("hard_floor_pct", DEFAULT_HARD_FLOOR_PCT))
+    platforms = state.get("platforms") or {}
+    order = list(DEFAULT_PLATFORMS) + sorted(p for p in platforms if p not in DEFAULT_PLATFORMS)
+
+    lines = [
+        "# Live Calibrated Allocations (`LIVE_ALLOC.md`)",
+        "",
+        (
+            f"Updated: `{state.get('updated_utc') or utc_now_str()}` · "
+            "Machine JSON: `audit_lane/alloc_state.json` · "
+            f"Thresholds: warn `<= {thresholds.get('warn_pct', DEFAULT_WARN_PCT):.0f}%`, "
+            f"critical `<= {thresholds.get('critical_pct', DEFAULT_CRITICAL_PCT):.0f}%`, "
+            f"floor `<= {floor_pct:.0f}%`"
+        ),
+        "",
+        "| Platform | Seat Alias | Status | Remaining | Est Runs Left | Runs (5h/24h) | Active | Reset (UTC) | Source / Budget Note |",
+        "|---|---|---|---:|---:|---:|---:|---|---|",
+    ]
+    for pid in order:
+        raw_entry = platforms.get(pid) or _default_platform_entry(pid)
+        info = evaluate_platform(raw_entry, thresholds, ts)
+        alias = PLATFORM_SEAT_HINTS.get(pid, pid)
+        est = info.get("est_remaining_pct")
+        burn = float(info.get("pct_per_run_est") or 0.0)
+        if info.get("unlimited"):
+            rem_s = "∞"
+            runs_left_s = "∞"
+        elif est is None:
+            rem_s = "—"
+            runs_left_s = "—"
+        else:
+            rem_s = f"{est:.1f}%"
+            runs_left_s = str(max(0, int((est - floor_pct) / burn))) if burn > 0 else "—"
+        rst = f"`{info['reset_utc']}`" if info.get("reset_utc") else "—"
+        src = str(info.get("anchor_source") or "unanchored")
+        note = str(info.get("note") or "").strip().replace("|", "/").replace("\n", " ")
+        src_col = f"`{src}`" + (f" · {note}" if note else "")
+        lines.append(
+            f"| `{pid}` | {alias} | `{info['status']}` | {rem_s} | {runs_left_s} | "
+            f"{info['runs_last_5h']} / {info['runs_last_24h']} | {info['pending_count']} | {rst} | {src_col} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Self-Monitoring & Burn-Control Protocol",
+            "- **Human calibration (`cockpit_hud.py` / `alloc_watch.py set`):** 1-tap `5H TAP` or `CALIBRATE %` (with optional burn-budget note) rewrites `alloc_state.json` and this file immediately.",
+            "- **Inbound (`seat_flag.py start`):** automatically reserves 1 estimated run and alerts if remaining capacity is in `WARN` / `CRITICAL` / `EXHAUSTED`.",
+            "- **Outbound (`seat_flag.py stop`):** automatically settles the run (updating remaining `%` and rewriting this file); pass `--alloc-pct <0-100>` (and optional `--alloc-reset-hours <H>` / `--alloc-note \"...\"`) anytime a seat observes a fresh real quota reading.",
+            "- **Scaling discipline:** when a platform approaches its budget note or `WARN`/`CRITICAL`, shift bounded subtasks to `free_swarm.py` (free tiers / contributed donor nodes / local Ollama) or pause and ask the human before burning further.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _write_live_alloc_doc(root: Path, state: dict[str, Any], now: datetime) -> Path:
+    doc = live_alloc_doc_path(root)
+    if doc.is_symlink():
+        raise ValueError(f"Refusing symlink live alloc doc: {doc}")
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    tmp = doc.with_suffix(".md.tmp")
+    tmp.write_text(render_live_alloc_markdown(state, now), encoding="utf-8", newline="\n")
+    tmp.replace(doc)
+    return doc
+
+
+def write_live_snapshot(root: Path) -> dict[str, Any]:
+    """Ensure ``audit_lane/LIVE_ALLOC.md`` reflects current ``alloc_state.json``."""
+    now = datetime.now(UTC)
+    path = alloc_state_path(root)
+    with file_lock(path.with_suffix(".lock")):
+        state = _load_state(path)
+        _apply_auto_resets(state, now)
+        doc = _write_live_alloc_doc(root, state, now)
+        text = doc.read_text(encoding="utf-8")
+    return {
+        "schema_version": ALLOC_SCHEMA,
+        "status": "PASS",
+        "action": "snapshot",
+        "path": str(doc),
+        "state_path": str(path),
+        "markdown": text,
+    }
 
 RATE_LIMIT_RE = re.compile(
     r"(?:rate[\s_-]?limit|too many requests|\b429\b|quota[\s_-]?exceeded|usage limit|"
@@ -417,12 +525,14 @@ def set_anchor(
             entry["throttle_detail"] = None
         state["updated_utc"] = utc_now_str()
         atomic_write_json(path, state)
+        live_doc = _write_live_alloc_doc(root, state, now)
         evaluated = evaluate_platform(entry, state["thresholds"], now)
     return {
         "schema_version": ALLOC_SCHEMA,
         "status": "PASS",
         "action": "set",
         "path": str(path),
+        "live_alloc_path": str(live_doc),
         "platform": evaluated,
     }
 
@@ -485,8 +595,9 @@ def reserve_run(
             }
             state["updated_utc"] = utc_now_str()
             atomic_write_json(path, state)
+            _write_live_alloc_doc(root, state, now)
         after_info = evaluate_platform(entry, thresholds, now)
-        decision = "WARN" if info["status"] in ("WARN", "CRITICAL") else "ALLOW"
+        decision = "WARN" if info["status"] in ("WARN", "CRITICAL", "EXHAUSTED") else "ALLOW"
         reason = f"Reserved 1 estimated run on {plat!r} (post-reserve ~{after_info['est_remaining_pct']}%)."
         return {
             "schema_version": ALLOC_SCHEMA,
@@ -496,6 +607,7 @@ def reserve_run(
             "decision": decision,
             "reserved": True,
             "reason": reason,
+            "live_alloc_path": str(live_alloc_doc_path(root)),
             "info": after_info,
             "fallback_platforms": fallbacks,
         }
@@ -511,6 +623,7 @@ def release_reservation(root: Path, platform: str, run_id: str) -> bool:
         if removed:
             state["updated_utc"] = utc_now_str()
             atomic_write_json(path, state)
+            _write_live_alloc_doc(root, state, datetime.now(UTC))
         return removed
 
 
@@ -573,6 +686,7 @@ def settle_run(
                 )
         state["updated_utc"] = utc_now_str()
         atomic_write_json(path, state)
+        live_doc = _write_live_alloc_doc(root, state, now)
         evaluated = evaluate_platform(entry, state["thresholds"], now)
     return {
         "schema_version": ALLOC_SCHEMA,
@@ -580,6 +694,7 @@ def settle_run(
         "action": "settle",
         "run_id": run_id,
         "already_settled": False,
+        "live_alloc_path": str(live_doc),
         "platform": evaluated,
     }
 
@@ -675,6 +790,7 @@ def pickup_alloc_summary(root: Path, *, brief: bool = False) -> dict[str, Any] |
         "alerts": alerts,
         "summary_line": " ".join(parts),
         "recommended_order": st["recommended_order"],
+        "live_alloc_path": str(live_alloc_doc_path(root)),
     }
 
 
@@ -708,6 +824,8 @@ def _emit(payload: dict[str, Any], as_json: bool, brief: bool = False, code: int
                 )
             if payload.get("recommended_order"):
                 print(f"  Route preference: {' > '.join(payload['recommended_order'])}")
+    elif act == "snapshot":
+        print(payload.get("markdown", ""))
     elif act in ("set", "record_run", "settle"):
         info = payload["platform"]
         print(f"[ALLOC {act.upper()}] {info['platform']}: {info['status']} (~{info['est_remaining_pct']}%)")
@@ -758,6 +876,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     prst = sub.add_parser("reset", parents=[common], help="Restore full allocation and clear throttle")
     prst.add_argument("--platform", required=True)
+
+    sub.add_parser("snapshot", parents=[common], help="Refresh and print audit_lane/LIVE_ALLOC.md")
     return p
 
 
@@ -803,6 +923,8 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(res, args.json, code=4 if res["decision"] == "BLOCK" else 0)
         if args.cmd == "reset":
             return _emit(reset_platform(root, platform=args.platform), args.json)
+        if args.cmd == "snapshot":
+            return _emit(write_live_snapshot(root), args.json)
         raise ValueError(f"Unknown command: {args.cmd}")
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         return _emit({"status": "FAIL", "error": str(exc)}, args.json, code=1)

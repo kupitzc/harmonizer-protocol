@@ -83,9 +83,9 @@ repository and outside public cloud sync folders.
 1. Align vocabulary via [Harmonizer Lexicon](https://github.com/kupitzc/harmonizer-lexicon).
 2. Read this file and check live state:
    `python -B tools/seat_flag.py pickup --repo <project-id> --seat <seat> --brief`
-3. Before editing, plant an active run flag (and `matrix_freeze.py freeze` for shared writes):
+3. Before editing, plant an active run flag (automatically reserves 1 alloc run & refreshes `audit_lane/LIVE_ALLOC.md`):
    `python -B tools/seat_flag.py start --repo <project-id> --seat <seat> --task "<task>" --mode gsd --role builder --json`
-4. Build, run real tests/linters, thaw any freeze, and close the flag before replying:
+4. Read `audit_lane/LIVE_ALLOC.md` to self-monitor calibrated quota & burn notes; build, test, thaw any freeze, and close the flag (pass `--alloc-pct <0-100>` if you observed a fresh quota reading):
    `python -B tools/seat_flag.py stop --repo <project-id> --seat <seat> --run-id <run_id> --knows "<verified>" --last-action "<done>"`
 
 ## Daily Human Flow

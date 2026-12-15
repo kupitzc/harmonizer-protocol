@@ -530,6 +530,12 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
     target.parent.mkdir(parents=True, exist_ok=True)
     _store(target, record, previous)
     payload = {"status": "PASS", "action": "planted", "path": str(target), "flag": record}
+    if not getattr(args, "no_alloc_track", False):
+        alloc_update = _sync_flag_alloc(root, args, first_seat, record)
+        if alloc_update:
+            payload["alloc"] = alloc_update
+            if alloc_update.get("warning"):
+                payload.setdefault("alloc_warnings", []).append(alloc_update["warning"])
     if record.get("role") == "auditor" and record.get("phase", "active") == "active":
         peers = {k: v for k, v in load_seat_flags(state_dir, repo_id).items() if k != seat}
         warnings = role_warnings(root, {**peers, seat: record}, only=seat)
@@ -778,6 +784,16 @@ def _inbox_summary(
         return {"error": str(exc)}
 
 
+def _send_command(repo_id: str, seat: str) -> str | None:
+    """Return the seat_bus command that leaves another seat a message."""
+    if not Path(__file__).with_name("seat_bus.py").is_file():
+        return None
+    return (
+        f"python -B tools/seat_bus.py send --repo {repo_id} --from {seat} --to TARGET "
+        '--kind handoff --subject "TITLE" --body "TEXT"'
+    )
+
+
 def _alloc_summary(root: Path, brief: bool) -> dict | None:
     try:
         import alloc_watch
@@ -787,6 +803,76 @@ def _alloc_summary(root: Path, brief: bool) -> dict | None:
         return alloc_watch.pickup_alloc_summary(root, brief=brief)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return {"error": str(exc)}
+
+
+def _sync_flag_alloc(root: Path, args: argparse.Namespace, seat_name: str, record: dict) -> dict | None:
+    """Update alloc_watch & audit_lane/LIVE_ALLOC.md automatically on start/stop/plant."""
+    alloc_pct = getattr(args, "alloc_pct", None)
+    reset_h = getattr(args, "alloc_reset_hours", None)
+    note = getattr(args, "alloc_note", None) or ""
+    if alloc_pct is None and not (root / "audit_lane").is_dir():
+        return None
+    try:
+        import alloc_watch
+    except ImportError:
+        return None
+    try:
+        run_id = str(record.get("run_id") or "")
+        info: dict | None = None
+        warning = ""
+        if args.cmd == "start":
+            if alloc_pct is not None:
+                set_res = alloc_watch.set_anchor(
+                    root,
+                    platform=seat_name,
+                    remaining_pct=float(alloc_pct),
+                    reset_in_hours=float(reset_h) if reset_h is not None else None,
+                    note=note,
+                    source="seat_flag:start",
+                )
+                info = set_res.get("platform")
+            if run_id:
+                res = alloc_watch.reserve_run(root, platform=seat_name, run_id=run_id, ignore_floor=True)
+                info = res.get("info") or info
+                if res.get("decision") == "WARN":
+                    fb = ", ".join(res.get("fallback_platforms") or [])
+                    warning = res.get("reason", "") + (f" (fallbacks: {fb})" if fb else "")
+        elif args.cmd == "stop":
+            if run_id:
+                settle = alloc_watch.settle_run(root, platform=seat_name, run_id=run_id)
+                info = settle.get("platform")
+            if alloc_pct is not None:
+                set_res = alloc_watch.set_anchor(
+                    root,
+                    platform=seat_name,
+                    remaining_pct=float(alloc_pct),
+                    reset_in_hours=float(reset_h) if reset_h is not None else None,
+                    note=note,
+                    source="seat_flag:stop",
+                )
+                info = set_res.get("platform")
+        elif alloc_pct is not None:
+            set_res = alloc_watch.set_anchor(
+                root,
+                platform=seat_name,
+                remaining_pct=float(alloc_pct),
+                reset_in_hours=float(reset_h) if reset_h is not None else None,
+                note=note,
+                source="seat_flag:plant",
+            )
+            info = set_res.get("platform")
+        if info is None:
+            return None
+        return {
+            "platform": info.get("platform"),
+            "status": info.get("status"),
+            "est_remaining_pct": info.get("est_remaining_pct"),
+            "runs_last_5h": info.get("runs_last_5h"),
+            "live_alloc_path": str(alloc_watch.live_alloc_doc_path(root)),
+            **({"warning": warning} if warning else {}),
+        }
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
 
 
 def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
@@ -940,6 +1026,7 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
         "campaign": camp,
         "omitted_campaign": omitted_campaign,
         "inbox": inbox_summary,
+        "send_command": _send_command(repo_id, seat),
         "alloc": alloc_summary,
     }
     payload["approx_tokens"] = len(json.dumps(payload, ensure_ascii=False)) // 4
@@ -1052,6 +1139,8 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
         )
         for w in payload.get("warnings") or []:
             print(f"[ROLE CHECK] {w}")
+        for aw in payload.get("alloc_warnings") or []:
+            print(f"[ALLOC WARN] {aw}")
         return code
     if action == "pickup":
         print(
@@ -1156,12 +1245,16 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                 print(f"  … {inbox['omitted']} more")
             if inbox.get("command"):
                 print(f"  Read inbox: {inbox['command']}")
+        if payload.get("send_command"):
+            print(f"Send a seat message: {payload['send_command']}")
         alloc = payload.get("alloc")
         if alloc and alloc.get("error"):
             print(f"Alloc monitor unreadable: {alloc['error']}")
         elif alloc and alloc.get("summary_line"):
             tag = " [ALERT]" if alloc.get("alerts") else ""
             print(f"Alloc{tag}: {alloc['summary_line']}")
+            if alloc.get("live_alloc_path"):
+                print(f"  Live alloc file: {alloc['live_alloc_path']}")
         if payload.get("project_delta_path"):
             dstate = payload.get("delta_state") or "unknown"
             dsha = payload.get("delta_sha256") or "-"
@@ -1252,6 +1345,18 @@ def build_parser() -> argparse.ArgumentParser:
         pp.add_argument("--head", help="Explicit commit hash")
         pp.add_argument("--branch", help="Explicit branch name")
         pp.add_argument("--as-of", help="Explicit UTC timestamp")
+        pp.add_argument(
+            "--alloc-pct",
+            type=float,
+            help="Self-report observed remaining allocation %% (0-100) into alloc_watch + LIVE_ALLOC.md",
+        )
+        pp.add_argument("--alloc-reset-hours", type=float, help="Optional reset countdown in hours with --alloc-pct")
+        pp.add_argument("--alloc-note", default="", help="Optional burn/budget note stored with --alloc-pct")
+        pp.add_argument(
+            "--no-alloc-track",
+            action="store_true",
+            help="Skip automatic alloc_watch reserve/settle update for this flag write",
+        )
     pk = sub.add_parser("pickup", parents=[target], help="Inspect handoff without writing")
     pk.add_argument(
         "--brief",

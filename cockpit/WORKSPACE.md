@@ -140,7 +140,7 @@ python -B tools/cockpit_hud.py
 python -B tools/cockpit_hud.py --once
 ```
 
-Loopback-only by default, CSRF-protected for inline `alloc_watch.py` anchor calibration, zero external CDN calls, and auto-paused whenever the browser tab is hidden.
+Loopback-only by default, CSRF-protected for inline `alloc_watch.py` anchor + burn-budget calibration, zero external CDN calls, and auto-paused whenever the browser tab is hidden. Every calibration click and every inbound/outbound `seat_flag.py start`/`stop` updates both `audit_lane/alloc_state.json` and the human/AI-readable `audit_lane/LIVE_ALLOC.md` (also served at `/api/alloc.md`) so seats can self-monitor remaining quota while working and push updated readings via `seat_flag.py stop --alloc-pct <0-100>`.
 
 ## Optional open checks
 
