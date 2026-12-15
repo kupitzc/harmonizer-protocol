@@ -683,3 +683,508 @@ def test_inbound_start_and_outbound_stop_update_live_alloc_doc(tmp_path):
     md_after = live_md.read_text(encoding="utf-8")
     assert "64.0%" in md_after
     assert "save rest for audit" in md_after
+
+
+def test_pickup_packet_json_and_text_full_bundle(tmp_path, monkeypatch):
+    import alloc_watch
+    import campaign as cp
+    import matrix_freeze as mf
+    import seat_bus
+
+    _clear_role_env(monkeypatch)
+    monkeypatch.delenv("HZM_FREEZE_DIR", raising=False)
+    monkeypatch.delenv("HZM_MATRIX_COORDS", raising=False)
+    monkeypatch.delenv("HZM_ALLOC_FILE", raising=False)
+
+    repo = _workspace(tmp_path)
+    (tmp_path / "audit_lane").mkdir(exist_ok=True)
+    coords_md = repo / "MATRIX_COORDINATES.md"
+    coords_md.write_text(
+        "# coordinates\n\n"
+        "| Coord | Topic | Status | Humans | LLMs (who) | Page | Source |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| R34·T1 | Topic 34 | published | 0 | 0 | a.html | posts/r34t1.md |\n"
+        "| R34·T2 | Topic 34 | published | 0 | 0 | b.html | long/r34t2.md |\n"
+        "| R35·T1 | Topic 35 | published | 0 | 0 | c.html | posts/r35t1.md |\n"
+        "| R35·T2 | Topic 35 | published | 0 | 0 | d.html | long/r35t2.md |\n"
+        "| R35·T3 | Topic 35 | published | 0 | 0 | e.html | papers/r35t3.md |\n"
+        "| R35·T4 | Topic 35 | published | 0 | 0 | f.html | trails/r35t4.md |\n"
+        "| R36·T3 | Topic 36 | published | 0 | 0 | g.html | papers/r36t3.md |\n"
+        "| R37·T1 | Topic 37 | published | 0 | 0 | h.html | posts/r37t1.md |\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HZM_MATRIX_COORDS", str(coords_md))
+
+    # Neon plants initial checkpoint, then 7 commits land (verifies clean default 5-commit cap).
+    _run(tmp_path, ["plant", "--repo", "sample", "--seat", "neon", "--knows", "base checkpoint"])
+    for i in range(7):
+        (repo / "work.txt").write_text(f"step {i}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "work.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", f"packet commit {i}"], check=True)
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], text=True).strip()
+    branch = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True
+    ).strip()
+
+    (repo / ".hzm" / "PROJECT_DELTA.md").write_text("# Delta\nLatest milestone.\n", encoding="utf-8")
+
+    # Peers: active (claude), blocked (mira), stopped (pip), standalone checkpoint (advisor).
+    _run(
+        tmp_path,
+        [
+            "start",
+            "--repo",
+            "sample",
+            "--seat",
+            "claude",
+            "--task",
+            "Audit R34",
+            "--mode",
+            "do-it-right",
+            "--role",
+            "auditor",
+            "--coords",
+            "R34·T2",
+        ],
+    )
+    _, mira_start = _run(
+        tmp_path, ["start", "--repo", "sample", "--seat", "mira", "--task", "Check R36", "--coords", "R36·T3"]
+    )
+    _run(
+        tmp_path,
+        [
+            "stop",
+            "--repo",
+            "sample",
+            "--seat",
+            "mira",
+            "--run-id",
+            mira_start["flag"]["run_id"],
+            "--knows",
+            "Waiting on data",
+            "--blocked",
+            "--open",
+            "Need raw CSV",
+        ],
+    )
+    _, pip_start = _run(tmp_path, ["start", "--repo", "sample", "--seat", "pip", "--task", "Done job"])
+    _run(
+        tmp_path,
+        [
+            "stop",
+            "--repo",
+            "sample",
+            "--seat",
+            "pip",
+            "--run-id",
+            pip_start["flag"]["run_id"],
+            "--knows",
+            "Finished",
+        ],
+    )
+    _run(tmp_path, ["plant", "--repo", "sample", "--seat", "advisor", "--knows", "Read only"])
+
+    # Seat bus: one unread DM to neon, one acked DM to neon, one self-sent message.
+    m_unread = seat_bus.send_message(
+        tmp_path,
+        repo_arg="sample",
+        from_seat="claude",
+        to_seats=["neon"],
+        kind="handoff",
+        priority="high",
+        subject="Ready for cross-family check",
+        body="Full detailed body that should not bloat the compact boot packet.",
+    )["message"]
+    m_read = seat_bus.send_message(
+        tmp_path,
+        repo_arg="sample",
+        from_seat="mira",
+        to_seats=["neon"],
+        kind="note",
+        priority="normal",
+        subject="Already read note",
+        body="Old note",
+    )["message"]
+    seat_bus.ack_channel(tmp_path, repo_arg="sample", seat="neon", channel=m_read["channel"], up_to_id=m_read["id"])
+    seat_bus.send_message(
+        tmp_path,
+        repo_arg="sample",
+        from_seat="neon",
+        to_seats=["claude"],
+        kind="note",
+        subject="Outgoing note",
+        body="Should not show in neon unread",
+    )
+
+    # Campaign items: eligible cross-family, same-family, excluded, claimed, frozen, non-review.
+    def cp_run(*argv: str) -> None:
+        with redirect_stdout(io.StringIO()):
+            assert cp.main(["--root", str(tmp_path), "--json", *argv]) == 0
+
+    cp_run(
+        "add", "--repo", "sample", "--seat", "mira-pinky", "--coord", "R35·T1", "--title", "Eligible Mira draft",
+        "--status", "in-progress", "--owner", "mira-pinky", "--review", "--id", "eligible-r35",
+    )
+    cp_run("review", "eligible-r35", "--repo", "sample", "--seat", "mira-pinky", "--next", "Verify Theorem 2")
+
+    cp_run(
+        "add", "--repo", "sample", "--seat", "mira-pinky", "--coord", "R34·T1", "--title", "Eligible R34 draft",
+        "--status", "in-progress", "--owner", "mira-pinky", "--review", "--id", "eligible-r34",
+    )
+    cp_run("review", "eligible-r34", "--repo", "sample", "--seat", "mira-pinky")
+
+    cp_run(
+        "add", "--repo", "sample", "--seat", "gemini-app", "--coord", "R35·T2", "--title", "Same family draft",
+        "--status", "in-progress", "--owner", "gemini-app", "--review", "--id", "same-fam",
+    )
+    cp_run("review", "same-fam", "--repo", "sample", "--seat", "gemini-app")
+
+    cp_run(
+        "add", "--repo", "sample", "--seat", "claude", "--coord", "R35·T3", "--title", "No google review",
+        "--status", "in-progress", "--owner", "claude", "--not", "family:google", "--review", "--id", "excl-google",
+    )
+    cp_run("review", "excl-google", "--repo", "sample", "--seat", "claude")
+
+    cp_run(
+        "add", "--repo", "sample", "--seat", "claude", "--coord", "R35·T4", "--title", "Claimed review",
+        "--status", "in-progress", "--owner", "claude", "--review", "--id", "claimed-rev",
+    )
+    cp_run("review", "claimed-rev", "--repo", "sample", "--seat", "claude")
+    cp_run("claim", "claimed-rev", "--repo", "sample", "--seat", "mira")
+
+    cp_run(
+        "add", "--repo", "sample", "--seat", "mira-pinky", "--coord", "R34·T2", "--title", "Frozen by claude",
+        "--status", "in-progress", "--owner", "mira-pinky", "--review", "--id", "frozen-r34",
+    )
+    cp_run("review", "frozen-r34", "--repo", "sample", "--seat", "mira-pinky")
+
+    cp_run("add", "--repo", "sample", "--seat", "claude", "--coord", "R37·T1", "--title", "Still planned", "--id", "planned")
+
+    # Freezes: active R34·T2 (claude), active R36·T3 (mira), global SINGLETON, and one expired.
+    with redirect_stdout(io.StringIO()):
+        assert mf.main(["--root", str(tmp_path), "freeze", "--seat", "claude", "--scope", "R34·T2", "--ttl", "60"]) == 0
+        assert mf.main(["--root", str(tmp_path), "freeze", "--seat", "mira", "--scope", "R36·T3", "--ttl", "60"]) == 0
+        assert (
+            mf.main(
+                [
+                    "--root",
+                    str(tmp_path),
+                    "freeze",
+                    "--seat",
+                    "mira",
+                    "--scope",
+                    "SINGLETON:public_site",
+                    "--ttl",
+                    "60",
+                ]
+            )
+            == 0
+        )
+    leases = tmp_path / "audit_lane" / "matrix_freezes" / "leases"
+    (leases / "expired.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "harmonizer.matrix_freeze.v1",
+                "seat": "pip",
+                "scopes": ["R99·T1"],
+                "resolved_files": [],
+                "created_utc": "2020-01-01T00:00:00Z",
+                "expires_utc": "2020-01-02T00:00:00Z",
+                "note": "old",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Calibrate google allocation (no_alloc_track / read-only check happens in separate test too).
+    alloc_watch.set_anchor(
+        tmp_path, platform="neon", remaining_pct=64.0, reset_in_hours=2.0, note="save rest for audit"
+    )
+
+    code, pkt = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert code == 0
+    assert pkt["schema_version"] == sf.PACKET_SCHEMA
+    assert pkt["action"] == "pickup_packet"
+    assert pkt["repo_head"] == head
+    assert pkt["branch"] == branch
+    assert pkt["history"] == "truncated"
+    assert len(pkt["commits_since_last_flag"]) == 5
+    assert pkt["delta_state"] == "updated"
+    assert pkt["delta_sha256"] is not None
+
+    # Active peers: ONLY active + blocked peers (excludes stopped pip & checkpoint advisor).
+    assert [p["seat"] for p in pkt["active_peers"]] == ["claude", "mira"]
+    by_seat = {p["seat"]: p for p in pkt["active_peers"]}
+    assert by_seat["claude"]["phase"] == "active"
+    assert by_seat["claude"]["role"] == "auditor"
+    assert by_seat["mira"]["phase"] == "blocked"
+    assert by_seat["mira"]["open_threads"] == ["Need raw CSV"]
+
+    # Freezes: active only (excludes expired R99·T1).
+    freeze_scopes = {sc for fr in pkt["overlapping_freezes"] for sc in fr["scopes"]}
+    assert freeze_scopes == {"R34·T2", "R36·T3", "SINGLETON:public_site"}
+
+    # Unread messages: compact headers only, no body, excludes acked & outgoing.
+    assert len(pkt["unread_messages"]) == 1
+    msg = pkt["unread_messages"][0]
+    assert msg == {
+        "id": m_unread["id"],
+        "from": "claude",
+        "channel": m_unread["channel"],
+        "kind": "handoff",
+        "priority": "high",
+        "subject": "Ready for cross-family check",
+    }
+    assert "body" not in msg
+
+    # Eligible reviews: only unclaimed cross-family non-excluded non-frozen review-needed items.
+    assert [r["id"] for r in pkt["eligible_reviews"]] == ["eligible-r34", "eligible-r35"]
+    assert pkt["eligible_reviews"][1]["next_step"] == "Verify Theorem 2"
+
+    # Alloc summary: 1-line calibrated status for neon's platform (google).
+    assert isinstance(pkt["alloc_summary"], str)
+    assert "\n" not in pkt["alloc_summary"]
+    assert pkt["alloc_summary"].startswith("google=OK(~64.0%,rst=")
+    assert "[save rest for audit]" in pkt["alloc_summary"]
+
+    # Packet SHA-256 is 64-char hex.
+    assert len(pkt["packet_sha256"]) == 64
+
+    # Explicit --commit-limit and --coord R34 scoping work cleanly with --packet.
+    code_sc, pkt_sc = _run(
+        tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet", "--coord", "R34", "--commit-limit", "2"]
+    )
+    assert code_sc == 0
+    assert len(pkt_sc["commits_since_last_flag"]) == 2
+    assert [p["seat"] for p in pkt_sc["active_peers"]] == ["claude"]
+    assert {sc for fr in pkt_sc["overlapping_freezes"] for sc in fr["scopes"]} == {
+        "R34·T2",
+        "SINGLETON:public_site",
+    }
+    assert [r["id"] for r in pkt_sc["eligible_reviews"]] == ["eligible-r34"]
+
+    # Compact human text output prints all sections and renders cleanly even on cp1252 stdout.
+    raw = io.BytesIO()
+    narrow = io.TextIOWrapper(raw, encoding="cp1252", newline="\n")
+    monkeypatch.setattr(sys, "stdout", narrow)
+    code_txt = sf.main(["--root", str(tmp_path), "pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    narrow.flush()
+    assert code_txt == 0
+    text = raw.getvalue().decode("utf-8")
+    assert f"=== BOOT PACKET: seat=neon | repo=sample | {branch}@{head} (in_repo) ===" in text
+    assert "Alloc: google=OK(~64.0%" in text
+    assert "Counts: commits=5 peers=2 freezes=3 unread=1 reviews=2" in text
+    assert "claude [active" in text and "mira [blocked]" in text
+    assert "Ready for cross-family check" in text
+    assert "eligible-r35 [R35·T1]" in text
+    assert f"Packet SHA-256: {pkt['packet_sha256']}" in text
+
+
+def test_pickup_packet_sha256_determinism_and_sensitivity(tmp_path, monkeypatch):
+    import hashlib
+
+    import seat_bus
+
+    _clear_role_env(monkeypatch)
+    monkeypatch.delenv("HZM_FREEZE_DIR", raising=False)
+    monkeypatch.delenv("HZM_ALLOC_FILE", raising=False)
+    repo = _workspace(tmp_path)
+
+    stamps = iter(["2026-12-15T10:00:00Z", "2026-12-15T11:45:00Z", "2026-12-15T12:00:00Z"])
+    monkeypatch.setattr(sf, "utc_now_str", lambda: next(stamps))
+
+    c1, p1 = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    c2, p2 = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert c1 == 0 and c2 == 0
+    assert p1["generated_utc"] == "2026-12-15T10:00:00Z"
+    assert p2["generated_utc"] == "2026-12-15T11:45:00Z"
+    assert p1["packet_sha256"] == p2["packet_sha256"]
+
+    # Independently recompute canonical SHA-256 excluding generated_utc and packet_sha256.
+    core = {k: v for k, v in p1.items() if k not in ("generated_utc", "packet_sha256")}
+    expected = hashlib.sha256(
+        json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    assert p1["packet_sha256"] == expected
+
+    # Mutating underlying state (new unread message) changes packet_sha256 immediately.
+    seat_bus.send_message(
+        tmp_path,
+        repo_arg="sample",
+        from_seat="claude",
+        to_seats=["neon"],
+        subject="State delta",
+        body="Body",
+    )
+    c3, p3 = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert c3 == 0
+    assert p3["packet_sha256"] != p1["packet_sha256"]
+    assert len(p3["unread_messages"]) == 1
+    assert repo.is_dir()
+
+
+def test_pickup_packet_zero_alloc_mutation_and_platform_resolution(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    import alloc_watch
+    import hzm_paths
+
+    _clear_role_env(monkeypatch)
+    monkeypatch.delenv("HZM_ALLOC_FILE", raising=False)
+    _workspace(tmp_path)
+
+    # 1. When alloc_state.json does not exist yet, --packet creates ZERO files/dirs under .hzm/.
+    assert not (tmp_path / ".hzm").exists()
+    c_neon, p_neon = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    c_pip, p_pip = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "pip", "--packet"])
+    assert c_neon == 0 and p_neon["alloc_summary"] == "google=UNKNOWN"
+    assert c_pip == 0 and p_pip["alloc_summary"] == "local_oss=UNLIMITED"
+    assert not (tmp_path / ".hzm").exists()
+
+    # 2. After set_anchor (where last_receipt_scan_utc is None, which would mutate in get_status),
+    #    running --packet in JSON and text mode leaves alloc_state.json, directory listing, and LIVE_ALLOC.md untouched.
+    alloc_watch.set_anchor(tmp_path, platform="google", remaining_pct=82.5, note="steady")
+    alloc_watch.set_anchor(tmp_path, platform="anthropic", remaining_pct=41.0)
+    state_path = hzm_paths.alloc_state_path(tmp_path)
+    live_md = alloc_watch.live_alloc_doc_path(tmp_path)
+    before_bytes = state_path.read_bytes()
+    before_mtime = state_path.stat().st_mtime_ns
+    before_live_bytes = live_md.read_bytes()
+    before_hzm_entries = sorted(p.name for p in state_path.parent.iterdir())
+    assert json.loads(before_bytes)["last_receipt_scan_utc"] is None
+
+    # Versioned seat neon-2 resolves to google; claude-og resolves to anthropic.
+    c1, p1 = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon-2", "--packet"])
+    c2, p2 = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "claude-og", "--packet"])
+    assert c1 == 0 and p1["alloc_summary"] == "google=OK(~82.5%) [steady]"
+    assert c2 == 0 and p2["alloc_summary"] == "anthropic=OK(~41.0%)"
+    with redirect_stdout(io.StringIO()):
+        assert sf.main(["--root", str(tmp_path), "pickup", "--repo", "sample", "--seat", "neon", "--packet"]) == 0
+
+    assert state_path.read_bytes() == before_bytes
+    assert state_path.stat().st_mtime_ns == before_mtime
+    assert live_md.read_bytes() == before_live_bytes
+    assert sorted(p.name for p in state_path.parent.iterdir()) == before_hzm_entries
+
+    # 3. Expired reset window evaluates to OK(~100.0%) in memory while keeping alloc_state.json byte-identical.
+    past_utc = (datetime.now(UTC) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    alloc_watch.set_anchor(tmp_path, platform="google", remaining_pct=0.0, reset_utc=past_utc)
+    past_bytes = state_path.read_bytes()
+    past_mtime = state_path.stat().st_mtime_ns
+    c3, p3 = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert c3 == 0 and p3["alloc_summary"] == "google=OK(~100.0%) [steady]"
+    assert state_path.read_bytes() == past_bytes
+    assert state_path.stat().st_mtime_ns == past_mtime
+
+
+def test_pickup_packet_backwards_compat_public_firewall_and_error_isolation(tmp_path, monkeypatch):
+    _clear_role_env(monkeypatch)
+    monkeypatch.delenv("HZM_FREEZE_DIR", raising=False)
+    monkeypatch.delenv("HZM_ALLOC_FILE", raising=False)
+
+    pub = _workspace(tmp_path, visibility="public")
+    (tmp_path / "audit_lane").mkdir(exist_ok=True)
+
+    # Regular pickup and --brief pickup remain 100% backwards-compatible.
+    c_reg, reg = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon"])
+    assert c_reg == 0
+    assert reg["schema_version"] == sf.FLAG_SCHEMA
+    assert reg["action"] == "pickup"
+    assert "live_head" in reg and "commits_since_your_flag" in reg and "approx_tokens" in reg
+    assert "packet_sha256" not in reg and "eligible_reviews" not in reg
+
+    c_br, br = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--brief"])
+    assert c_br == 0
+    assert br["action"] == "pickup"
+    assert "packet_sha256" not in br
+
+    # Public repo --packet keeps zone_private placement and never writes inside public checkout.
+    c_pkt, pkt = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert c_pkt == 0
+    assert pkt["placement"] == "zone_private"
+    assert pkt["active_peers"] == []
+    assert pkt["overlapping_freezes"] == []
+    assert pkt["unread_messages"] == []
+    assert pkt["eligible_reviews"] == []
+    assert not (pub / ".hzm").exists()
+
+    # Corrupted campaign item & alloc_state.json isolate cleanly into errors without crashing pickup.
+    camp_dir = tmp_path / "audit_lane" / "seat_flags" / "sample" / "campaign"
+    camp_dir.mkdir(parents=True)
+    (camp_dir / "broken.json").write_text('{"id": "wrong"}', encoding="utf-8")
+    alloc_dir = tmp_path / ".hzm"
+    alloc_dir.mkdir(parents=True)
+    (alloc_dir / "alloc_state.json").write_text("{bad json", encoding="utf-8")
+
+    c_err, pkt_err = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert c_err == 0
+    assert pkt_err["eligible_reviews"] == []
+    assert pkt_err["alloc_summary"] is None
+    assert "campaign" in pkt_err["errors"]
+    assert "alloc" in pkt_err["errors"]
+    assert len(pkt_err["packet_sha256"]) == 64
+
+
+def test_pickup_packet_minimal_lease_fallback_singleton_and_case_insensitive_seat(tmp_path, monkeypatch):
+    import campaign as cp
+
+    _clear_role_env(monkeypatch)
+    monkeypatch.delenv("HZM_FREEZE_DIR", raising=False)
+    monkeypatch.delenv("HZM_MATRIX_COORDS", raising=False)
+    monkeypatch.delenv("HZM_ALLOC_FILE", raising=False)
+
+    _workspace(tmp_path)
+
+    def cp_run(*argv: str) -> None:
+        with redirect_stdout(io.StringIO()):
+            assert cp.main(["--root", str(tmp_path), "--json", *argv]) == 0
+
+    # Three cross-family review-needed items:
+    # 1. R35·T1 (must stay eligible despite mira's minimal SINGLETON:public_site lease and NEON's own lease)
+    cp_run(
+        "add", "--repo", "sample", "--seat", "mira-pinky", "--coord", "R35·T1", "--title", "Cell review",
+        "--status", "in-progress", "--owner", "mira-pinky", "--review", "--id", "rev-r35-t1",
+    )
+    cp_run("review", "rev-r35-t1", "--repo", "sample", "--seat", "mira-pinky")
+
+    # 2. R35·T2 (must be excluded by claude's overlapping minimal R35·T2 lease)
+    cp_run(
+        "add", "--repo", "sample", "--seat", "mira-pinky", "--coord", "R35·T2", "--title", "Frozen cell review",
+        "--status", "in-progress", "--owner", "mira-pinky", "--review", "--id", "rev-r35-t2",
+    )
+    cp_run("review", "rev-r35-t2", "--repo", "sample", "--seat", "mira-pinky")
+
+    # 3. SINGLETON:public_site (must be excluded by mira's matching minimal SINGLETON:public_site lease)
+    cp_run(
+        "add", "--repo", "sample", "--seat", "claude", "--coord", "SINGLETON:public_site", "--title", "Site release",
+        "--status", "in-progress", "--owner", "claude", "--review", "--id", "rev-singleton",
+    )
+    cp_run("review", "rev-singleton", "--repo", "sample", "--seat", "claude")
+
+    # Plant minimal leases omitting resolved_files (forces campaign.freeze_conflicts fallback path).
+    leases = tmp_path / "audit_lane" / "matrix_freezes" / "leases"
+    leases.mkdir(parents=True)
+    for fname, seat_name, scopes in [
+        ("singleton.json", "mira", ["SINGLETON:public_site"]),
+        ("cell_other.json", "claude", ["R35·T2"]),
+        ("cell_self_upper.json", "NEON", ["R35·T1"]),
+    ]:
+        (leases / fname).write_text(
+            json.dumps(
+                {
+                    "schema_version": "harmonizer.matrix_freeze.v1",
+                    "seat": seat_name,
+                    "scopes": scopes,
+                    "created_utc": "2020-01-01T00:00:00Z",
+                    "expires_utc": "2099-01-01T00:00:00Z",
+                    "note": "minimal lease without resolved_files",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    code, pkt = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert code == 0
+    assert [r["id"] for r in pkt["eligible_reviews"]] == ["rev-r35-t1"]
+
+

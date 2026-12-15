@@ -23,6 +23,8 @@ from pathlib import Path
 
 FLAG_SCHEMA = "harmonizer.seat_flag.v1"
 DELTA_SCHEMA = "harmonizer.project_delta.v1"
+PACKET_SCHEMA = "harmonizer.boot_packet.v1"
+PACKET_VOLATILE_KEYS = frozenset({"generated_utc", "packet_sha256"})
 
 COMMIT_RE = re.compile(r"[a-fA-F0-9]{4,64}")
 SEAT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -887,6 +889,346 @@ def _sync_flag_alloc(root: Path, args: argparse.Namespace, seat_name: str, recor
         return None
 
 
+def canonical_packet_sha256(payload: dict) -> str:
+    """Deterministic SHA-256 hex digest of canonical packet JSON excluding volatile fields."""
+    core = {k: v for k, v in payload.items() if k not in PACKET_VOLATILE_KEYS}
+    encoded = json.dumps(
+        core, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _resolve_seat_platform(root: Path, seat: str, alloc_watch_mod) -> str:
+    """Resolve a seat name (including versioned threads) to its alloc_watch platform."""
+    aliases = getattr(alloc_watch_mod, "PLATFORM_ALIASES", {})
+    low = seat.strip().lower()
+    base = base_seat(low)
+    if low in aliases:
+        return aliases[low]
+    if base in aliases:
+        return aliases[base]
+    fam = seat_family(root, low)
+    if fam != "unknown":
+        return alloc_watch_mod.normalize_platform(fam)
+    return alloc_watch_mod.normalize_platform(base)
+
+
+def _packet_alloc_summary(root: Path, seat: str, *, now: datetime) -> tuple[str | None, str | None]:
+    """Read-only 1-line calibrated alloc status for this seat's platform (zero disk mutation)."""
+    try:
+        import alloc_watch
+        import hzm_paths
+    except ImportError:
+        return None, None
+    try:
+        plat = _resolve_seat_platform(root, seat, alloc_watch)
+        state_path = hzm_paths.alloc_state_path(root)
+        if state_path.is_symlink():
+            raise ValueError(f"Refusing symlink alloc state: {state_path.name}")
+        if state_path.is_file():
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("schema_version") != alloc_watch.ALLOC_SCHEMA:
+                raise ValueError(f"Malformed alloc_watch state: {state_path.name}")
+            raw_thresh = data.get("thresholds")
+            thresholds = raw_thresh if isinstance(raw_thresh, dict) else {}
+            raw_platforms = data.get("platforms")
+            raw_entry = raw_platforms.get(plat) if isinstance(raw_platforms, dict) else None
+            entry = (
+                alloc_watch._normalize_entry(plat, dict(raw_entry))
+                if isinstance(raw_entry, dict)
+                else alloc_watch._default_platform_entry(plat)
+            )
+        else:
+            thresholds = {}
+            entry = alloc_watch._default_platform_entry(plat)
+
+        # Evaluate expired reset windows in memory only; never mutate alloc_state.json on disk.
+        if not entry.get("unlimited"):
+            reset_dt = alloc_watch._parse_utc(entry.get("reset_utc"))
+            if reset_dt is not None and now >= reset_dt:
+                entry["anchor_pct"] = 100.0
+                entry["anchor_source"] = "auto_reset"
+                entry["reset_utc"] = None
+                entry["runs_since_anchor"] = 0
+                entry["throttled"] = False
+                entry["throttled_utc"] = None
+                entry["throttle_detail"] = None
+
+        info = alloc_watch.evaluate_platform(entry, thresholds, now)
+        status = info["status"]
+        note = " ".join(str(info.get("note") or "").split())
+        if len(note) > 80:
+            note = note[:77].rstrip() + "..."
+        note_tag = f" [{note}]" if note else ""
+
+        if status == "UNLIMITED":
+            return f"{plat}=UNLIMITED{note_tag}", None
+
+        est = info.get("est_remaining_pct")
+        if est is not None:
+            details = [f"~{est:.1f}%"]
+            reset_dt = alloc_watch._parse_utc(info.get("reset_utc"))
+            if reset_dt is not None:
+                details.append(f"rst={reset_dt.strftime('%H:%MZ')}")
+            if info.get("pending_count"):
+                details.append(f"active={info['pending_count']}")
+            return f"{plat}={status}({','.join(details)}){note_tag}", None
+
+        return f"{plat}={status}{note_tag}", None
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+        return None, str(exc)
+
+
+def _packet_unread_messages(
+    root: Path,
+    repo_id: str,
+    repo: Path,
+    vis: str,
+    seat: str,
+    *,
+    brief: bool,
+) -> tuple[list[dict], int, str | None]:
+    """Return compact unread seat_bus headers for this seat without message bodies."""
+    summary = _inbox_summary(root, repo_id, repo, vis, seat, brief)
+    if not summary:
+        return [], 0, None
+    if summary.get("error"):
+        return [], 0, str(summary["error"])
+    items = [
+        {
+            "id": str(item.get("id") or ""),
+            "from": str(item.get("from_seat") or ""),
+            "channel": str(item.get("channel") or ""),
+            "kind": str(item.get("kind") or ""),
+            "priority": str(item.get("priority") or ""),
+            "subject": str(item.get("subject") or ""),
+        }
+        for item in (summary.get("items") or [])
+    ]
+    omitted = int(summary.get("omitted") or 0)
+    return items, omitted, None
+
+
+def _fallback_scope_conflict(a_raw: str, b_raw: str) -> bool:
+    """True freeze-conflict overlap matching matrix_freeze.scopes_overlap (no SINGLETON wildcard)."""
+    try:
+        import matrix_freeze as mf
+
+        return mf.scopes_overlap(mf.parse_scope(a_raw), mf.parse_scope(b_raw))
+    except (ImportError, ValueError, TypeError):
+        pass
+    a, b = _norm_coord(a_raw), _norm_coord(b_raw)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if any(x.startswith(("SINGLETON:", "NEW:", "FILE:")) for x in (a, b)):
+        return False
+    m_a = re.fullmatch(r"(?:R(\d+))?(?:·?T(\d+))?", a)
+    m_b = re.fullmatch(r"(?:R(\d+))?(?:·?T(\d+))?", b)
+    if not (m_a and m_b):
+        return False
+    ra, ta = m_a.group(1), m_a.group(2)
+    rb, tb = m_b.group(1), m_b.group(2)
+    if ra and rb and ra != rb:
+        return False
+    if ta and tb and ta != tb:
+        return False
+    return bool((ra or ta) and (rb or tb))
+
+
+def _packet_eligible_reviews(
+    root: Path,
+    repo_id: str,
+    repo: Path,
+    vis: str,
+    state: Path,
+    placement: str,
+    seat: str,
+    *,
+    now: datetime,
+    all_freezes: list[dict],
+    filter_coords: list[str],
+    limit: int,
+) -> tuple[list[dict], int, str | None]:
+    """Return unclaimed cross-family review-needed campaign items eligible for this seat."""
+    if not (state / "campaign").is_dir():
+        return [], 0, None
+    try:
+        import campaign
+    except ImportError:
+        return [], 0, None
+    try:
+        ctx = campaign.context_for(root, repo_id, repo, vis, state, placement)
+        items = campaign.load_items(ctx)
+        seat_low = seat.lower()
+        eligible: list[dict] = []
+        for item in sorted(items.values(), key=campaign._sort_key):
+            if item["status"] != "review-needed" or item.get("reviewer"):
+                continue
+            if campaign._excluded(item, seat, root):
+                continue
+            owner = item.get("owner") or ""
+            if owner and independence_issue(root, owner, seat):
+                continue
+            if filter_coords and not any(
+                _coord_overlaps(sc, filter_coords) for sc in item["scopes"]
+            ):
+                continue
+            try:
+                frozen = bool(campaign.freeze_conflicts(ctx.root, seat, item["scopes"], now))
+            except (OSError, ValueError, TypeError, KeyError):
+                frozen = any(
+                    str(fr.get("seat") or "").lower() != seat_low
+                    and any(
+                        _fallback_scope_conflict(sc, item_sc)
+                        for sc in (fr.get("scopes") or [])
+                        for item_sc in item["scopes"]
+                    )
+                    for fr in all_freezes
+                )
+            if frozen:
+                continue
+            entry: dict[str, object] = {
+                "id": item["id"],
+                "scopes": list(item["scopes"]),
+                "owner": item.get("owner"),
+                "title": item["title"],
+            }
+            if item.get("next_step"):
+                entry["next_step"] = item["next_step"]
+            eligible.append(entry)
+        capped = eligible[:limit] if limit > 0 else []
+        omitted = max(0, len(eligible) - len(capped))
+        return capped, omitted, None
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return [], 0, str(exc)
+
+
+def _build_pickup_packet(
+    *,
+    root: Path,
+    seat: str,
+    repo_id: str,
+    repo: Path,
+    vis: str,
+    state: Path,
+    placement: str,
+    live: str | None,
+    branch: str | None,
+    relation: str,
+    commits: list[str],
+    commit_limit: int,
+    delta_sha: str | None,
+    delta_state: str,
+    flags: dict[str, dict],
+    all_freezes: list[dict],
+    freezes: list[dict],
+    filter_coords: list[str],
+    relevance: dict[str, list[str]],
+    brief: bool,
+    now: datetime,
+) -> dict:
+    """Assemble one deterministic, coarsest-exact single-call boot packet for (seat, repo)."""
+    active_peers: list[dict] = []
+    for peer_seat in sorted(flags):
+        flag = flags[peer_seat]
+        if flag.get("phase") not in {"active", "blocked"}:
+            continue
+        if filter_coords and not (
+            any(_coord_overlaps(sc, filter_coords) for sc in (flag.get("touched_coords") or []))
+            or relevance.get(peer_seat)
+        ):
+            continue
+        peer_entry: dict[str, object] = {
+            "seat": peer_seat,
+            "phase": flag.get("phase"),
+            "task": flag.get("task") or flag.get("last_action") or flag.get("knows_up_to") or "",
+            "repo_head": flag.get("repo_head"),
+            "updated_utc": flag.get("updated_utc"),
+            "touched_coords": list(flag.get("touched_coords") or []),
+            "open_threads": list(flag.get("open_threads") or []),
+        }
+        if flag.get("mode"):
+            peer_entry["mode"] = flag["mode"]
+        if flag.get("role"):
+            peer_entry["role"] = flag["role"]
+        active_peers.append(peer_entry)
+
+    overlapping_freezes = sorted(
+        freezes,
+        key=lambda fr: (
+            str(fr.get("seat") or ""),
+            tuple(fr.get("scopes") or ()),
+            str(fr.get("expires_utc") or ""),
+            str(fr.get("note") or ""),
+        ),
+    )
+
+    errors: dict[str, str] = {}
+    unread_messages, unread_omitted, inbox_err = _packet_unread_messages(
+        root, repo_id, repo, vis, seat, brief=brief
+    )
+    if inbox_err:
+        errors["inbox"] = inbox_err
+
+    review_limit = 5 if brief else 10
+    eligible_reviews, reviews_omitted, review_err = _packet_eligible_reviews(
+        root,
+        repo_id,
+        repo,
+        vis,
+        state,
+        placement,
+        seat,
+        now=now,
+        all_freezes=all_freezes,
+        filter_coords=filter_coords,
+        limit=review_limit,
+    )
+    if review_err:
+        errors["campaign"] = review_err
+
+    alloc_summary, alloc_err = _packet_alloc_summary(root, seat, now=now)
+    if alloc_err:
+        errors["alloc"] = alloc_err
+
+    core: dict[str, object] = {
+        "schema_version": PACKET_SCHEMA,
+        "status": "PASS",
+        "action": "pickup_packet",
+        "seat": seat,
+        "repo_id": repo_id,
+        "visibility": vis,
+        "placement": placement,
+        "repo_head": live,
+        "branch": branch,
+        "history": relation,
+        "commits_since_last_flag": commits,
+        "commit_limit": commit_limit,
+        "delta_sha256": delta_sha,
+        "delta_state": delta_state,
+        "filter_coords": filter_coords,
+        "active_peers": active_peers,
+        "overlapping_freezes": overlapping_freezes,
+        "unread_messages": unread_messages,
+        "eligible_reviews": eligible_reviews,
+        "alloc_summary": alloc_summary,
+    }
+    if unread_omitted:
+        core["unread_omitted"] = unread_omitted
+    if reviews_omitted:
+        core["eligible_reviews_omitted"] = reviews_omitted
+    if errors:
+        core["errors"] = errors
+
+    return {
+        **core,
+        "generated_utc": utc_now_str(),
+        "packet_sha256": canonical_packet_sha256(core),
+    }
+
+
 def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
     seat = _seat(args.seat)
     repo_id, repo, vis = resolve_repo(root, args.repo)
@@ -898,9 +1240,10 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
     live, branch = git_head_info(repo)
     mine = flags.pop(seat, None)
     previous = (mine or {}).get("repo_head")
+    packet_mode = bool(getattr(args, "packet", False))
     commit_limit = getattr(args, "commit_limit", None)
     if commit_limit is None:
-        commit_limit = 5 if args.brief else 20
+        commit_limit = 5 if (args.brief or packet_mode) else 20
     commit_limit = max(0, int(commit_limit))
     relation, commits = history(repo, previous, live, limit=commit_limit) if commit_limit else (history(repo, previous, live, limit=1)[0], [])
 
@@ -944,6 +1287,31 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
 
     task = (getattr(args, "task", None) or "").strip()
     relevance = {k: _next_relevance(v, task, filter_coords) for k, v in flags.items()}
+    if packet_mode:
+        packet = _build_pickup_packet(
+            root=root,
+            seat=seat,
+            repo_id=repo_id,
+            repo=repo,
+            vis=vis,
+            state=state,
+            placement=placement,
+            live=live,
+            branch=branch,
+            relation=relation,
+            commits=commits,
+            commit_limit=commit_limit,
+            delta_sha=delta_sha,
+            delta_state=delta_state,
+            flags=flags,
+            all_freezes=all_freezes,
+            freezes=freezes,
+            filter_coords=filter_coords,
+            relevance=relevance,
+            brief=bool(args.brief),
+            now=now,
+        )
+        return _emit(packet, args.json, 0)
     others = flags
     if filter_coords:
         others = {
@@ -1153,6 +1521,90 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
             print(f"[ROLE CHECK] {w}")
         for aw in payload.get("alloc_warnings") or []:
             print(f"[ALLOC WARN] {aw}")
+        return code
+    if action == "pickup_packet":
+        head = payload.get("repo_head") or "-"
+        branch = payload.get("branch") or "-"
+        print(
+            f"=== BOOT PACKET: seat={payload['seat']} | repo={payload['repo_id']} "
+            f"| {branch}@{head} ({payload['placement']}) ==="
+        )
+        dstate = payload.get("delta_state") or "missing"
+        dsha = f" @ {payload['delta_sha256']}" if payload.get("delta_sha256") else ""
+        alloc_s = payload.get("alloc_summary") or "unavailable"
+        scope_s = (
+            f" | Scope: {','.join(payload['filter_coords'])}"
+            if payload.get("filter_coords")
+            else ""
+        )
+        print(
+            f"History: {payload['history']} | Delta: {dstate}{dsha} | Alloc: {alloc_s}{scope_s}"
+        )
+        commits = payload.get("commits_since_last_flag") or []
+        peers = payload.get("active_peers") or []
+        freezes = payload.get("overlapping_freezes") or []
+        unread = payload.get("unread_messages") or []
+        reviews = payload.get("eligible_reviews") or []
+        print(
+            f"Counts: commits={len(commits)} peers={len(peers)} freezes={len(freezes)} "
+            f"unread={len(unread)} reviews={len(reviews)}"
+        )
+        if commits:
+            trunc = (
+                " (truncated; pass --commit-limit N for more)"
+                if payload["history"] == "truncated"
+                else ""
+            )
+            print(f"Commits since last flag ({len(commits)}){trunc}:")
+            for c in commits:
+                print(f"  + {c}")
+        if peers:
+            print(f"Active peers ({len(peers)}):")
+            for peer in peers:
+                tag = f" · {role_tag(peer)}" if role_tag(peer) else ""
+                coords = (
+                    f" [coords: {', '.join(peer['touched_coords'])}]"
+                    if peer.get("touched_coords")
+                    else ""
+                )
+                opens = (
+                    f" [open: {'; '.join(peer['open_threads'])}]"
+                    if peer.get("open_threads")
+                    else ""
+                )
+                print(
+                    f"  - {peer['seat']} [{peer.get('phase')}{tag}]"
+                    f" ({peer.get('repo_head') or '-'}): {peer.get('task') or '-'}{coords}{opens}"
+                )
+        if freezes:
+            print(f"Overlapping freezes ({len(freezes)}):")
+            for fr in freezes:
+                print(f"  * {fr['seat']}: {', '.join(fr['scopes'])} (until {fr['expires_utc']})")
+        if unread:
+            more = f" (+{payload['unread_omitted']} more)" if payload.get("unread_omitted") else ""
+            print(f"Unread messages ({len(unread)}){more}:")
+            for msg in unread:
+                kind_prio = (
+                    f"{msg['kind']}/{msg['priority']}" if msg.get("kind") else msg["priority"]
+                )
+                print(
+                    f"  * {msg['id']} [{msg['channel']} · {kind_prio}] "
+                    f"{msg['from']}: {msg['subject']}"
+                )
+        if reviews:
+            more = (
+                f" (+{payload['eligible_reviews_omitted']} more)"
+                if payload.get("eligible_reviews_omitted")
+                else ""
+            )
+            print(f"Eligible reviews ({len(reviews)}){more}:")
+            for rev in reviews:
+                owner = f" (owner: {rev['owner']})" if rev.get("owner") else ""
+                nxt = f" — {rev['next_step']}" if rev.get("next_step") else ""
+                print(f"  * {rev['id']} [{' '.join(rev['scopes'])}]{owner}: {rev['title']}{nxt}")
+        for src, err in sorted((payload.get("errors") or {}).items()):
+            print(f"[SUBTOOL WARN] {src}: {err}")
+        print(f"Packet SHA-256: {payload['packet_sha256']}")
         return code
     if action == "pickup":
         print(
@@ -1393,6 +1845,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--commit-limit",
         type=int,
         help="Max commits to show since last flag (default: 5 with --brief, 20 otherwise)",
+    )
+    pk.add_argument(
+        "--packet",
+        action="store_true",
+        help=(
+            "Coarsest-exact single-call boot packet: repo head/branch, capped commits, "
+            "active/blocked peers, active freezes, compact unread messages, eligible cross-family "
+            "reviews, read-only alloc status, and deterministic packet_sha256"
+        ),
     )
     pk.add_argument(
         "--full-delta",

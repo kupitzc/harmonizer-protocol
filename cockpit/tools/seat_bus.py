@@ -11,10 +11,10 @@ Design goals:
   in the exact same channel threads as local CLI agents.
 
 Usage:
-  python -B tools/seat_bus.py send --from neon --to mira --repo my-app --subject "..." --body "..."
-  python -B tools/seat_bus.py inbox --seat mira --repo my-app [--unread] [--brief] [--json]
+  python -B tools/seat_bus.py send --from neon --to mira --repo my-app --subject "..." --body "..." [--pin-head <sha>] [--pin-artifact-sha <sha>]
+  python -B tools/seat_bus.py inbox --seat mira --repo my-app [--unread] [--include-superseded] [--brief] [--json]
   python -B tools/seat_bus.py read --id <msg_id> --repo my-app [--thread] [--json]
-  python -B tools/seat_bus.py ack --seat mira --channel dm--mira--neon --repo my-app [--up-to <msg_id>]
+  python -B tools/seat_bus.py ack --seat mira --repo my-app (--channel dm--mira--neon [--up-to <msg_id>] | --all) [--before <ISO_UTC>]
   python -B tools/seat_bus.py channels --repo my-app [--seat mira] [--json]
   python -B tools/seat_bus.py export-packet --id <msg_id> --repo my-app
   python -B tools/seat_bus.py import-packet --repo my-app [--file reply.txt] [--json]
@@ -75,10 +75,91 @@ VALID_PRIORITIES = ("low", "normal", "high", "urgent")
 PACKET_BEGIN = "--- BEGIN HZM PACKET ---"
 PACKET_END = "--- END HZM PACKET ---"
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+SHA_HEX_RE = re.compile(r"\A[0-9a-f]{7,64}\Z")
+TIMEOUT_ESCALATION_RE = re.compile(r"\[TIMEOUT\b", re.IGNORECASE)
+MSG_FILENAME_TS_RE = re.compile(r"^msg_(\d{8}T\d{6}_\d{6}Z)_")
+RESOLVING_KINDS = frozenset({"reply", "audit_verdict"})
 
 
 def _body_sha256(body: str) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _clean_sha(value: str, label: str = "SHA") -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"Invalid {label}: expected hexadecimal string")
+    cleaned = value.strip().lower()
+    if not SHA_HEX_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid {label} {value!r}: expected 7-64 hexadecimal characters")
+    return cleaned
+
+
+def _format_anchors(anchors: dict[str, Any], *, sep: str = "=", joiner: str = ", ") -> str:
+    order = ("head", "artifact_sha256")
+    ordered_keys = [k for k in order if k in anchors] + sorted(k for k in anchors if k not in order)
+    return joiner.join(f"{k}{sep}{anchors[k]}" for k in ordered_keys)
+
+
+def _parse_iso_utc(value: str, label: str = "ISO UTC timestamp") -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Invalid {label}: {value!r}")
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid {label}: {value!r}") from exc
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _msg_sort_key(msg: dict[str, Any]) -> tuple[datetime, str]:
+    try:
+        return (_parse_iso_utc(msg["created_utc"]), msg["id"])
+    except ValueError:
+        return (datetime.min.replace(tzinfo=UTC), f"{msg['created_utc']}\x00{msg['id']}")
+
+
+def _is_timeout_escalation(msg: dict[str, Any]) -> bool:
+    if msg.get("kind") != "escalation":
+        return False
+    return bool(
+        TIMEOUT_ESCALATION_RE.search(str(msg.get("subject") or ""))
+        or TIMEOUT_ESCALATION_RE.search(str(msg.get("body") or ""))
+    )
+
+
+def _superseded_timeout_ids(messages: list[dict[str, Any]]) -> set[str]:
+    """Return IDs of [TIMEOUT] escalations superseded by a later reply or audit_verdict."""
+    latest_by_reply_to: dict[str, tuple[datetime, str]] = {}
+    latest_by_sender_and_reply_to: dict[tuple[str, str], tuple[datetime, str]] = {}
+    for msg in messages:
+        reply_to = msg.get("reply_to")
+        if not reply_to or msg.get("kind") not in RESOLVING_KINDS:
+            continue
+        key = _msg_sort_key(msg)
+        prev = latest_by_reply_to.get(reply_to)
+        if prev is None or key > prev:
+            latest_by_reply_to[reply_to] = key
+        sender_key = (msg["from_seat"], reply_to)
+        prev_sender = latest_by_sender_and_reply_to.get(sender_key)
+        if prev_sender is None or key > prev_sender:
+            latest_by_sender_and_reply_to[sender_key] = key
+
+    superseded: set[str] = set()
+    for msg in messages:
+        if not _is_timeout_escalation(msg):
+            continue
+        reply_to = msg.get("reply_to")
+        msg_key = _msg_sort_key(msg)
+        if reply_to:
+            latest = latest_by_reply_to.get(reply_to)
+            if latest is not None and latest > msg_key:
+                superseded.add(msg["id"])
+                continue
+        direct_follow_up = latest_by_sender_and_reply_to.get((msg["from_seat"], msg["id"]))
+        if direct_follow_up is not None and direct_follow_up > msg_key:
+            superseded.add(msg["id"])
+    return superseded
 
 
 def _resolve_channel_name(
@@ -108,6 +189,13 @@ def _validate_message(data: dict[str, Any], path: Path) -> dict[str, Any]:
     expected_sha = _body_sha256(data["body"])
     if data.get("body_sha256") and data["body_sha256"] != expected_sha:
         raise ValueError(f"Body SHA-256 mismatch in {path.name}")
+    if "anchors" in data and data["anchors"] is not None:
+        anchors = data["anchors"]
+        if not isinstance(anchors, dict):
+            raise TypeError(f"Invalid anchors in {path.name}")
+        for anchor_key in ("head", "artifact_sha256"):
+            if anchor_key in anchors and anchors[anchor_key] is not None:
+                _clean_sha(anchors[anchor_key], f"anchors.{anchor_key}")
     return data
 
 
@@ -121,7 +209,7 @@ def _read_channel_messages(ch_dir: Path) -> list[dict[str, Any]]:
             raise ValueError(f"Refusing symlinked message file: {path.name}")
         data = json.loads(path.read_text(encoding="utf-8"))
         messages.append(_validate_message(data, path))
-    messages.sort(key=lambda m: (m["created_utc"], m["id"]))
+    messages.sort(key=_msg_sort_key)
     return messages
 
 
@@ -165,6 +253,14 @@ def _is_unread(msg: dict[str, Any], ack: dict[str, Any] | None) -> bool:
     last_id = str(ack.get("last_read_id") or "")
     if not last_utc and not last_id:
         return True
+    if last_utc:
+        try:
+            return (_parse_iso_utc(msg["created_utc"]), msg["id"]) > (
+                _parse_iso_utc(last_utc),
+                last_id,
+            )
+        except ValueError:
+            pass
     return (msg["created_utc"], msg["id"]) > (last_utc, last_id)
 
 
@@ -209,6 +305,8 @@ def send_message(
     depth: int = 0,
     coords: list[str] | None = None,
     refs: list[str] | None = None,
+    pin_head: str | None = None,
+    pin_artifact_sha: str | None = None,
     requires_human_clearance: bool = False,
     allow_local_paths: bool = False,
 ) -> dict[str, Any]:
@@ -219,9 +317,17 @@ def send_message(
     if kind not in VALID_KINDS:
         raise ValueError(f"Invalid kind {kind!r}; expected one of {', '.join(VALID_KINDS)}")
     if priority not in VALID_PRIORITIES:
-        raise ValueError(f"Invalid priority {priority!r}; expected one of {', '.join(VALID_PRIORITIES)}")
+        raise ValueError(
+            f"Invalid priority {priority!r}; expected one of {', '.join(VALID_PRIORITIES)}"
+        )
     if not subject.strip():
         raise ValueError("Message subject must be non-empty")
+
+    anchors: dict[str, str] = {}
+    if pin_head is not None:
+        anchors["head"] = _clean_sha(pin_head, "--pin-head")
+    if pin_artifact_sha is not None:
+        anchors["artifact_sha256"] = _clean_sha(pin_artifact_sha, "--pin-artifact-sha")
 
     coords_list = [c.strip() for c in (coords or []) if c.strip()]
     refs_list = [r.strip() for r in (refs or []) if r.strip()]
@@ -253,12 +359,18 @@ def send_message(
     ch_dir.mkdir(parents=True, exist_ok=True)
 
     now_dt = datetime.now(UTC)
-    if parent_utc:
-        p_dt = datetime.fromisoformat(parent_utc)
-        if p_dt.tzinfo is None:
-            p_dt = p_dt.replace(tzinfo=UTC)
-        if now_dt <= p_dt:
-            now_dt = p_dt + timedelta(microseconds=1)
+    latest_dt: datetime | None = _parse_iso_utc(parent_utc) if parent_utc else None
+    for existing in ch_dir.glob("msg_*.json"):
+        m_ts = MSG_FILENAME_TS_RE.match(existing.name)
+        if m_ts:
+            try:
+                cand_dt = datetime.strptime(m_ts.group(1), "%Y%m%dT%H%M%S_%fZ").replace(tzinfo=UTC)
+            except ValueError:
+                continue
+            if latest_dt is None or cand_dt > latest_dt:
+                latest_dt = cand_dt
+    if latest_dt is not None and now_dt <= latest_dt:
+        now_dt = latest_dt + timedelta(microseconds=1)
     now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     now_compact = now_dt.strftime("%Y%m%dT%H%M%S_%fZ")
     short_id = uuid.uuid4().hex[:8]
@@ -286,6 +398,8 @@ def send_message(
         "refs": refs_list,
         "requires_human_clearance": bool(requires_human_clearance),
     }
+    if anchors:
+        payload["anchors"] = anchors
     msg_path = ch_dir / f"msg_{now_compact}_{sender}_{short_id}.json"
     create_exclusive_json(msg_path, payload)
     return {
@@ -308,6 +422,7 @@ def list_inbox(
     limit: int = 20,
     include_self: bool = False,
     include_global: bool = False,
+    include_superseded: bool = False,
 ) -> dict[str, Any]:
     target = clean_seat(seat)
     repo_id, repo_path, vis = resolve_repo(root, repo_arg)
@@ -320,6 +435,7 @@ def list_inbox(
 
     matched: list[dict[str, Any]] = []
     unread_total = 0
+    superseded_count = 0
     for sc_repo, sc_root, _ in scopes:
         if not sc_root.is_dir():
             continue
@@ -332,17 +448,44 @@ def list_inbox(
             if not ch_dir.is_dir():
                 continue
             ack = _read_ack(ch_dir, target)
-            for msg in _read_channel_messages(ch_dir):
+            ch_msgs = _read_channel_messages(ch_dir)
+            superseded_ids = _superseded_timeout_ids(ch_msgs)
+            for msg in ch_msgs:
                 if not _is_addressed_to(msg, target, include_self=include_self):
                     continue
                 unread = _is_unread(msg, ack)
-                if unread:
+                superseded = msg["id"] in superseded_ids
+                if unread_only:
+                    if not unread:
+                        continue
+                    if superseded:
+                        superseded_count += 1
+                        if not include_superseded:
+                            continue
                     unread_total += 1
-                if unread_only and not unread:
-                    continue
-                matched.append({**msg, "unread": unread, "_scope_repo": sc_repo})
+                    matched.append(
+                        {
+                            **msg,
+                            "unread": unread,
+                            "superseded": superseded,
+                            "_scope_repo": sc_repo,
+                        }
+                    )
+                else:
+                    if superseded:
+                        superseded_count += 1
+                    if unread and (include_superseded or not superseded):
+                        unread_total += 1
+                    matched.append(
+                        {
+                            **msg,
+                            "unread": unread,
+                            "superseded": superseded,
+                            "_scope_repo": sc_repo,
+                        }
+                    )
 
-    matched.sort(key=lambda m: (m["created_utc"], m["id"]))
+    matched.sort(key=_msg_sort_key)
     total_matched = len(matched)
     sliced = matched[-limit:] if limit > 0 else matched
     for m in sliced:
@@ -355,7 +498,9 @@ def list_inbox(
         "repo_id": repo_id,
         "placement": placement,
         "unread_only": unread_only,
+        "include_superseded": include_superseded,
         "unread_total": unread_total,
+        "superseded_count": superseded_count,
         "matched_total": total_matched,
         "messages": sliced,
     }
@@ -384,9 +529,10 @@ def pickup_unread_summary(
         include_global=False,
     )
     if res["unread_total"] == 0:
-        return {"unread_total": 0, "items": []}
-    items = [
-        {
+        return {"unread_total": 0, "superseded_count": res["superseded_count"], "items": []}
+    items: list[dict[str, Any]] = []
+    for m in res["messages"]:
+        item: dict[str, Any] = {
             "id": m["id"],
             "channel": m["channel"],
             "from_seat": m["from_seat"],
@@ -396,10 +542,12 @@ def pickup_unread_summary(
             "created_utc": m["created_utc"],
             "coords": m.get("coords") or [],
         }
-        for m in res["messages"]
-    ]
+        if m.get("anchors"):
+            item["anchors"] = m["anchors"]
+        items.append(item)
     return {
         "unread_total": res["unread_total"],
+        "superseded_count": res["superseded_count"],
         "shown": len(items),
         "omitted": max(0, res["unread_total"] - len(items)),
         "items": items,
@@ -443,55 +591,172 @@ def read_message_or_thread(
     }
 
 
+def _advance_ack_cursor(
+    ch_dir: Path,
+    *,
+    repo_id: str,
+    seat: str,
+    marker: dict[str, Any],
+) -> tuple[Path, dict[str, Any], bool]:
+    cursor = {
+        "schema_version": ACK_SCHEMA,
+        "seat": seat,
+        "repo_id": repo_id,
+        "channel": ch_dir.name,
+        "last_read_id": marker["id"],
+        "last_read_utc": marker["created_utc"],
+        "updated_utc": utc_now_str(),
+    }
+    p = _ack_path(ch_dir, seat)
+    updated = False
+    with file_lock(p.with_suffix(".lock")):
+        previous = _read_ack(ch_dir, seat)
+        if previous and not _is_unread(marker, previous):
+            cursor = previous
+        else:
+            atomic_write_json(p, cursor)
+            updated = True
+    return p, cursor, updated
+
+
+def ack_all_channels(
+    root: Path,
+    *,
+    repo_arg: str | None,
+    seat: str,
+    before_utc: str | None = None,
+) -> dict[str, Any]:
+    target = clean_seat(seat)
+    before_dt = _parse_iso_utc(before_utc, "--before") if before_utc is not None else None
+    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    ch_root, placement = channels_root(root, repo_id, repo_path, vis)
+    ch_dirs = (
+        sorted(p for p in ch_root.iterdir() if p.is_dir() and not p.name.startswith("_"))
+        if ch_root.is_dir()
+        else []
+    )
+    results: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for ch_dir in ch_dirs:
+        msgs = _read_channel_messages(ch_dir)
+        if not msgs:
+            skipped.append({"channel": ch_dir.name, "reason": "no_messages"})
+            continue
+        eligible = (
+            [m for m in msgs if _parse_iso_utc(m["created_utc"]) <= before_dt]
+            if before_dt is not None
+            else msgs
+        )
+        if not eligible:
+            skipped.append({"channel": ch_dir.name, "reason": "no_messages_before_cutoff"})
+            continue
+        p, cursor, updated = _advance_ack_cursor(
+            ch_dir, repo_id=repo_id, seat=target, marker=eligible[-1]
+        )
+        results.append(
+            {
+                "channel": ch_dir.name,
+                "path": str(p),
+                "cursor": cursor,
+                "updated": updated,
+                "matched_count": len(eligible),
+            }
+        )
+    return {
+        "schema_version": ACK_SCHEMA,
+        "status": "PASS",
+        "action": "ack",
+        "all": True,
+        "seat": target,
+        "repo_id": repo_id,
+        "placement": placement,
+        "before_utc": before_utc,
+        "channels_total": len(ch_dirs),
+        "acked_count": len(results),
+        "updated_count": sum(1 for r in results if r["updated"]),
+        "skipped_count": len(skipped),
+        "cursors": [r["cursor"] for r in results],
+        "channels": results,
+        "skipped": skipped,
+    }
+
+
 def ack_channel(
     root: Path,
     *,
     repo_arg: str | None,
     seat: str,
-    channel: str,
+    channel: str | None = None,
     up_to_id: str | None = None,
+    before_utc: str | None = None,
+    all_channels: bool = False,
 ) -> dict[str, Any]:
+    if all_channels and channel:
+        raise ValueError("Specify either --channel or --all, not both")
+    if not all_channels and not channel:
+        raise ValueError("Specify --channel or --all")
+    if all_channels and up_to_id:
+        raise ValueError("Cannot combine --up-to with --all")
+    if up_to_id and before_utc is not None:
+        raise ValueError("Cannot combine --up-to with --before")
+    if all_channels:
+        return ack_all_channels(root, repo_arg=repo_arg, seat=seat, before_utc=before_utc)
+
+    assert channel is not None
     target = clean_seat(seat)
     ch_name = clean_channel(channel)
+    before_dt = _parse_iso_utc(before_utc, "--before") if before_utc is not None else None
     repo_id, repo_path, vis = resolve_repo(root, repo_arg)
     ch_root, placement = channels_root(root, repo_id, repo_path, vis)
     ch_dir = ch_root / ch_name
     if not ch_dir.is_dir():
         raise ValueError(f"Channel {ch_name!r} does not exist under {repo_id}")
     msgs = _read_channel_messages(ch_dir)
-    if not msgs:
-        raise ValueError(f"Channel {ch_name!r} has no messages to acknowledge")
-    if up_to_id:
-        match = next((m for m in msgs if m["id"] == up_to_id), None)
-        if match is None:
-            raise ValueError(f"Message {up_to_id!r} not found in channel {ch_name!r}")
-        marker = match
+    if before_dt is not None:
+        eligible = [m for m in msgs if _parse_iso_utc(m["created_utc"]) <= before_dt]
+        if not eligible:
+            p = _ack_path(ch_dir, target)
+            previous = _read_ack(ch_dir, target)
+            return {
+                "schema_version": ACK_SCHEMA,
+                "status": "PASS",
+                "action": "ack",
+                "seat": target,
+                "channel": ch_name,
+                "placement": placement,
+                "path": str(p),
+                "cursor": previous,
+                "updated": False,
+                "before_utc": before_utc,
+                "matched_count": 0,
+            }
+        marker = eligible[-1]
+        matched_count = len(eligible)
     else:
-        marker = msgs[-1]
-    cursor = {
-        "schema_version": ACK_SCHEMA,
-        "seat": target,
-        "repo_id": repo_id,
-        "channel": ch_name,
-        "last_read_id": marker["id"],
-        "last_read_utc": marker["created_utc"],
-        "updated_utc": utc_now_str(),
-    }
-    p = _ack_path(ch_dir, target)
-    with file_lock(p.with_suffix(".lock")):
-        previous = _read_ack(ch_dir, target)
-        if previous and not _is_unread(marker, previous):
-            cursor = previous
+        if not msgs:
+            raise ValueError(f"Channel {ch_name!r} has no messages to acknowledge")
+        if up_to_id:
+            match = next((m for m in msgs if m["id"] == up_to_id), None)
+            if match is None:
+                raise ValueError(f"Message {up_to_id!r} not found in channel {ch_name!r}")
+            marker = match
         else:
-            atomic_write_json(p, cursor)
-    return {
+            marker = msgs[-1]
+        matched_count = len(msgs)
+    p, cursor, updated = _advance_ack_cursor(ch_dir, repo_id=repo_id, seat=target, marker=marker)
+    out: dict[str, Any] = {
         "schema_version": ACK_SCHEMA,
         "status": "PASS",
         "action": "ack",
         "placement": placement,
         "path": str(p),
         "cursor": cursor,
+        "updated": updated,
     }
+    if before_utc is not None:
+        out["before_utc"] = before_utc
+        out["matched_count"] = matched_count
+    return out
 
 
 def list_channels(root: Path, *, repo_arg: str | None, seat: str | None = None) -> dict[str, Any]:
@@ -500,13 +765,22 @@ def list_channels(root: Path, *, repo_arg: str | None, seat: str | None = None) 
     target = clean_seat(seat) if seat else None
     rows: list[dict[str, Any]] = []
     if ch_root.is_dir():
-        for ch_dir in sorted(p for p in ch_root.iterdir() if p.is_dir() and not p.name.startswith("_")):
+        for ch_dir in sorted(
+            p for p in ch_root.iterdir() if p.is_dir() and not p.name.startswith("_")
+        ):
             msgs = _read_channel_messages(ch_dir)
             latest = msgs[-1] if msgs else None
             unread = None
             if target is not None:
                 ack = _read_ack(ch_dir, target)
-                unread = sum(1 for m in msgs if _is_addressed_to(m, target) and _is_unread(m, ack))
+                superseded_ids = _superseded_timeout_ids(msgs)
+                unread = sum(
+                    1
+                    for m in msgs
+                    if _is_addressed_to(m, target)
+                    and _is_unread(m, ack)
+                    and m["id"] not in superseded_ids
+                )
             rows.append(
                 {
                     "channel": ch_dir.name,
@@ -556,6 +830,8 @@ def export_packet(root: Path, *, repo_arg: str | None, msg_id: str, channel: str
         lines.append(f"Coords: {', '.join(m['coords'])}")
     if m.get("refs"):
         lines.append(f"Refs: {', '.join(m['refs'])}")
+    if m.get("anchors"):
+        lines.append(f"Anchors: {_format_anchors(m['anchors'])}")
     lines.extend(
         [
             f"Body-SHA256: {m['body_sha256']}",
@@ -596,6 +872,14 @@ def import_packet(root: Path, *, repo_arg: str | None, raw_text: str) -> dict[st
     if not isinstance(data, dict) or data.get("schema_version") != REPLY_PACKET_SCHEMA:
         raise ValueError(f"Expected schema_version {REPLY_PACKET_SCHEMA!r}")
     effective_repo = repo_arg or data.get("repo_id")
+    anchors = data.get("anchors")
+    pin_head: str | None = None
+    pin_artifact_sha: str | None = None
+    if anchors is not None:
+        if not isinstance(anchors, dict):
+            raise TypeError("Expected anchors to be a JSON object in reply packet")
+        pin_head = anchors.get("head")
+        pin_artifact_sha = anchors.get("artifact_sha256")
     return send_message(
         root,
         repo_arg=effective_repo,
@@ -609,6 +893,8 @@ def import_packet(root: Path, *, repo_arg: str | None, raw_text: str) -> dict[st
         reply_to=data.get("reply_to"),
         coords=[str(c) for c in (data.get("coords") or [])],
         refs=[str(r) for r in (data.get("refs") or [])],
+        pin_head=pin_head,
+        pin_artifact_sha=pin_artifact_sha,
     )
 
 
@@ -659,21 +945,31 @@ def _emit(payload: dict[str, Any], as_json: bool, brief: bool = False, code: int
     action = payload.get("action")
     if action == "send":
         m = payload["message"]
+        anchors_note = ""
+        if m.get("anchors"):
+            anchors_note = " | anchors=" + _format_anchors(m["anchors"], sep=":", joiner=",")
         print(
             f"[SENT] {m['id']} | {m['from_seat']} -> {','.join(m['to_seats'])} "
-            f"[{m['channel']} · {m['kind']}] | {m['subject']}"
+            f"[{m['channel']} · {m['kind']}] | {m['subject']}{anchors_note}"
         )
     elif action == "inbox":
         msgs = payload["messages"]
+        sup = payload.get("superseded_count", 0)
+        sup_note = ""
+        if sup:
+            hidden = payload.get("unread_only") and not payload.get("include_superseded")
+            sup_note = f", superseded={sup} hidden" if hidden else f", superseded={sup}"
         print(
             f"=== INBOX: seat={payload['seat']} | repo={payload['repo_id']} "
-            f"| unread={payload['unread_total']} (showing {len(msgs)}/{payload['matched_total']}) ==="
+            f"| unread={payload['unread_total']} "
+            f"(showing {len(msgs)}/{payload['matched_total']}{sup_note}) ==="
         )
         for m in msgs:
             mark = "*" if m.get("unread") else " "
+            sup_tag = " [superseded]" if m.get("superseded") else ""
             print(
                 f" {mark} {m['id']} [{m['channel']} · {m['kind']}/{m['priority']}] "
-                f"{m['from_seat']} -> {','.join(m['to_seats'])}: {m['subject']}"
+                f"{m['from_seat']} -> {','.join(m['to_seats'])}: {m['subject']}{sup_tag}"
             )
             if not brief:
                 preview = m["body"].strip().splitlines()[0] if m["body"].strip() else ""
@@ -686,6 +982,8 @@ def _emit(payload: dict[str, Any], as_json: bool, brief: bool = False, code: int
         print(f"Subject: {m['subject']}")
         if m.get("refs"):
             print(f"Refs: {', '.join(m['refs'])}")
+        if m.get("anchors"):
+            print(f"Anchors: {_format_anchors(m['anchors'])}")
         print("---")
         print(m["body"])
     elif action == "thread":
@@ -695,8 +993,20 @@ def _emit(payload: dict[str, Any], as_json: bool, brief: bool = False, code: int
             print(m["body"].strip())
             print("---")
     elif action == "ack":
-        c = payload["cursor"]
-        print(f"[ACK] {c['seat']} @ {c['channel']} up to {c['last_read_id']}")
+        if payload.get("all"):
+            print(
+                f"[ACK] {payload['seat']} @ {payload['repo_id']} --all: "
+                f"acked {payload['acked_count']}/{payload['channels_total']} channel(s) "
+                f"(updated={payload['updated_count']}, skipped={payload['skipped_count']})"
+            )
+        elif payload.get("cursor") is None:
+            print(
+                f"[ACK] {payload['seat']} @ {payload['channel']} "
+                f"(no messages <= {payload.get('before_utc')})"
+            )
+        else:
+            c = payload["cursor"]
+            print(f"[ACK] {c['seat']} @ {c['channel']} up to {c['last_read_id']}")
     elif action == "channels":
         print(f"Channels for {payload['repo_id']} ({payload['placement']}):")
         for r in payload["channels"]:
@@ -732,6 +1042,12 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--swarm", dest="swarm_id", help="Swarm ID to route into swarm--<id>")
     ps.add_argument("--coords", nargs="*", help="Related Matrix coordinates")
     ps.add_argument("--refs", nargs="*", help="Repo-relative paths or URLs")
+    ps.add_argument("--pin-head", dest="pin_head", help="Pin to a git HEAD commit SHA (7-64 hex)")
+    ps.add_argument(
+        "--pin-artifact-sha",
+        dest="pin_artifact_sha",
+        help="Pin to an artifact SHA-256 hex digest (7-64 hex)",
+    )
     ps.add_argument("--requires-human-clearance", action="store_true")
 
     pi = sub.add_parser("inbox", parents=[common], help="List messages addressed to a seat")
@@ -741,6 +1057,11 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--limit", type=int, default=20)
     pi.add_argument("--include-self", action="store_true")
     pi.add_argument("--include-global", action="store_true")
+    pi.add_argument(
+        "--include-superseded",
+        action="store_true",
+        help="Include superseded [TIMEOUT] escalations in unread output",
+    )
     pi.add_argument("--brief", action="store_true")
 
     pr = sub.add_parser("read", parents=[common], help="Read a message or full thread")
@@ -748,10 +1069,24 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--channel")
     pr.add_argument("--thread", action="store_true")
 
-    pa = sub.add_parser("ack", parents=[common], help="Advance a seat's read cursor for a channel")
+    pa = sub.add_parser(
+        "ack", parents=[common], help="Advance a seat's read cursor for one or all channels"
+    )
     pa.add_argument("--seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT"))
-    pa.add_argument("--channel", required=True)
-    pa.add_argument("--up-to", dest="up_to_id")
+    ack_target = pa.add_mutually_exclusive_group(required=True)
+    ack_target.add_argument("--channel", help="Channel ID to acknowledge")
+    ack_target.add_argument(
+        "--all",
+        dest="ack_all",
+        action="store_true",
+        help="Acknowledge all existing channels in the repo for this seat",
+    )
+    pa.add_argument("--up-to", dest="up_to_id", help="Acknowledge up to a specific message ID")
+    pa.add_argument(
+        "--before",
+        dest="before_utc",
+        help="Acknowledge only messages with created_utc <= ISO_UTC",
+    )
 
     pc = sub.add_parser("channels", parents=[common], help="List channels in scope")
     pc.add_argument("--seat", help="Optional seat ID to compute unread counts")
@@ -795,6 +1130,8 @@ def main(argv: list[str] | None = None) -> int:
                 swarm_id=args.swarm_id,
                 coords=args.coords,
                 refs=args.refs,
+                pin_head=args.pin_head,
+                pin_artifact_sha=args.pin_artifact_sha,
                 requires_human_clearance=args.requires_human_clearance,
             )
             return _emit(res, args.json)
@@ -808,6 +1145,7 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
                 include_self=args.include_self,
                 include_global=args.include_global,
+                include_superseded=args.include_superseded,
             )
             return _emit(res, args.json, brief=args.brief)
         if args.cmd == "read":
@@ -817,7 +1155,13 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(res, args.json)
         if args.cmd == "ack":
             res = ack_channel(
-                root, repo_arg=args.repo, seat=args.seat, channel=args.channel, up_to_id=args.up_to_id
+                root,
+                repo_arg=args.repo,
+                seat=args.seat,
+                channel=args.channel,
+                up_to_id=args.up_to_id,
+                before_utc=args.before_utc,
+                all_channels=args.ack_all,
             )
             return _emit(res, args.json)
         if args.cmd == "channels":

@@ -192,3 +192,488 @@ def test_seat_flag_pickup_surfaces_unread_messages(tmp_path: Path, capsys: pytes
     payload = json.loads(capsys.readouterr().out)
     assert payload["inbox"]["unread_total"] == 1
     assert payload["inbox"]["items"][0]["subject"] == "Check new channel hook"
+
+
+def _rewrite_message_utc(msg_path: Path, new_utc: str) -> dict[str, object]:
+    data = json.loads(msg_path.read_text(encoding="utf-8"))
+    data["created_utc"] = new_utc
+    msg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return data
+
+
+def test_ack_all_channels_and_backwards_compat(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+    s1 = seat_bus.send_message(
+        root, repo_arg="priv-proj", from_seat="neon", to_seats=["mira"], subject="DM", body="hi"
+    )
+    s2 = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="claude",
+        to_seats=["all"],
+        subject="Broadcast",
+        body="team note",
+    )
+    s3 = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="neon",
+        to_seats=["mira"],
+        channel="inbox--mira",
+        subject="Direct inbox",
+        body="ping",
+    )
+    # Also create an empty channel directory that should be skipped cleanly.
+    (root / "priv" / ".hzm" / "channels" / "room--empty").mkdir(parents=True, exist_ok=True)
+    # Message addressed to neon so we can confirm mira's --all does not touch neon's unread state.
+    seat_bus.send_message(
+        root, repo_arg="priv-proj", from_seat="mira", to_seats=["neon"], subject="For neon", body="ok"
+    )
+
+    assert seat_bus.list_inbox(root, repo_arg="priv-proj", seat="mira", unread_only=True)["unread_total"] == 3
+
+    rc = seat_bus.main(
+        ["--root", str(root), "ack", "--repo", "priv-proj", "--seat", "mira", "--all", "--json"]
+    )
+    assert rc == 0
+    ack_res = json.loads(capsys.readouterr().out)
+    assert ack_res["all"] is True
+    assert ack_res["channels_total"] == 4
+    assert ack_res["acked_count"] == 3
+    assert ack_res["updated_count"] == 3
+    assert ack_res["skipped_count"] == 1
+    assert ack_res["skipped"] == [{"channel": "room--empty", "reason": "no_messages"}]
+    acked_channels = {c["channel"] for c in ack_res["cursors"]}
+    assert acked_channels == {s1["message"]["channel"], s2["message"]["channel"], s3["message"]["channel"]}
+
+    assert seat_bus.list_inbox(root, repo_arg="priv-proj", seat="mira", unread_only=True)["unread_total"] == 0
+    assert seat_bus.list_inbox(root, repo_arg="priv-proj", seat="neon", unread_only=True)["unread_total"] == 2
+
+    # Second --all run is idempotent (no cursor updates).
+    rc2 = seat_bus.main(
+        ["--root", str(root), "ack", "--repo", "priv-proj", "--seat", "mira", "--all", "--json"]
+    )
+    assert rc2 == 0
+    ack_res2 = json.loads(capsys.readouterr().out)
+    assert ack_res2["acked_count"] == 3
+    assert ack_res2["updated_count"] == 0
+
+    # --all on a repo with zero channels yet succeeds cleanly and never writes inside public repo.
+    rc_pub = seat_bus.main(
+        ["--root", str(root), "ack", "--repo", "pub-proj", "--seat", "mira", "--all", "--json"]
+    )
+    assert rc_pub == 0
+    pub_res = json.loads(capsys.readouterr().out)
+    assert pub_res["channels_total"] == 0
+    assert pub_res["acked_count"] == 0
+    assert not (root / "pub" / ".hzm").exists()
+
+    # Invalid flag combinations fail cleanly.
+    with pytest.raises(ValueError, match="Cannot combine --up-to with --all"):
+        seat_bus.ack_channel(
+            root, repo_arg="priv-proj", seat="mira", all_channels=True, up_to_id=s1["message"]["id"]
+        )
+    with pytest.raises(ValueError, match="Specify either --channel or --all"):
+        seat_bus.ack_channel(
+            root, repo_arg="priv-proj", seat="mira", channel="room--general", all_channels=True
+        )
+    with pytest.raises(ValueError, match="Specify --channel or --all"):
+        seat_bus.ack_channel(root, repo_arg="priv-proj", seat="mira")
+
+
+def test_ack_before_cutoff_single_and_all_channels(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+    s1 = seat_bus.send_message(
+        root, repo_arg="priv-proj", from_seat="neon", to_seats=["mira"], subject="M1", body="old"
+    )
+    s2 = seat_bus.send_message(
+        root, repo_arg="priv-proj", from_seat="neon", to_seats=["mira"], subject="M2", body="mid"
+    )
+    s3 = seat_bus.send_message(
+        root, repo_arg="priv-proj", from_seat="neon", to_seats=["mira"], subject="M3", body="new"
+    )
+    # Explicit UTC stamps including fractional seconds (12:00:00.500000Z > 12:00:00Z).
+    _rewrite_message_utc(Path(s1["path"]), "2026-12-15T11:00:00.000000Z")
+    _rewrite_message_utc(Path(s2["path"]), "2026-12-15T12:00:00.500000Z")
+    _rewrite_message_utc(Path(s3["path"]), "2026-12-15T13:00:00.000000Z")
+
+    # Separate channel with only a newer message (should be skipped by --all --before).
+    s_other = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="claude",
+        to_seats=["all"],
+        subject="Late broadcast",
+        body="after cutoff",
+    )
+    _rewrite_message_utc(Path(s_other["path"]), "2026-12-15T14:00:00.000000Z")
+
+    # Cutoff earlier than every message is a clean no-op.
+    noop = seat_bus.ack_channel(
+        root,
+        repo_arg="priv-proj",
+        seat="mira",
+        channel="dm--mira--neon",
+        before_utc="2026-12-15T10:00:00Z",
+    )
+    assert noop["updated"] is False
+    assert noop["cursor"] is None
+    assert noop["matched_count"] == 0
+    assert seat_bus.list_inbox(
+        root, repo_arg="priv-proj", seat="mira", channel="dm--mira--neon", unread_only=True
+    )["unread_total"] == 3
+
+    # Cutoff at 12:00:00Z must NOT ack 12:00:00.500000Z (tests true datetime comparison).
+    rc = seat_bus.main(
+        [
+            "--root",
+            str(root),
+            "ack",
+            "--repo",
+            "priv-proj",
+            "--seat",
+            "mira",
+            "--all",
+            "--before",
+            "2026-12-15T12:00:00Z",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["acked_count"] == 1
+    assert res["skipped_count"] == 1
+    assert res["skipped"] == [{"channel": "room--general", "reason": "no_messages_before_cutoff"}]
+    assert res["cursors"][0]["last_read_id"] == s1["message"]["id"]
+
+    rem_dm = seat_bus.list_inbox(
+        root, repo_arg="priv-proj", seat="mira", channel="dm--mira--neon", unread_only=True
+    )
+    assert [m["id"] for m in rem_dm["messages"]] == [s2["message"]["id"], s3["message"]["id"]]
+
+    # Offset-aware ISO timestamp (14:00:00.500000+02:00 == 12:00:00.500000Z) acks M2 inclusively.
+    adv = seat_bus.ack_channel(
+        root,
+        repo_arg="priv-proj",
+        seat="mira",
+        channel="dm--mira--neon",
+        before_utc="2026-12-15T14:00:00.500000+02:00",
+    )
+    assert adv["updated"] is True
+    assert adv["cursor"]["last_read_id"] == s2["message"]["id"]
+    rem_dm2 = seat_bus.list_inbox(
+        root, repo_arg="priv-proj", seat="mira", channel="dm--mira--neon", unread_only=True
+    )
+    assert [m["id"] for m in rem_dm2["messages"]] == [s3["message"]["id"]]
+
+    # Earlier --before never regresses an already-advanced cursor.
+    no_regress = seat_bus.ack_channel(
+        root,
+        repo_arg="priv-proj",
+        seat="mira",
+        channel="dm--mira--neon",
+        before_utc="2026-12-15T11:30:00Z",
+    )
+    assert no_regress["updated"] is False
+    assert no_regress["cursor"]["last_read_id"] == s2["message"]["id"]
+
+    # Invalid --before and conflicting --up-to + --before raise ValueError.
+    with pytest.raises(ValueError, match="Invalid --before"):
+        seat_bus.ack_channel(
+            root, repo_arg="pub-proj", seat="mira", all_channels=True, before_utc="not-a-timestamp"
+        )
+    with pytest.raises(ValueError, match="Cannot combine --up-to with --before"):
+        seat_bus.ack_channel(
+            root,
+            repo_arg="priv-proj",
+            seat="mira",
+            channel="dm--mira--neon",
+            up_to_id=s1["message"]["id"],
+            before_utc="2026-12-15T12:00:00Z",
+        )
+
+
+def test_inbox_filters_superseded_timeout_escalations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+    # 1. Request followed by a [TIMEOUT exit=124] escalation, then a resolving reply.
+    req1 = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="neon",
+        to_seats=["mira"],
+        kind="audit_request",
+        subject="Audit R38",
+        body="Please review module A.",
+    )["message"]
+    stale_to = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="mira",
+        to_seats=["neon"],
+        kind="escalation",
+        subject="Re: Audit R38",
+        body="[TIMEOUT exit=124]\nTimed out after 300s",
+        reply_to=req1["id"],
+    )["message"]
+    verdict1 = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="mira",
+        to_seats=["neon"],
+        kind="audit_verdict",
+        subject="Re: Audit R38",
+        body="PASS: verified cleanly.",
+        reply_to=req1["id"],
+    )["message"]
+
+    # 2. Non-timeout escalation on the same reply_to MUST remain visible.
+    non_to_esc = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="mira",
+        to_seats=["neon"],
+        kind="escalation",
+        subject="Boundary concern",
+        body="[FAILED exit=1]\nManual review needed.",
+        reply_to=req1["id"],
+    )["message"]
+
+    # 3. Unresolved [TIMEOUT] escalation on a separate request MUST remain visible.
+    req2 = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="neon",
+        to_seats=["mira"],
+        kind="request",
+        subject="Check R39",
+        body="Run check B.",
+    )["message"]
+    # An earlier reply before a later [TIMEOUT] must NOT supersede the later timeout.
+    early_reply = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="mira",
+        to_seats=["neon"],
+        kind="reply",
+        subject="Re: Check R39",
+        body="Started check B.",
+        reply_to=req2["id"],
+    )["message"]
+    active_to = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="mira",
+        to_seats=["neon"],
+        kind="escalation",
+        subject="[TIMEOUT] Check R39 stalled",
+        body="Still timed out on second pass.",
+        reply_to=req2["id"],
+    )["message"]
+
+    # Default inbox --unread hides stale_to, keeps verdict1, non_to_esc, early_reply, active_to.
+    inbox_default = seat_bus.list_inbox(root, repo_arg="priv-proj", seat="neon", unread_only=True)
+    assert inbox_default["superseded_count"] == 1
+    assert inbox_default["unread_total"] == 4
+    assert inbox_default["include_superseded"] is False
+    ids_default = [m["id"] for m in inbox_default["messages"]]
+    assert stale_to["id"] not in ids_default
+    assert ids_default == [verdict1["id"], non_to_esc["id"], early_reply["id"], active_to["id"]]
+
+    # channels --seat neon stays consistent with inbox --unread.
+    ch_summary = seat_bus.list_channels(root, repo_arg="priv-proj", seat="neon")
+    assert ch_summary["channels"][0]["unread"] == 4
+
+    # CLI --unread --include-superseded --json restores stale_to and reports superseded_count.
+    rc = seat_bus.main(
+        [
+            "--root",
+            str(root),
+            "inbox",
+            "--repo",
+            "priv-proj",
+            "--seat",
+            "neon",
+            "--unread",
+            "--include-superseded",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["superseded_count"] == 1
+    assert cli_payload["unread_total"] == 5
+    assert cli_payload["include_superseded"] is True
+    by_id = {m["id"]: m for m in cli_payload["messages"]}
+    assert stale_to["id"] in by_id
+    assert by_id[stale_to["id"]]["superseded"] is True
+    assert by_id[active_to["id"]]["superseded"] is False
+
+    # Full history inbox (without --unread) still displays stale_to while reporting superseded_count.
+    history = seat_bus.list_inbox(root, repo_arg="priv-proj", seat="neon", unread_only=False)
+    assert history["superseded_count"] == 1
+    assert history["unread_total"] == 4
+    assert stale_to["id"] in {m["id"] for m in history["messages"]}
+
+    # Cross-sender reply on the same reply_to in a room channel also supersedes a [TIMEOUT].
+    room_req = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="neon",
+        to_seats=["all"],
+        kind="request",
+        subject="Room task",
+        body="Who can verify?",
+    )["message"]
+    room_to = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="mira",
+        to_seats=["neon"],
+        channel="room--general",
+        kind="escalation",
+        subject="[TIMEOUT] Room task",
+        body="Timed out.",
+        reply_to=room_req["id"],
+    )["message"]
+    room_ans = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="claude",
+        to_seats=["neon"],
+        channel="room--general",
+        kind="reply",
+        subject="Re: Room task",
+        body="Verified.",
+        reply_to=room_req["id"],
+    )["message"]
+    room_inbox = seat_bus.list_inbox(
+        root, repo_arg="priv-proj", seat="neon", channel="room--general", unread_only=True
+    )
+    assert room_inbox["superseded_count"] == 1
+    assert [m["id"] for m in room_inbox["messages"]] == [room_ans["id"]]
+    assert room_to["id"] not in {m["id"] for m in room_inbox["messages"]}
+
+
+def test_send_pin_anchors_validation_and_roundtrip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+    full_sha = "A" * 64
+    rc = seat_bus.main(
+        [
+            "--root",
+            str(root),
+            "send",
+            "--repo",
+            "priv-proj",
+            "--from",
+            "neon",
+            "--to",
+            "mira",
+            "--kind",
+            "handoff",
+            "--subject",
+            "Anchored handoff",
+            "--body",
+            "Check commit and digest.",
+            "--pin-head",
+            "CE2A980",
+            "--pin-artifact-sha",
+            full_sha,
+            "--json",
+        ]
+    )
+    assert rc == 0
+    sent = json.loads(capsys.readouterr().out)
+    msg = sent["message"]
+    assert msg["anchors"] == {"head": "ce2a980", "artifact_sha256": "a" * 64}
+
+    # Round-trip through read, inbox, and copy-paste packet bridge.
+    read_back = seat_bus.read_message_or_thread(root, repo_arg="priv-proj", msg_id=msg["id"])
+    assert read_back["message"]["anchors"] == {"head": "ce2a980", "artifact_sha256": "a" * 64}
+
+    inbox = seat_bus.list_inbox(root, repo_arg="priv-proj", seat="mira", unread_only=True)
+    assert inbox["messages"][0]["anchors"] == {"head": "ce2a980", "artifact_sha256": "a" * 64}
+
+    packet = seat_bus.export_packet(root, repo_arg="priv-proj", msg_id=msg["id"])
+    assert "Anchors: head=ce2a980, artifact_sha256=" + ("a" * 64) in packet
+
+    imported = seat_bus.import_packet(
+        root,
+        repo_arg="priv-proj",
+        raw_text=json.dumps(
+            {
+                "schema_version": seat_bus.REPLY_PACKET_SCHEMA,
+                "reply_to": msg["id"],
+                "repo_id": "priv-proj",
+                "channel": msg["channel"],
+                "from_seat": "mira",
+                "to_seats": ["neon"],
+                "kind": "reply",
+                "subject": "Re: Anchored handoff",
+                "body": "Confirmed at pinned revision.",
+                "anchors": {"head": "deadbeef1234"},
+            }
+        ),
+    )
+    assert imported["message"]["anchors"] == {"head": "deadbeef1234"}
+
+    # Single-anchor messages store only the provided field; unanchored messages omit "anchors".
+    art_only = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="neon",
+        to_seats=["mira"],
+        subject="Artifact only",
+        body="Digest pinned.",
+        pin_artifact_sha="0123456789abcdef",
+    )["message"]
+    assert art_only["anchors"] == {"artifact_sha256": "0123456789abcdef"}
+
+    unanchored = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="neon",
+        to_seats=["mira"],
+        subject="Plain note",
+        body="No pins.",
+    )["message"]
+    assert "anchors" not in unanchored
+
+    # Invalid SHAs are rejected cleanly.
+    for bad in ("", "abc123", "z" * 10, "a" * 65, "sha256:" + "a" * 10, "../deadbeef"):
+        with pytest.raises(ValueError, match="Invalid --pin-head"):
+            seat_bus.send_message(
+                root,
+                repo_arg="priv-proj",
+                from_seat="neon",
+                to_seats=["mira"],
+                subject="Bad head",
+                body="should fail",
+                pin_head=bad,
+            )
+        with pytest.raises(ValueError, match="Invalid --pin-artifact-sha"):
+            seat_bus.send_message(
+                root,
+                repo_arg="priv-proj",
+                from_seat="neon",
+                to_seats=["mira"],
+                subject="Bad artifact",
+                body="should fail",
+                pin_artifact_sha=bad,
+            )
+
+    # Tampered anchors on disk fail validation during inbox load.
+    p = Path(sent["path"])
+    tampered = json.loads(p.read_text(encoding="utf-8"))
+    tampered["anchors"] = {"head": "NOT-HEX!"}
+    p.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid anchors.head"):
+        seat_bus.list_inbox(root, repo_arg="priv-proj", seat="mira")
+
