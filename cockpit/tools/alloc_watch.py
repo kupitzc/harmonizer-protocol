@@ -55,6 +55,15 @@ PLATFORM_ALIASES = {
     "local": "local_oss",
     "pip": "local_oss",
     "local_oss": "local_oss",
+    "deepseek": "deepseek",
+    "openrouter": "openrouter",
+    "grok": "xai",
+    "xai": "xai",
+    "groq": "groq",
+    "fireworks": "fireworks",
+    "kimi": "moonshot",
+    "moonshot": "moonshot",
+    "mistral": "mistral",
 }
 
 DEFAULT_PLATFORMS = ("anthropic", "openai", "google", "local_oss")

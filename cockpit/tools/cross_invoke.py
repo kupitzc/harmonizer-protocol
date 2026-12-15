@@ -5,15 +5,18 @@ Supports heterogeneous CLIs, local models, HTTP services, custom command templat
 CLI-less web/desktop seats through one normalized envelope and receipt format.
 
 Built-in drivers:
-  claude_cli     Claude Code CLI (`claude -p --output-format json`)
-  codex_cli      Native OpenAI Codex CLI (`codex exec --json -o <file> -`)
-  wsl_codex_cli  OpenAI Codex CLI inside WSL (auto Windows <-> /mnt/<drive> translation)
-  agy_cli        Antigravity CLI (`agy -p --output-format json`)
-  agy_service    Antigravity local ConversationService HTTP+JSON API
-  gemini_cli     Google Gemini CLI (`gemini -p "" --output-format json`)
-  ollama_cli     Local Ollama CLI (`ollama run <model>`, hosting=local)
-  command        Universal argv template for any future CLI/API wrapper (no shell=True)
-  mailbox_bridge CLI-less / web / desktop seat fallback via seat_bus copy-paste packet
+  claude_cli        Claude Code CLI (`claude -p --output-format json`)
+  codex_cli         Native OpenAI Codex CLI (`codex exec --json -o <file> -`)
+  wsl_codex_cli     OpenAI Codex CLI inside WSL (auto Windows <-> /mnt/<drive> translation)
+  agy_cli           Antigravity CLI (`agy -p --output-format json`)
+  agy_service       Antigravity local ConversationService HTTP+JSON API
+  gemini_cli        Google Gemini CLI (`gemini -p "" --output-format json`)
+  opencode_cli      OpenCode multi-provider CLI (`opencode run --format json`)
+  aider_cli         Aider Git-native CLI (`aider --message-file <file> --yes-always`)
+  openai_compat_api Direct OpenAI-compatible HTTP API (DeepSeek, OpenRouter, xAI Grok, Groq, Fireworks, Kimi, local Ollama)
+  ollama_cli        Local Ollama CLI (`ollama run <model>`, hosting=local)
+  command           Universal argv template for any future CLI/API wrapper (no shell=True)
+  mailbox_bridge    CLI-less / web / desktop seat fallback via seat_bus copy-paste packet
 
 Safety invariants:
 - Explicit human direction required (`--authorized-by <human>` or `HZM_AUTHORIZED_BY`) for live runs.
@@ -41,6 +44,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -78,6 +82,9 @@ VALID_DRIVERS = (
     "agy_cli",
     "agy_service",
     "gemini_cli",
+    "opencode_cli",
+    "aider_cli",
+    "openai_compat_api",
     "ollama_cli",
     "command",
     "mailbox_bridge",
@@ -86,7 +93,7 @@ VALID_MODES = ("read-only", "workspace-write")
 VALID_ROLES = ("worker", "builder", "auditor", "third_man", "watchman", "advisor")
 VALID_HOSTINGS = ("cloud", "local", "manual")
 ENFORCEABLE_READ_ONLY_DRIVERS = frozenset(
-    {"claude_cli", "codex_cli", "wsl_codex_cli", "agy_cli", "ollama_cli", "mailbox_bridge"}
+    {"claude_cli", "codex_cli", "wsl_codex_cli", "agy_cli", "openai_compat_api", "ollama_cli", "mailbox_bridge"}
 )
 HARD_MAX_DEPTH = 4
 DEFAULT_MAX_DEPTH = 2
@@ -149,11 +156,15 @@ class AdapterSpec:
     extra_args: list[str] = field(default_factory=list)
     wsl_distro: str | None = None
     wsl_binary: str | None = None
+    base_url: str | None = None
+    api_key_env: str | None = None
     notes: str = ""
 
     def __post_init__(self) -> None:
         if not self.enforceable_read_only and self.driver in ENFORCEABLE_READ_ONLY_DRIVERS:
             self.enforceable_read_only = True
+        if self.driver == "openai_compat_api":
+            self.supports_write = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -175,12 +186,14 @@ class AdapterSpec:
             effort=str(data["effort"]) if data.get("effort") else None,
             model_family=str(data.get("model_family") or "unknown").strip().lower(),
             hosting=hosting,
-            supports_write=bool(data.get("supports_write", driver not in ("ollama_cli", "mailbox_bridge"))),
+            supports_write=bool(data.get("supports_write", driver not in ("ollama_cli", "mailbox_bridge", "openai_compat_api"))),
             enforceable_read_only=bool(data.get("enforceable_read_only", default_ero)),
             cmd_template=[str(x) for x in (data.get("cmd_template") or [])],
             extra_args=[str(x) for x in (data.get("extra_args") or [])],
             wsl_distro=str(data["wsl_distro"]) if data.get("wsl_distro") else None,
             wsl_binary=str(data["wsl_binary"]) if data.get("wsl_binary") else None,
+            base_url=str(data["base_url"]).rstrip("/") if data.get("base_url") else None,
+            api_key_env=str(data["api_key_env"]).strip() if data.get("api_key_env") else None,
             notes=str(data.get("notes") or ""),
         )
 
@@ -278,6 +291,10 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
     wsl_codex_bin = _probe_wsl_binary("codex")
     ollama_extras = [local_app / "Programs" / "Ollama" / "ollama.exe"] if local_app else []
     ollama_bin = _find_binary(["ollama", "ollama.exe"], ollama_extras)
+    opencode_extras = [home / ".opencode" / "bin" / "opencode.exe", home / ".opencode" / "bin" / "opencode", home / ".local" / "bin" / "opencode.exe"]
+    opencode_bin = _find_binary(["opencode", "opencode.exe"], opencode_extras)
+    aider_extras = [home / ".local" / "bin" / "aider.exe", home / ".local" / "bin" / "aider"]
+    aider_bin = _find_binary(["aider", "aider.exe"], aider_extras)
     agy_service_ready = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
 
     discovered: dict[str, dict[str, Any]] = {}
@@ -468,6 +485,73 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
         available=bool(ollama_bin),
         version_cmd=[ollama_bin, "--version"] if ollama_bin else None,
     )
+    if opencode_bin:
+        record(
+            AdapterSpec(
+                seat="opencode",
+                driver="opencode_cli",
+                binary=opencode_bin,
+                model_family="multi_vendor",
+                hosting="cloud",
+                supports_write=True,
+                notes="OpenCode multi-provider CLI (use --model provider/model; needs --readonly-snapshot for auditor)",
+            ),
+            available=True,
+            version_cmd=[opencode_bin, "--version"],
+        )
+    if aider_bin:
+        record(
+            AdapterSpec(
+                seat="aider",
+                driver="aider_cli",
+                binary=aider_bin,
+                model_family="multi_vendor",
+                hosting="cloud",
+                supports_write=True,
+                notes="Aider Git-native CLI (set DEEPSEEK_API_KEY / OPENROUTER_API_KEY / XAI_API_KEY; --model <provider/model>)",
+            ),
+            available=True,
+            version_cmd=[aider_bin, "--version"],
+        )
+    for api_seat, base_url, key_env, default_model, family, note in (
+        ("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-reasoner", "deepseek",
+         "DeepSeek Direct API (read-only auditor; set DEEPSEEK_API_KEY)"),
+        ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "deepseek/deepseek-r1", "openrouter",
+         "OpenRouter multi-model gateway (read-only auditor; set OPENROUTER_API_KEY)"),
+        ("grok", "https://api.x.ai/v1", "XAI_API_KEY", "grok-4", "xai",
+         "xAI Grok API (read-only auditor; set XAI_API_KEY)"),
+        ("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", "llama-3.3-70b-versatile", "groq",
+         "Groq LPU fast inference API (read-only auditor; set GROQ_API_KEY)"),
+    ):
+        has_key = bool(os.environ.get(key_env))
+        record(
+            AdapterSpec(
+                seat=api_seat,
+                driver="openai_compat_api",
+                base_url=base_url,
+                api_key_env=key_env,
+                model=default_model,
+                model_family=family,
+                hosting="cloud",
+                supports_write=False,
+                notes=note if has_key else f"{note} [env {key_env} not set]",
+            ),
+            available=has_key,
+        )
+    if ollama_bin:
+        record(
+            AdapterSpec(
+                seat="local-api",
+                driver="openai_compat_api",
+                base_url="http://127.0.0.1:11434/v1",
+                model="qwen2.5-coder:32b",
+                model_family="local_oss",
+                hosting="local",
+                supports_write=False,
+                notes="Local Ollama OpenAI-compatible HTTP API (safe for local_only shards & read-only audits)",
+            ),
+            available=True,
+        )
     record(
         AdapterSpec(
             seat="web-mira",
@@ -531,6 +615,18 @@ def resolve_adapter(root: Path, seat: str, *, driver_override: str | None = None
             spec = AdapterSpec.from_dict({**probed["neon"], "seat": target})
         elif target.startswith(("pip", "local")):
             spec = AdapterSpec.from_dict({**probed["local"], "seat": target})
+        elif target.startswith("deepseek") and "deepseek" in probed:
+            spec = AdapterSpec.from_dict({**probed["deepseek"], "seat": target})
+        elif target.startswith("openrouter") and "openrouter" in probed:
+            spec = AdapterSpec.from_dict({**probed["openrouter"], "seat": target})
+        elif target.startswith(("grok", "xai")) and "grok" in probed:
+            spec = AdapterSpec.from_dict({**probed["grok"], "seat": target})
+        elif target.startswith("groq") and "groq" in probed:
+            spec = AdapterSpec.from_dict({**probed["groq"], "seat": target})
+        elif target.startswith("opencode") and "opencode" in probed:
+            spec = AdapterSpec.from_dict({**probed["opencode"], "seat": target})
+        elif target.startswith("aider") and "aider" in probed:
+            spec = AdapterSpec.from_dict({**probed["aider"], "seat": target})
         else:
             spec = AdapterSpec(
                 seat=target,
@@ -728,6 +824,38 @@ def build_driver_command(
         cmd.extend(spec.extra_args)
         return cmd, "stdin"
 
+    if drv == "opencode_cli":
+        binary = spec.binary or _find_binary(["opencode", "opencode.exe"])
+        if not binary:
+            raise RuntimeError("opencode_cli binary not found; install OpenCode or register --binary")
+        cmd = [binary, "run", "--format", "json"]
+        if spec.model:
+            cmd.extend(["--model", spec.model])
+        if session_id:
+            cmd.extend(["--session", session_id])
+        cmd.extend(spec.extra_args)
+        return cmd, "stdin"
+
+    if drv == "aider_cli":
+        binary = spec.binary or _find_binary(["aider", "aider.exe"])
+        if not binary:
+            raise RuntimeError("aider_cli binary not found; install aider or register --binary")
+        cmd = [
+            binary,
+            "--message-file",
+            str(prompt_file),
+            "--yes-always",
+            "--no-auto-commits",
+            "--no-stream",
+            "--exit",
+        ]
+        if mode == "read-only":
+            cmd.extend(["--chat-mode", "ask", "--dry-run"])
+        if spec.model:
+            cmd.extend(["--model", spec.model])
+        cmd.extend(spec.extra_args)
+        return cmd, "file"
+
     if drv == "ollama_cli":
         binary = spec.binary or _find_binary(["ollama", "ollama.exe"])
         if not binary:
@@ -825,6 +953,31 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
         except json.JSONDecodeError:
             pass
 
+    if driver == "opencode_cli":
+        texts: list[str] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            sid = ev.get("sessionID") or ev.get("session_id")
+            if isinstance(sid, str):
+                session_id = sid
+            part = ev.get("part")
+            if isinstance(part, dict) and isinstance(part.get("text"), str) and ev.get("type") in ("text", "message", "assistant"):
+                texts.append(part["text"].strip())
+            elif isinstance(ev.get("text"), str) and ev.get("type") in ("text", "message", "result", "final"):
+                texts.append(ev["text"].strip())
+            elif isinstance(ev.get("result"), str):
+                texts.append(ev["result"].strip())
+        if texts:
+            return "\n\n".join(t for t in texts if t), session_id, meta
+
     if driver in ("codex_cli", "wsl_codex_cli"):
         texts: list[str] = []
         for line in raw.splitlines():
@@ -848,6 +1001,71 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
         return "\n\n".join(texts), session_id, meta
 
     return raw, session_id, meta
+
+
+def _validate_api_base_url(base_url: str, hosting: str) -> str:
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.username or parsed.password:
+        raise PolicyRefusalError("openai_compat_api base_url must not contain embedded URL credentials.")
+    host = (parsed.hostname or "").lower()
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if hosting == "local":
+        if parsed.scheme not in ("http", "https") or not is_loopback:
+            raise PolicyRefusalError(
+                f"Local openai_compat_api adapter requires loopback base_url (127.0.0.1/localhost/::1), got {base_url!r}."
+            )
+    else:
+        if parsed.scheme != "https" or not host:
+            raise PolicyRefusalError(f"Cloud openai_compat_api adapter requires an https:// base_url, got {base_url!r}.")
+    return base_url.rstrip("/")
+
+
+def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int) -> tuple[str, str | None, dict[str, Any]]:
+    if not spec.base_url:
+        raise RuntimeError(f"openai_compat_api adapter {spec.seat!r} requires base_url")
+    if not spec.model:
+        raise RuntimeError(f"openai_compat_api adapter {spec.seat!r} requires model")
+    clean_base = _validate_api_base_url(spec.base_url, spec.hosting)
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if spec.api_key_env:
+        token = os.environ.get(spec.api_key_env, "").strip()
+        if not token:
+            raise RuntimeError(f"Missing API key in environment variable {spec.api_key_env!r} for seat {spec.seat!r}.")
+        headers["Authorization"] = f"Bearer {token}"
+    body = {
+        "model": spec.model,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    endpoint = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:800]
+        raise RuntimeError(f"HTTP {exc.code} from {spec.seat} ({endpoint}): {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"openai_compat_api request failed ({endpoint}): {exc}") from exc
+    choices = parsed.get("choices") if isinstance(parsed, dict) else None
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(f"Malformed response from {spec.seat}: missing choices")
+    msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+    text = ""
+    if isinstance(msg, dict):
+        content = msg.get("content")
+        reasoning = msg.get("reasoning_content")
+        text = str(content or reasoning or "").strip()
+    meta: dict[str, Any] = {}
+    if isinstance(parsed, dict):
+        for k in ("model", "usage"):
+            if k in parsed:
+                meta[k] = parsed[k]
+    return text, (str(parsed.get("id")) if isinstance(parsed, dict) and parsed.get("id") else None), meta
 
 
 def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[str, str | None, dict[str, Any]]:
@@ -1046,7 +1264,11 @@ def invoke_seat(
 
     cmd_preview: list[str] | None = None
     input_format = "stdin"
-    if spec.driver not in ("agy_service", "mailbox_bridge"):
+    if spec.driver == "openai_compat_api":
+        if not spec.base_url:
+            raise ValueError(f"openai_compat_api adapter {spec.seat!r} requires base_url")
+        _validate_api_base_url(spec.base_url, spec.hosting)
+    elif spec.driver not in ("agy_service", "mailbox_bridge"):
         cmd_preview, input_format = build_driver_command(
             spec,
             cwd=eff_cwd,
@@ -1212,6 +1434,17 @@ def invoke_seat(
             status = "FAILED"
             exit_code = 1
             error_text = str(exc)
+    elif spec.driver == "openai_compat_api":
+        try:
+            reply_text, remote_session_id, driver_meta = _dispatch_openai_compat_api(envelope_text, spec, timeout_sec)
+            if not reply_text:
+                status = "FAILED"
+                exit_code = 1
+                error_text = "The API endpoint returned an empty reply."
+        except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+            status = "FAILED"
+            exit_code = 1
+            error_text = str(exc)
     else:
         assert cmd_preview is not None
         child_env = os.environ.copy()
@@ -1242,9 +1475,11 @@ def invoke_seat(
                         if item and item.split("/")[0] not in names]
             child_env["WSLENV"] = ":".join(previous + exports)
         try:
-            wire_input = envelope_text
+            wire_input: str | None = envelope_text
             if input_format == "agy-stream":
                 wire_input = json.dumps({"event": "user", "message": {"content": envelope_text}}) + "\n"
+            elif input_format == "file":
+                wire_input = None
             proc = subprocess.run(
                 cmd_preview,
                 input=wire_input,
@@ -1451,6 +1686,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--extra-args", nargs="*", default=[])
     pr.add_argument("--wsl-distro")
     pr.add_argument("--wsl-binary")
+    pr.add_argument("--base-url", help="Base URL for driver=openai_compat_api (https:// for cloud, loopback for local)")
+    pr.add_argument("--api-key-env", help="Env var name holding Bearer token for driver=openai_compat_api (never raw secret)")
     pr.add_argument("--notes", default="")
 
     pi = sub.add_parser("invoke", aliases=["call"], parents=[common], help="Invoke a target seat through its registered/discovered adapter")
@@ -1528,6 +1765,8 @@ def main(argv: list[str] | None = None) -> int:
                     "extra_args": args.extra_args or [],
                     "wsl_distro": args.wsl_distro,
                     "wsl_binary": args.wsl_binary,
+                    "base_url": args.base_url,
+                    "api_key_env": args.api_key_env,
                     "notes": args.notes,
                 }
             )

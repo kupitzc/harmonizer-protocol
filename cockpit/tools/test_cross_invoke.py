@@ -468,3 +468,161 @@ def test_windows_codex_prefers_build_with_tool_helper(tmp_path, monkeypatch):
     assert cross_invoke._windows_codex_bin(home, local) == (str(newer_bare_build), False)
     assert cross_invoke._windows_codex_bin(home, None) == (str(bare), False)
     assert cross_invoke._windows_codex_bin(tmp_path / "nobody", None) == (None, False)
+
+
+def test_opencode_and_aider_driver_builders_and_parsers(tmp_path: Path) -> None:
+    root = _make_workspace(tmp_path)
+    cwd = root / "priv"
+    pf = tmp_path / "prompt.txt"
+    of = tmp_path / "out.txt"
+
+    oc_cmd, oc_in = cross_invoke.build_driver_command(
+        cross_invoke.AdapterSpec(seat="opencode", driver="opencode_cli", binary="/bin/opencode", model="deepseek/deepseek-v4-pro"),
+        cwd=cwd,
+        mode="read-only",
+        prompt_file=pf,
+        output_file=of,
+        session_id="ses_123",
+    )
+    assert oc_in == "stdin"
+    assert oc_cmd[:4] == ["/bin/opencode", "run", "--format", "json"]
+    assert "--model" in oc_cmd and "deepseek/deepseek-v4-pro" in oc_cmd
+    assert "--session" in oc_cmd and "ses_123" in oc_cmd
+
+    oc_stream = "\n".join([
+        json.dumps({"type": "text", "sessionID": "ses_123", "part": {"text": "Audit finding 1"}}),
+        json.dumps({"type": "text", "sessionID": "ses_123", "part": {"text": "Verdict: PASS"}}),
+    ])
+    txt, sid, _ = cross_invoke.parse_driver_output("opencode_cli", oc_stream, of)
+    assert txt == "Audit finding 1\n\nVerdict: PASS"
+    assert sid == "ses_123"
+
+    ai_ro, ai_in = cross_invoke.build_driver_command(
+        cross_invoke.AdapterSpec(seat="aider", driver="aider_cli", binary="/bin/aider", model="deepseek/deepseek-reasoner"),
+        cwd=cwd,
+        mode="read-only",
+        prompt_file=pf,
+        output_file=of,
+    )
+    assert ai_in == "file"
+    assert "--message-file" in ai_ro and "--chat-mode" in ai_ro and "ask" in ai_ro and "--dry-run" in ai_ro
+    ai_wr, _ = cross_invoke.build_driver_command(
+        cross_invoke.AdapterSpec(seat="aider", driver="aider_cli", binary="/bin/aider", model="deepseek/deepseek-reasoner"),
+        cwd=cwd,
+        mode="workspace-write",
+        prompt_file=pf,
+        output_file=of,
+    )
+    assert "--chat-mode" not in ai_wr and "--dry-run" not in ai_wr
+
+    # Both opencode_cli and aider_cli are fail-closed for --role auditor without --readonly-snapshot
+    cross_invoke.register_adapter(
+        root, cross_invoke.AdapterSpec(seat="oc-aud", driver="opencode_cli", binary="/bin/opencode", model_family="deepseek"),
+    )
+    with pytest.raises(cross_invoke.PolicyRefusalError, match="does not enforce read-only"):
+        cross_invoke.invoke_seat(
+            root, from_seat="neon", to_seat="oc-aud", repo_arg="priv-proj",
+            prompt="Audit", role="auditor", mode="read-only", authorized_by="colin",
+        )
+
+
+def test_openai_compat_api_security_and_local_loopback_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.server
+    import threading
+
+    root = _make_workspace(tmp_path)
+
+    # 1. URL validation blocks plaintext HTTP for cloud, embedded credentials, and non-loopback local endpoints
+    with pytest.raises(cross_invoke.PolicyRefusalError, match="https://"):
+        cross_invoke._validate_api_base_url("http://api.deepseek.com/v1", "cloud")
+    with pytest.raises(cross_invoke.PolicyRefusalError, match="embedded URL credentials"):
+        cross_invoke._validate_api_base_url("https://user:secret@api.deepseek.com/v1", "cloud")
+    with pytest.raises(cross_invoke.PolicyRefusalError, match="loopback"):
+        cross_invoke._validate_api_base_url("http://192.168.1.50:11434/v1", "local")
+
+    # 2. Spin up local mock OpenAI-compatible server on 127.0.0.1
+    seen_headers: dict[str, str] = {}
+
+    class MockHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_headers["auth"] = self.headers.get("Authorization", "")
+            seen_headers["model"] = raw.get("model", "")
+            reply = {
+                "id": "chatcmpl-mock-1",
+                "model": raw.get("model"),
+                "choices": [{"message": {"role": "assistant", "content": "MOCK_API_AUDIT_OK"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+            }
+            blob = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("HZM_MOCK_TEST_KEY", "tok-test-999")
+        cross_invoke.register_adapter(
+            root,
+            cross_invoke.AdapterSpec(
+                seat="mock-local-api",
+                driver="openai_compat_api",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                api_key_env="HZM_MOCK_TEST_KEY",
+                model="mock-r1",
+                model_family="local_oss",
+                hosting="local",
+            ),
+        )
+        # Passes as an enforceable read-only cross-family auditor even on local_only repo!
+        res = cross_invoke.invoke_seat(
+            root,
+            from_seat="neon",
+            to_seat="mock-local-api",
+            repo_arg="local-secret",
+            prompt="Audit local notes",
+            role="auditor",
+            mode="read-only",
+            authorized_by="colin",
+        )
+        assert res["status"] == "COMPLETED"
+        assert res["reply_text"] == "MOCK_API_AUDIT_OK"
+        assert res["remote_session_id"] == "chatcmpl-mock-1"
+        assert seen_headers["auth"] == "Bearer tok-test-999"
+        assert seen_headers["model"] == "mock-r1"
+
+        # Cloud openai_compat_api is blocked on local_only repos and refuses workspace-write
+        cross_invoke.register_adapter(
+            root,
+            cross_invoke.AdapterSpec(
+                seat="mock-ds",
+                driver="openai_compat_api",
+                base_url="https://api.deepseek.com/v1",
+                api_key_env="HZM_MOCK_TEST_KEY",
+                model="deepseek-reasoner",
+                model_family="deepseek",
+                hosting="cloud",
+            ),
+        )
+        with pytest.raises(cross_invoke.PolicyRefusalError, match="local_only"):
+            cross_invoke.invoke_seat(
+                root, from_seat="neon", to_seat="mock-ds", repo_arg="local-secret",
+                prompt="Leak", authorized_by="colin",
+            )
+        with pytest.raises(cross_invoke.PolicyRefusalError, match="does not support workspace-write"):
+            cross_invoke.invoke_seat(
+                root, from_seat="neon", to_seat="mock-ds", repo_arg="priv-proj",
+                prompt="Edit", mode="workspace-write", authorized_by="colin",
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
