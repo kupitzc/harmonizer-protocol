@@ -116,6 +116,8 @@ DEFAULT_GOOGLE_SCOPES = (
     "https://www.googleapis.com/auth/gmail.compose",
     "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/drive.file",
+)
+DEFAULT_YOUTUBE_SCOPES = (
     YOUTUBE_UPLOAD_SCOPE,
     YOUTUBE_READ_SCOPE,
 )
@@ -256,9 +258,12 @@ This directory lives OUTSIDE all git repositories and OUTSIDE HZM_ROOT.
 Every collaborating seat on this machine reads credentials through
 `publish_gate.py` without duplicating secrets into repos or chat logs.
 
-1. Google (Gmail + Drive + YouTube) (`google.json`)
-   - Run `publish_gate.py google-auth` (or `--reuse-client` after enabling
-     YouTube Data API v3 in Google Cloud Console).
+1. Google Workspace (Gmail + Drive -> `google.json`) & YouTube (`youtube.json`)
+   - Google blocks requesting YouTube scopes together with Drive/Gmail scopes
+     in one consent flow (because YouTube picks a Channel/Brand Account).
+   - Run `publish_gate.py google-auth` for Gmail + Drive, then run
+     `publish_gate.py youtube-auth` (reuses the same Client ID & Secret from
+     `google.json` automatically).
    - IMPORTANT: Google expires refresh tokens after 7 days while an OAuth app
      is in "Testing" mode. Click "Publish App" on Google Auth Platform ->
      Audience to prevent 7-day token expiry.
@@ -766,6 +771,28 @@ def _load_google_creds(vault: Path) -> tuple[dict[str, Any], str]:
     return {}, ""
 
 
+def _load_youtube_creds(vault: Path) -> tuple[dict[str, Any], str]:
+    yt_file = vault / "youtube.json"
+    if yt_file.is_file():
+        data = _load_json_dict(yt_file)
+        scopes_raw = data.get("scopes")
+        scopes = [str(s) for s in scopes_raw] if isinstance(scopes_raw, list) else []
+        creds: dict[str, Any] = {
+            "client_id": str(data.get("client_id") or "").strip(),
+            "client_secret": str(data.get("client_secret") or "").strip(),
+            "refresh_token": str(data.get("refresh_token") or "").strip(),
+            "channel": str(data.get("channel") or "").strip(),
+            "scopes": scopes,
+        }
+        if creds["client_id"] and creds["client_secret"] and creds["refresh_token"]:
+            return creds, str(yt_file)
+    # Fallback if operator explicitly stored youtube.upload inside google.json
+    g_creds, g_src = _load_google_creds(vault)
+    if g_creds and YOUTUBE_UPLOAD_SCOPE in g_creds.get("scopes", []):
+        return g_creds, g_src
+    return {}, ""
+
+
 def _load_facebook_creds(vault: Path) -> tuple[dict[str, str], str]:
     vault_file = vault / "facebook.json"
     if vault_file.is_file():
@@ -1017,40 +1044,45 @@ def probe_all_domains(vault: Path, *, live: bool = False) -> dict[str, Any]:
     domains.append(z_row)
 
     g_creds, g_src = _load_google_creds(vault)
-    g_access_token = ""
     g_live: dict[str, Any] | None = None
     if live and g_creds:
         try:
-            g_access_token = _google_refresh_access_token(g_creds, timeout_sec=15)
+            _google_refresh_access_token(g_creds, timeout_sec=15)
             g_live = {"ok": True, "detail": "OAuth2 refresh succeeded"}
         except (RuntimeError, OSError, ValueError) as exc:
             g_live = {"ok": False, "detail": str(exc)}
 
-    # YouTube (shares google.json)
-    has_yt_scope = bool(g_creds and YOUTUBE_UPLOAD_SCOPE in g_creds.get("scopes", []))
+    # YouTube (separate OAuth token in youtube.json because Google forbids combining Drive + YouTube scopes)
+    yt_creds, yt_src = _load_youtube_creds(vault)
+    has_yt = bool(yt_creds and YOUTUBE_UPLOAD_SCOPE in yt_creds.get("scopes", []))
     yt_row: dict[str, Any] = {
         "domain": "youtube",
-        "status": "ready" if has_yt_scope else "needs_scope" if g_creds else "missing_auth",
-        "shared_across_seats": has_yt_scope,
+        "status": "ready" if has_yt else "missing_auth",
+        "shared_across_seats": has_yt,
         "auth_source": (
-            f"{g_src} ({g_creds['account']})" if has_yt_scope and g_creds.get("account") else g_src if has_yt_scope else ""
+            f"{yt_src} ({yt_creds['channel']})"
+            if has_yt and yt_creds.get("channel")
+            else yt_src
+            if has_yt
+            else ""
         ),
         "setup_hint": (
             ""
-            if has_yt_scope
+            if has_yt
             else (
-                "Enable YouTube Data API v3 in Google Cloud Console, then run "
-                "`publish_gate.py google-auth --reuse-client`."
+                "Enable YouTube Data API v3, then run `publish_gate.py youtube-auth` "
+                "(automatically reuses Client ID/Secret from google.json)."
                 if g_creds
-                else "Run `publish_gate.py google-auth` (includes YouTube upload scope)."
+                else "Enable YouTube Data API v3, then run `publish_gate.py youtube-auth`."
             )
         ),
     }
-    if live and has_yt_scope:
-        if g_access_token:
-            yt_row["live_check"] = _verify_youtube_live(g_access_token)
-        elif g_live is not None:
-            yt_row["live_check"] = g_live
+    if live and has_yt:
+        try:
+            yt_tok = _google_refresh_access_token(yt_creds, timeout_sec=15)
+            yt_row["live_check"] = _verify_youtube_live(yt_tok)
+        except (RuntimeError, OSError, ValueError) as exc:
+            yt_row["live_check"] = {"ok": False, "detail": str(exc)}
     domains.append(yt_row)
 
     # X (Twitter) — always ready in free $0 browser intent mode; API optional
@@ -1459,7 +1491,7 @@ def _dispatch_youtube(
     dry_run: bool,
     timeout_sec: int = 300,
 ) -> dict[str, Any]:
-    creds, src = _load_google_creds(vault)
+    creds, src = _load_youtube_creds(vault)
     video_path = Path(str(payload["file_path"])).expanduser().resolve()
     if not video_path.is_file():
         raise RuntimeError(f"Video file not found: {video_path}")
@@ -1495,12 +1527,12 @@ def _dispatch_youtube(
             "file_name": video_path.name,
             "file_bytes": video_path.stat().st_size,
             "metadata": metadata,
-            "setup_hint": "" if has_scope else "Enable YouTube Data API v3 and run `google-auth --reuse-client`.",
+            "setup_hint": "" if has_scope else "Enable YouTube Data API v3 and run `publish_gate.py youtube-auth`.",
         }
     if not has_scope:
         raise RuntimeError(
-            "YouTube upload requires youtube.upload scope in google.json. "
-            "Enable YouTube Data API v3 in Google Cloud Console, then run `publish_gate.py google-auth --reuse-client`."
+            "YouTube upload requires youtube.json with youtube.upload scope. "
+            "Enable YouTube Data API v3 in Google Cloud Console, then run `publish_gate.py youtube-auth`."
         )
     access_token = _google_refresh_access_token(creds, timeout_sec=20)
     mime = mimetypes.guess_type(video_path.name)[0] or "video/mp4"
@@ -2183,33 +2215,17 @@ def cmd_orcid_config(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_google_auth(args: argparse.Namespace) -> int:
-    root = hzm_paths.discover_root(args.root)
-    vault = resolve_vault_dir(root, args.vault)
-    if args.reuse_client:
-        existing, _ = _load_google_creds(vault)
-        if not existing:
-            raise FileNotFoundError(
-                f"No existing google.json in {vault} to reuse; run `google-auth` without --reuse-client first."
-            )
-        client_id, client_secret = str(existing["client_id"]), str(existing["client_secret"])
-    elif args.client_secret_file:
-        src = Path(args.client_secret_file).expanduser().resolve()
-        if not src.is_file():
-            raise FileNotFoundError(
-                f"Google OAuth client JSON not found: {src}. "
-                "Download a 'Desktop app' OAuth client JSON from "
-                "https://console.cloud.google.com/apis/credentials (or run `google-auth` "
-                "without --client-secret-file to paste Client ID and Client Secret directly)."
-            )
-        client_id, client_secret = parse_google_client_secret(_load_json_dict(src))
-    else:
-        client_id = (args.client_id or "").strip() or input("Google OAuth Client ID: ").strip()
-        client_secret = getpass.getpass("Google OAuth Client Secret: ").strip()
-        if not client_id or not client_secret:
-            raise ValueError("Both Google client_id and client_secret are required.")
-
-    scopes = [s.strip() for s in args.scopes.split(",") if s.strip()] if args.scopes else list(DEFAULT_GOOGLE_SCOPES)
+def _run_google_oauth_loopback(
+    *,
+    client_id: str,
+    client_secret: str,
+    scopes: list[str],
+    label: str,
+    timeout: int,
+    no_browser: bool,
+    quiet: bool,
+) -> tuple[str, str]:
+    """Run RFC 7636 PKCE localhost OAuth2 flow and return (refresh_token, access_token)."""
     state = secrets.token_urlsafe(24)
     code_verifier, code_challenge = build_pkce_pair()
     captured: dict[str, str] = {}
@@ -2221,7 +2237,7 @@ def cmd_google_auth(args: argparse.Namespace) -> int:
             captured["code"] = (query.get("code") or [""])[0]
             captured["error"] = (query.get("error") or [""])[0]
             body = (
-                b"<!doctype html><html><body><h2>Harmonizer Google Auth complete</h2>"
+                b"<!doctype html><html><body><h2>Harmonizer OAuth complete</h2>"
                 b"<p>You may close this tab and return to your terminal.</p></body></html>"
             )
             self.send_response(200)
@@ -2251,18 +2267,18 @@ def cmd_google_auth(args: argparse.Namespace) -> int:
             }
         )
         auth_url = f"{GOOGLE_AUTH_URL}?{params}"
-        if not args.json:
-            print("Approve Google access in your browser (Gmail + Drive + YouTube for all local seats):")
+        if not quiet:
+            print(f"Approve {label} access in your browser:")
             print(f"  {auth_url}")
-        if not args.no_browser:
+        if not no_browser:
             webbrowser.open(auth_url)
-        server.timeout = float(args.timeout)
+        server.timeout = float(timeout)
         server.handle_request()
     finally:
         server.server_close()
 
     if not captured:
-        raise TimeoutError(f"Timed out after {args.timeout}s waiting for Google OAuth loopback callback.")
+        raise TimeoutError(f"Timed out after {timeout}s waiting for Google OAuth loopback callback.")
     if captured.get("error"):
         raise RuntimeError(f"Google OAuth returned error: {captured['error']}")
     if not hmac.compare_digest(captured.get("state", ""), state):
@@ -2303,6 +2319,45 @@ def cmd_google_auth(args: argparse.Namespace) -> int:
             "Google did not return a refresh_token. Revoke previous app grant in Google Account security "
             "or ensure prompt=consent was completed, then retry."
         )
+    return refresh_token, access_token
+
+
+def cmd_google_auth(args: argparse.Namespace) -> int:
+    root = hzm_paths.discover_root(args.root)
+    vault = resolve_vault_dir(root, args.vault)
+    if args.reuse_client:
+        existing, _ = _load_google_creds(vault)
+        if not existing:
+            raise FileNotFoundError(
+                f"No existing google.json in {vault} to reuse; run `google-auth` without --reuse-client first."
+            )
+        client_id, client_secret = str(existing["client_id"]), str(existing["client_secret"])
+    elif args.client_secret_file:
+        src = Path(args.client_secret_file).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(
+                f"Google OAuth client JSON not found: {src}. "
+                "Download a 'Desktop app' OAuth client JSON from "
+                "https://console.cloud.google.com/apis/credentials (or run `google-auth` "
+                "without --client-secret-file to paste Client ID and Client Secret directly)."
+            )
+        client_id, client_secret = parse_google_client_secret(_load_json_dict(src))
+    else:
+        client_id = (args.client_id or "").strip() or input("Google OAuth Client ID: ").strip()
+        client_secret = getpass.getpass("Google OAuth Client Secret: ").strip()
+        if not client_id or not client_secret:
+            raise ValueError("Both Google client_id and client_secret are required.")
+
+    scopes = [s.strip() for s in args.scopes.split(",") if s.strip()] if args.scopes else list(DEFAULT_GOOGLE_SCOPES)
+    refresh_token, access_token = _run_google_oauth_loopback(
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=scopes,
+        label="Google (Gmail + Drive)",
+        timeout=args.timeout,
+        no_browser=bool(args.no_browser),
+        quiet=bool(args.json),
+    )
 
     account = ""
     if access_token:
@@ -2337,8 +2392,70 @@ def cmd_google_auth(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     else:
         who = f" ({account})" if account else ""
-        print(f"Saved locked Google OAuth credentials{who} -> {dest}")
-        print("Every local seat now shares Gmail + Drive + YouTube access through publish_gate.py.")
+        print(f"Saved locked Google Workspace credentials{who} -> {dest}")
+        print("Next for YouTube uploads: run `publish_gate.py youtube-auth` (reuses this Client ID automatically).")
+    return 0
+
+
+def cmd_youtube_auth(args: argparse.Namespace) -> int:
+    root = hzm_paths.discover_root(args.root)
+    vault = resolve_vault_dir(root, args.vault)
+    if args.client_secret_file:
+        src = Path(args.client_secret_file).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"Google OAuth client JSON not found: {src}")
+        client_id, client_secret = parse_google_client_secret(_load_json_dict(src))
+    elif args.client_id:
+        client_id = args.client_id.strip()
+        client_secret = getpass.getpass("Google OAuth Client Secret: ").strip()
+    else:
+        existing, _ = _load_google_creds(vault)
+        if existing:
+            client_id, client_secret = str(existing["client_id"]), str(existing["client_secret"])
+        else:
+            client_id = input("Google OAuth Client ID: ").strip()
+            client_secret = getpass.getpass("Google OAuth Client Secret: ").strip()
+    if not client_id or not client_secret:
+        raise ValueError("Both Google client_id and client_secret are required.")
+
+    scopes = list(DEFAULT_YOUTUBE_SCOPES)
+    refresh_token, access_token = _run_google_oauth_loopback(
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=scopes,
+        label="YouTube (upload + channel check)",
+        timeout=args.timeout,
+        no_browser=bool(args.no_browser),
+        quiet=bool(args.json),
+    )
+
+    channel = ""
+    if access_token:
+        yt_check = _verify_youtube_live(access_token)
+        if yt_check.get("ok"):
+            channel = str(yt_check.get("detail") or "")
+
+    stored = {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "channel": channel,
+        "scopes": scopes,
+        "configured_utc": hzm_paths.utc_now_str(),
+    }
+    dest = _write_locked_vault_json(vault, "youtube.json", stored)
+    report = {
+        "saved": str(dest),
+        "channel": channel,
+        "scopes": scopes,
+        "shared_across_seats": True,
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        who = f" ({channel})" if channel else ""
+        print(f"Saved locked YouTube credentials{who} -> {dest}")
+        print("Every local seat now has direct YouTube upload access through publish_gate.py.")
     return 0
 
 
@@ -2909,16 +3026,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gauth = sub.add_parser(
         "google-auth",
-        help="Run localhost OAuth 2.0 + PKCE login to share Gmail, Drive & YouTube across all seats.",
+        help="Run localhost OAuth 2.0 + PKCE login to share Gmail & Drive across all seats.",
     )
     p_gauth.add_argument("--reuse-client", action="store_true", help="Reuse client_id/secret already in google.json.")
     p_gauth.add_argument("--client-secret-file", default="", help="Google Cloud Desktop OAuth client JSON file.")
     p_gauth.add_argument("--client-id", default="", help="Google OAuth Client ID (if not using JSON file).")
-    p_gauth.add_argument("--scopes", default="", help="Comma-separated OAuth scopes (defaults to Gmail + Drive + YouTube).")
+    p_gauth.add_argument("--scopes", default="", help="Comma-separated OAuth scopes (defaults to Gmail + Drive).")
     p_gauth.add_argument("--timeout", type=int, default=180, help="Seconds to wait for browser callback.")
     p_gauth.add_argument("--no-browser", action="store_true", help="Print auth URL without launching browser.")
     p_gauth.add_argument("--json", action="store_true")
     p_gauth.set_defaults(func=cmd_google_auth)
+
+    p_yauth = sub.add_parser(
+        "youtube-auth",
+        help="Run separate YouTube OAuth 2.0 + PKCE login (reuses google.json client_id/secret automatically).",
+    )
+    p_yauth.add_argument("--client-secret-file", default="", help="Optional Google Cloud Desktop OAuth client JSON.")
+    p_yauth.add_argument("--client-id", default="", help="Optional Google OAuth Client ID.")
+    p_yauth.add_argument("--timeout", type=int, default=180, help="Seconds to wait for browser callback.")
+    p_yauth.add_argument("--no-browser", action="store_true", help="Print auth URL without launching browser.")
+    p_yauth.add_argument("--json", action="store_true")
+    p_yauth.set_defaults(func=cmd_youtube_auth)
 
     p_pin = sub.add_parser("set-approval-pin", help="Seal live publish calls behind a human-typed PBKDF2 PIN.")
     p_pin.add_argument("--json", action="store_true")

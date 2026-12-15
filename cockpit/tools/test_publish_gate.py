@@ -455,10 +455,11 @@ def test_claude_audit_findings_1_to_6(
     root, vault, state = _setup_dirs(tmp_path)
     vault.mkdir()
 
-    # Finding 4: least-privilege Google scopes (no unused *.readonly for gmail/drive, includes youtube.upload)
+    # Finding 4: least-privilege Google scopes (no unused *.readonly for gmail/drive, YouTube split to avoid Drive/YouTube conflict)
     assert "https://www.googleapis.com/auth/gmail.readonly" not in publish_gate.DEFAULT_GOOGLE_SCOPES
     assert "https://www.googleapis.com/auth/drive.readonly" not in publish_gate.DEFAULT_GOOGLE_SCOPES
-    assert publish_gate.YOUTUBE_UPLOAD_SCOPE in publish_gate.DEFAULT_GOOGLE_SCOPES
+    assert publish_gate.YOUTUBE_UPLOAD_SCOPE not in publish_gate.DEFAULT_GOOGLE_SCOPES
+    assert publish_gate.YOUTUBE_UPLOAD_SCOPE in publish_gate.DEFAULT_YOUTUBE_SCOPES
 
     # Finding 6: emoji/CJK count as 2 in X weighted length, and moltbook rejected at stage time
     assert publish_gate.x_weighted_length("hi 🚀") == 5  # 'h'(1)+'i'(1)+' '(1)+'🚀'(2)
@@ -690,15 +691,15 @@ def test_x_intent_facebook_youtube_and_orcid_drivers(
     assert opub["delivery"] == "bibtex_export"
     assert Path(opub["remote_id"]).is_file()
 
-    # 3. YouTube resumable upload + actual_privacy readback
-    (vault / "google.json").write_text(
+    # 3. YouTube resumable upload + actual_privacy readback (dedicated youtube.json)
+    (vault / "youtube.json").write_text(
         json.dumps(
             {
                 "client_id": "cid",
                 "client_secret": "csec",
                 "refresh_token": "rtok",
-                "account": "owner@example.com",
-                "scopes": list(publish_gate.DEFAULT_GOOGLE_SCOPES),
+                "channel": "Channel 'Demo'",
+                "scopes": list(publish_gate.DEFAULT_YOUTUBE_SCOPES),
             }
         ),
         encoding="utf-8",
