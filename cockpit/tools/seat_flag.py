@@ -1088,7 +1088,7 @@ def _packet_campaign_slice(
         my_items: list[dict] = []
         eligible: list[dict] = []
         try:
-            freezes = campaign.freeze_view(ctx.root, now)
+            freezes = campaign.freeze_view(ctx.root, now) if hasattr(campaign, "freeze_view") else None
         except (OSError, ValueError, TypeError, KeyError):
             freezes = None  # freeze_conflicts below hits the same error and falls back
         for item in sorted(items.values(), key=campaign._sort_key):
@@ -1133,7 +1133,11 @@ def _packet_campaign_slice(
             if owner and independence_issue(root, owner, seat):
                 continue
             try:
-                frozen = bool(campaign.freeze_conflicts(ctx.root, seat, item["scopes"], now, freezes))
+                frozen = bool(
+                    campaign.freeze_conflicts(ctx.root, seat, item["scopes"], now, freezes)
+                    if freezes is not None
+                    else campaign.freeze_conflicts(ctx.root, seat, item["scopes"], now)
+                )
             except (OSError, ValueError, TypeError, KeyError):
                 frozen = any(
                     str(fr.get("seat") or "").lower() != seat_low
