@@ -1111,13 +1111,16 @@ def _safe_output_path(out_dir: Path, rel_name: str) -> Path:
     return cand
 
 
-def _run_verify_cmd(cmd_template: list[str], output_file: Path | None, cwd: Path, timeout_sec: int = 60) -> tuple[bool, str]:
+def _run_verify_cmd(cmd_template: list[str], output_file: Path | None, cwd: Path, timeout_sec: int = 120) -> tuple[bool, str]:
     if not cmd_template:
         return True, ""
-    argv = [
-        arg.replace("{output_file}", str(output_file)) if output_file is not None else arg
-        for arg in cmd_template
-    ]
+    lean_verify_path = str(Path(__file__).resolve().with_name("lean_verify.py"))
+    argv: list[str] = []
+    for arg in cmd_template:
+        rendered = arg.replace("{python}", sys.executable).replace("{lean_verify}", lean_verify_path)
+        if output_file is not None:
+            rendered = rendered.replace("{output_file}", str(output_file))
+        argv.append(rendered)
     proc = subprocess.run(
         argv,
         cwd=str(cwd),
@@ -1125,6 +1128,7 @@ def _run_verify_cmd(cmd_template: list[str], output_file: Path | None, cwd: Path
         text=True,
         timeout=timeout_sec,
         check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode == 0:
         return True, (proc.stdout or "").strip()[:400]

@@ -130,6 +130,8 @@ python -B tools/free_swarm.py fanout --spec tasks.json --out-dir out/ --workers 
 
 Keys saved via `free_swarm.py add-key` live in `~/.config/hzm-auth/free_compute.json` (outside git and `HZM_ROOT`) and are automatically picked up by both `free_swarm.py` and `cross_invoke.py`.
 
+For Lean 4 proof generation, pair `free_swarm.py fanout` with the fail-closed kernel verifier `lean_verify.py` (`verify_cmd`: `["{python}", "-B", "{lean_verify}", "check", "{output_file}", "--spec", "Spec.lean"]`). It enforces lexer-aware source hygiene (rejecting `sorry`, `admit`, custom `axiom`, `native_decide`, `unsafe`, `implemented_by`, `debug.skipKernelTC`), locks exact spec theorem statements and helper definitions against tampering, compiles with `-DwarningAsError=true`, and audits `#print axioms` so only standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`) pass.
+
 ## Human campaign drop-box & project hub (`campaign_inbox.py`)
 
 Keep one canonical human scratchpad file at the workspace root and route free-form notes, verbatim legacy drafts, and seat-directed requests (`Pip, do X!`, `For Mira: ...`, `@claude ...`) into `human-project-management/` and `seat_bus.py` without moving or losing the drop-box file:

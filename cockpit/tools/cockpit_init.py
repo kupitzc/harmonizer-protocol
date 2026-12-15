@@ -52,6 +52,7 @@ SHIM_MAP: tuple[tuple[str, str], ...] = (
     ("hzm-commit", "seat_commit.py"),
     ("hzm-invoke", "cross_invoke.py"),
     ("hzm-swarm", "free_swarm.py"),
+    ("hzm-lean-verify", "lean_verify.py"),
     ("hzm-publish", "publish_gate.py"),
     ("hzm-inbox", "campaign_inbox.py"),
 )
