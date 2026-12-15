@@ -200,7 +200,18 @@ def test_install_shims_windows_posix_and_idempotent_shell_rc(
     assert win_res["platform"] == "windows"
     hud_cmd = (win_bin / "hzm-hud.cmd").read_text(encoding="utf-8")
     assert "--detach" in hud_cmd and "--stop" in hud_cmd
-    assert "menu_check.py" in (win_bin / "hzm-menu-check.cmd").read_text(encoding="utf-8")
+    if (TOOLS_DIR / "menu_check.py").is_file():
+        assert "menu_check.py" in (win_bin / "hzm-menu-check.cmd").read_text(encoding="utf-8")
+    else:
+        synth_win = tmp_path / "synth_win"
+        cockpit_init.install_shims(
+            tools_dir=tmp_path / "synth_tools",
+            root=root,
+            vault=vault,
+            bin_dir=synth_win,
+            platform_name="nt",
+        )
+        assert "menu_check.py" in (synth_win / "hzm-menu-check.cmd").read_text(encoding="utf-8")
 
     # Refuse bin-dir inside a Git repository
     bad_git = tmp_path / "git_bin"
