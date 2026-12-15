@@ -428,3 +428,22 @@ def test_probe_and_x_auth_never_echo_secrets(
     domains = {d["domain"]: d for d in json.loads(probe_out)["domains"]}
     assert domains["x"]["status"] == "ready"
     assert domains["x"]["shared_across_seats"] is True
+
+
+def test_missing_auth_files_report_file_not_found(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, vault, _ = _setup_dirs(tmp_path)
+    missing = tmp_path / "does_not_exist.json"
+
+    rc = publish_gate.main(
+        ["--root", str(root), "--vault", str(vault), "google-auth", "--client-secret-file", str(missing)]
+    )
+    assert rc == 2
+    assert "not found" in capsys.readouterr().err.lower()
+
+    rc = publish_gate.main(
+        ["--root", str(root), "--vault", str(vault), "x-auth", "--from-file", str(missing)]
+    )
+    assert rc == 2
+    assert "not found" in capsys.readouterr().err.lower()

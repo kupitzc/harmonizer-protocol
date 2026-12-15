@@ -1218,6 +1218,8 @@ def cmd_x_auth(args: argparse.Namespace) -> int:
     vault = resolve_vault_dir(root, args.vault)
     if args.from_file:
         src_path = Path(args.from_file).expanduser().resolve()
+        if not src_path.is_file():
+            raise FileNotFoundError(f"X credentials file not found: {src_path}")
         data = _load_json_dict(src_path)
         creds = {
             k: str(data.get(k) or "").strip()
@@ -1268,6 +1270,13 @@ def cmd_google_auth(args: argparse.Namespace) -> int:
     vault = resolve_vault_dir(root, args.vault)
     if args.client_secret_file:
         src = Path(args.client_secret_file).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(
+                f"Google OAuth client JSON not found: {src}. "
+                "Download a 'Desktop app' OAuth client JSON from "
+                "https://console.cloud.google.com/apis/credentials (or run `google-auth` "
+                "without --client-secret-file to paste Client ID and Client Secret directly)."
+            )
         client_id, client_secret = parse_google_client_secret(_load_json_dict(src))
     else:
         client_id = (args.client_id or "").strip() or input("Google OAuth Client ID: ").strip()
