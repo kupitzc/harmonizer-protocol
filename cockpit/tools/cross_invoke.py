@@ -647,9 +647,48 @@ def resolve_adapter(root: Path, seat: str, *, driver_override: str | None = None
 
 def _caller_model_family(root: Path, from_seat: str) -> str:
     try:
-        return resolve_adapter(root, from_seat).model_family
+        return _effective_model_family(resolve_adapter(root, from_seat))
     except (OSError, ValueError, TypeError, KeyError):
         return "unknown"
+
+
+AMBIGUOUS_FAMILIES = frozenset({"unknown", "multi_vendor", "openrouter"})
+LOCAL_CLI_MODEL_PREFIXES = ("ollama/", "ollama_chat/", "local/")
+
+
+def _infer_family_from_model(model: str | None) -> str | None:
+    if not model:
+        return None
+    low = model.strip().lower()
+    if low.startswith(("ollama/", "ollama_chat/", "local/")):
+        return "local_oss"
+    if low.startswith(("google/", "gemini/", "vertex_ai/gemini", "gemini-")):
+        return "google"
+    if low.startswith(("anthropic/", "claude/", "claude-")):
+        return "anthropic"
+    if low.startswith(("openai/", "azure/", "gpt-", "o1", "o3", "o4", "codex")):
+        return "openai"
+    if low.startswith(("deepseek/", "deepseek-")) or "/deepseek-" in low:
+        return "deepseek"
+    if low.startswith(("x-ai/", "xai/", "grok-")) or "/grok-" in low:
+        return "xai"
+    if low.startswith(("moonshot/", "moonshotai/", "kimi-")) or "/kimi-" in low:
+        return "moonshot"
+    if low.startswith(("mistral/", "mistralai/", "codestral", "mixtral")):
+        return "mistral"
+    if low.startswith(("qwen/", "alibaba/", "qwen-")) or "/qwen" in low:
+        return "qwen"
+    if low.startswith(("meta-llama/", "llama-", "groq/llama")):
+        return "meta_llama"
+    return None
+
+
+def _effective_model_family(spec: AdapterSpec) -> str:
+    fam = (spec.model_family or "unknown").strip().lower()
+    if fam not in AMBIGUOUS_FAMILIES:
+        return fam
+    inferred = _infer_family_from_model(spec.model)
+    return inferred or fam
 
 
 def build_prompt_envelope(
@@ -1020,12 +1059,26 @@ def _validate_api_base_url(base_url: str, hosting: str) -> str:
     return base_url.rstrip("/")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects on API calls so Bearer tokens cannot leak across hosts or downgrade to HTTP."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise PolicyRefusalError(
+            f"Refusing HTTP {code} redirect on openai_compat_api endpoint to protect API credentials."
+        )
+
+
+def _resolve_api_endpoint(base_url: str, hosting: str) -> str:
+    clean_base = _validate_api_base_url(base_url, hosting)
+    return clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
+
+
 def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int) -> tuple[str, str | None, dict[str, Any]]:
     if not spec.base_url:
         raise RuntimeError(f"openai_compat_api adapter {spec.seat!r} requires base_url")
     if not spec.model:
         raise RuntimeError(f"openai_compat_api adapter {spec.seat!r} requires model")
-    clean_base = _validate_api_base_url(spec.base_url, spec.hosting)
+    endpoint = _resolve_api_endpoint(spec.base_url, spec.hosting)
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if spec.api_key_env:
         token = os.environ.get(spec.api_key_env, "").strip()
@@ -1036,16 +1089,18 @@ def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int
         "model": spec.model,
         "messages": [{"role": "user", "content": prompt}],
     }
-    endpoint = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(body).encode("utf-8"),
         method="POST",
         headers=headers,
     )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with opener.open(req, timeout=timeout_sec) as resp:
             parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except PolicyRefusalError:
+        raise
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:800]
         raise RuntimeError(f"HTTP {exc.code} from {spec.seat} ({endpoint}): {detail}") from exc
@@ -1216,11 +1271,19 @@ def invoke_seat(
             f"Privacy firewall: {repo_id!r} uses a local_only workspace; refusing non-local driver {spec.driver!r} for seat {target!r}. "
             "Route local_only shards to a hosting='local' adapter (e.g. ollama_cli)."
         )
+    if vis == "local_only" and spec.driver in ("opencode_cli", "aider_cli"):
+        model_low = (spec.model or "").strip().lower()
+        if not model_low.startswith(LOCAL_CLI_MODEL_PREFIXES):
+            raise PolicyRefusalError(
+                f"Privacy firewall: {spec.driver!r} on local_only repo {repo_id!r} requires an explicit local model prefix "
+                f"({', '.join(LOCAL_CLI_MODEL_PREFIXES)}), got {spec.model!r}."
+            )
     if vis == "public" and "private-voice" in prompt.lower():
         raise PolicyRefusalError("Privacy firewall: refusing to pass private voice reference on a public repo.")
     check_safe_text([subject or "", prompt, *(coords or []), *(refs or [])], allow_local_paths=(vis == "local_only"))
 
     # 6. Auditor role hard invariants (BEAST_MODE_SWARM_PROTOCOL)
+    eff_target_family = _effective_model_family(spec)
     if role == "auditor":
         if mode != "read-only":
             raise PolicyRefusalError("Auditor role must run in mode='read-only'.")
@@ -1233,8 +1296,13 @@ def invoke_seat(
                 f"Adapter {target!r} ({spec.driver}) does not enforce read-only isolation at launch. "
                 "Use an enforceable read-only adapter or run inside an isolated read-only snapshot."
             )
+        if spec.model_family in ("multi_vendor", "openrouter") and eff_target_family in AMBIGUOUS_FAMILIES:
+            raise PolicyRefusalError(
+                f"Cross-model audit disjointness requires a concrete provider model family for gateway/multi-vendor "
+                f"adapter {target!r}; pass --model <provider/model> (got {spec.model!r})."
+            )
         caller_family = _caller_model_family(root, caller)
-        if caller_family != "unknown" and spec.model_family != "unknown" and caller_family == spec.model_family:
+        if caller_family != "unknown" and eff_target_family not in AMBIGUOUS_FAMILIES and caller_family == eff_target_family:
             raise PolicyRefusalError(
                 f"Cross-model audit disjointness violated: caller {caller!r} and auditor {target!r} "
                 f"share model_family={caller_family!r}."
@@ -1263,11 +1331,20 @@ def invoke_seat(
     output_file = run_dir / "last_message.txt"
 
     cmd_preview: list[str] | None = None
+    planned_request: dict[str, Any] | None = None
     input_format = "stdin"
     if spec.driver == "openai_compat_api":
         if not spec.base_url:
             raise ValueError(f"openai_compat_api adapter {spec.seat!r} requires base_url")
-        _validate_api_base_url(spec.base_url, spec.hosting)
+        endpoint_preview = _resolve_api_endpoint(spec.base_url, spec.hosting)
+        planned_request = {
+            "method": "POST",
+            "endpoint": endpoint_preview,
+            "model": spec.model,
+            "effective_model_family": eff_target_family,
+            "api_key_env": spec.api_key_env,
+            "redirects": "disabled",
+        }
     elif spec.driver not in ("agy_service", "mailbox_bridge"):
         cmd_preview, input_format = build_driver_command(
             spec,
@@ -1320,6 +1397,7 @@ def invoke_seat(
             "max_nested": max_nested,
             "adapter": spec.to_dict(),
             "planned_cmd": cmd_preview,
+            "planned_request": planned_request,
             "envelope_preview": envelope_text,
             "project_guide_sha256": guide_hashes,
             "timestamp_utc": utc_now_str(),
@@ -1441,6 +1519,10 @@ def invoke_seat(
                 status = "FAILED"
                 exit_code = 1
                 error_text = "The API endpoint returned an empty reply."
+        except PolicyRefusalError:
+            if metered:
+                alloc_watch.release_reservation(root, spec.model_family, run_id)
+            raise
         except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
             status = "FAILED"
             exit_code = 1
@@ -1646,7 +1728,10 @@ def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:
         f"depth={payload.get('depth')}/{payload.get('max_depth')})"
     )
     if st == "DRY_RUN":
-        print(f"  planned_cmd: {payload.get('planned_cmd')}")
+        if payload.get("planned_request"):
+            print(f"  planned_request: {payload.get('planned_request')}")
+        else:
+            print(f"  planned_cmd: {payload.get('planned_cmd')}")
     elif st == "QUEUED_MANUAL" and payload.get("packet_text"):
         print(payload["packet_text"])
     elif payload.get("reply_text"):

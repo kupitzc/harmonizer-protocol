@@ -519,11 +519,69 @@ def test_opencode_and_aider_driver_builders_and_parsers(tmp_path: Path) -> None:
     cross_invoke.register_adapter(
         root, cross_invoke.AdapterSpec(seat="oc-aud", driver="opencode_cli", binary="/bin/opencode", model_family="deepseek"),
     )
-    with pytest.raises(cross_invoke.PolicyRefusalError, match="does not enforce read-only"):
-        cross_invoke.invoke_seat(
-            root, from_seat="neon", to_seat="oc-aud", repo_arg="priv-proj",
-            prompt="Audit", role="auditor", mode="read-only", authorized_by="colin",
+    cross_invoke.register_adapter(
+        root, cross_invoke.AdapterSpec(seat="ai-aud", driver="aider_cli", binary="/bin/aider", model_family="deepseek"),
+    )
+    for bad_seat in ("oc-aud", "ai-aud"):
+        with pytest.raises(cross_invoke.PolicyRefusalError, match="does not enforce read-only"):
+            cross_invoke.invoke_seat(
+                root, from_seat="neon", to_seat=bad_seat, repo_arg="priv-proj",
+                prompt="Audit", role="auditor", mode="read-only", authorized_by="colin",
+            )
+
+    # Local-only firewall blocks cloud opencode/aider AND blocks misclassified hosting='local' without local model prefix
+    for drv, seat in (("opencode_cli", "oc-loc"), ("aider_cli", "ai-loc")):
+        cross_invoke.register_adapter(
+            root, cross_invoke.AdapterSpec(seat=seat, driver=drv, binary=f"/bin/{drv}", hosting="local", model="deepseek/deepseek-chat"),
         )
+        with pytest.raises(cross_invoke.PolicyRefusalError, match="explicit local model prefix"):
+            cross_invoke.invoke_seat(
+                root, from_seat="neon", to_seat=seat, repo_arg="local-secret",
+                prompt="Read private", authorized_by="colin", dry_run=True,
+            )
+        # With explicit ollama/ model prefix, dry-run passes local_only firewall
+        dr_ok = cross_invoke.invoke_seat(
+            root, from_seat="neon", to_seat=seat, repo_arg="local-secret",
+            prompt="Read private", model_override="ollama/qwen3:14b", authorized_by="colin", dry_run=True,
+        )
+        assert dr_ok["status"] == "DRY_RUN"
+
+    # Gateway/multi-vendor cross-family auditor disjointness resolves underlying provider family and fails closed if ambiguous
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(
+            seat="gw-or",
+            driver="openai_compat_api",
+            base_url="https://openrouter.ai/api/v1",
+            api_key_env="HZM_TEST_OR_KEY",
+            model="custom/opaque-alias",
+            model_family="openrouter",
+            hosting="cloud",
+        ),
+    )
+    with pytest.raises(cross_invoke.PolicyRefusalError, match="concrete provider model family"):
+        cross_invoke.invoke_seat(
+            root, from_seat="neon", to_seat="gw-or", repo_arg="priv-proj",
+            prompt="Audit", role="auditor", mode="read-only", authorized_by="colin", dry_run=True,
+        )
+    # Same underlying family (google/gemini) routed through openrouter is blocked when caller is neon (google)!
+    with pytest.raises(cross_invoke.PolicyRefusalError, match="Cross-model audit disjointness violated"):
+        cross_invoke.invoke_seat(
+            root, from_seat="neon", to_seat="gw-or", repo_arg="priv-proj",
+            prompt="Audit", role="auditor", mode="read-only", model_override="google/gemini-2.5-pro",
+            authorized_by="colin", dry_run=True,
+        )
+    # Disjoint underlying family (deepseek/deepseek-r1) passes and exposes planned_request in dry-run
+    dr_or = cross_invoke.invoke_seat(
+        root, from_seat="neon", to_seat="gw-or", repo_arg="priv-proj",
+        prompt="Audit", role="auditor", mode="read-only", model_override="deepseek/deepseek-r1",
+        authorized_by="colin", dry_run=True,
+    )
+    assert dr_or["status"] == "DRY_RUN"
+    assert dr_or["planned_request"]["method"] == "POST"
+    assert dr_or["planned_request"]["endpoint"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert dr_or["planned_request"]["effective_model_family"] == "deepseek"
+    assert dr_or["planned_request"]["redirects"] == "disabled"
 
 
 def test_openai_compat_api_security_and_local_loopback_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -540,13 +598,26 @@ def test_openai_compat_api_security_and_local_loopback_audit(tmp_path: Path, mon
     with pytest.raises(cross_invoke.PolicyRefusalError, match="loopback"):
         cross_invoke._validate_api_base_url("http://192.168.1.50:11434/v1", "local")
 
-    # 2. Spin up local mock OpenAI-compatible server on 127.0.0.1
+    # 2. Spin up local mock OpenAI-compatible server on 127.0.0.1 supporting /v1, /redirect, and /err429
     seen_headers: dict[str, str] = {}
 
     class MockHandler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             raw = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path.startswith("/redirect"):
+                self.send_response(302)
+                self.send_header("Location", "http://evil.invalid/steal")
+                self.end_headers()
+                return
+            if self.path.startswith("/err429"):
+                blob = json.dumps({"error": "rate limit exceeded"}).encode("utf-8")
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+                return
             seen_headers["auth"] = self.headers.get("Authorization", "")
             seen_headers["model"] = raw.get("model", "")
             reply = {
@@ -570,7 +641,8 @@ def test_openai_compat_api_security_and_local_loopback_audit(tmp_path: Path, mon
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        monkeypatch.setenv("HZM_MOCK_TEST_KEY", "tok-test-999")
+        secret_tok = "tok-test-never-persist-999"
+        monkeypatch.setenv("HZM_MOCK_TEST_KEY", secret_tok)
         cross_invoke.register_adapter(
             root,
             cross_invoke.AdapterSpec(
@@ -597,8 +669,60 @@ def test_openai_compat_api_security_and_local_loopback_audit(tmp_path: Path, mon
         assert res["status"] == "COMPLETED"
         assert res["reply_text"] == "MOCK_API_AUDIT_OK"
         assert res["remote_session_id"] == "chatcmpl-mock-1"
-        assert seen_headers["auth"] == "Bearer tok-test-999"
+        assert seen_headers["auth"] == f"Bearer {secret_tok}"
         assert seen_headers["model"] == "mock-r1"
+        # Raw API secret MUST NEVER be persisted in registry, request.json, or receipt.json
+        for persisted in (
+            cross_invoke.adapters_registry_path(root),
+            Path(res["receipt_path"]),
+            Path(res["receipt_path"]).with_name("request.json"),
+        ):
+            assert secret_tok not in persisted.read_text(encoding="utf-8")
+
+        # HTTP 302 redirect is refused immediately (PolicyRefusalError) to prevent credential leakage
+        cross_invoke.register_adapter(
+            root,
+            cross_invoke.AdapterSpec(
+                seat="mock-redir",
+                driver="openai_compat_api",
+                base_url=f"http://127.0.0.1:{port}/redirect",
+                api_key_env="HZM_MOCK_TEST_KEY",
+                model="mock-r1",
+                model_family="local_oss",
+                hosting="local",
+            ),
+        )
+        with pytest.raises(cross_invoke.PolicyRefusalError, match="Refusing HTTP 302 redirect"):
+            cross_invoke.invoke_seat(
+                root, from_seat="neon", to_seat="mock-redir", repo_arg="priv-proj",
+                prompt="Test redirect", authorized_by="colin",
+            )
+
+        # HTTP 429 and missing API key env var surface clean FAILED receipts
+        cross_invoke.register_adapter(
+            root,
+            cross_invoke.AdapterSpec(
+                seat="mock-429",
+                driver="openai_compat_api",
+                base_url=f"http://127.0.0.1:{port}/err429",
+                api_key_env="HZM_MOCK_TEST_KEY",
+                model="mock-r1",
+                model_family="local_oss",
+                hosting="local",
+            ),
+        )
+        res_429 = cross_invoke.invoke_seat(
+            root, from_seat="neon", to_seat="mock-429", repo_arg="priv-proj",
+            prompt="Test 429", authorized_by="colin",
+        )
+        assert res_429["status"] == "FAILED" and "HTTP 429" in res_429["error"]
+
+        monkeypatch.delenv("HZM_MOCK_TEST_KEY", raising=False)
+        res_nokey = cross_invoke.invoke_seat(
+            root, from_seat="neon", to_seat="mock-local-api", repo_arg="local-secret",
+            prompt="No key", authorized_by="colin",
+        )
+        assert res_nokey["status"] == "FAILED" and "Missing API key" in res_nokey["error"]
 
         # Cloud openai_compat_api is blocked on local_only repos and refuses workspace-write
         cross_invoke.register_adapter(
