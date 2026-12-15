@@ -159,11 +159,11 @@ def render_live_alloc_markdown(state: dict[str, Any], now: datetime | None = Non
     lines.extend(
         [
             "",
-            "## Self-Monitoring & Burn-Control Protocol",
+            "## Self-Monitoring & Burn-Control Protocol (Silent by Default)",
             "- **Human calibration (`cockpit_hud.py` / `alloc_watch.py set`):** 1-tap `5H TAP` or `CALIBRATE %` (with optional burn-budget note) rewrites `alloc_state.json` and this file immediately.",
-            "- **Inbound (`seat_flag.py start`):** automatically reserves 1 estimated run and alerts if remaining capacity is in `WARN` / `CRITICAL` / `EXHAUSTED`.",
-            "- **Outbound (`seat_flag.py stop`):** automatically settles the run (updating remaining `%` and rewriting this file); pass `--alloc-pct <0-100>` (and optional `--alloc-reset-hours <H>` / `--alloc-note \"...\"`) anytime a seat observes a fresh real quota reading.",
-            "- **Scaling discipline:** when a platform approaches its budget note or `WARN`/`CRITICAL`, shift bounded subtasks to `free_swarm.py` (free tiers / contributed donor nodes / local Ollama) or pause and ask the human before burning further.",
+            "- **Silent on routine turns:** small `gsd` (`fast_solo`) runs skip alloc tracking and print zero chatter to avoid burning tokens or double-counting syncs.",
+            "- **Engaged on big tasks (`--mode beast` / `--mode do-it-right` / `--alloc-track`):** inbound `seat_flag.py start` reserves 1 run (warning only on `WARN`/`CRITICAL`/`EXHAUSTED`); outbound `seat_flag.py stop` settles it (pass `--alloc-pct <0-100>` / `--alloc-note` to push a fresh real reading back into the HUD).",
+            "- **Scaling discipline:** before big multi-step waves, read this file once and shift bounded subtasks to `free_swarm.py` (free tiers / contributed donor nodes / local Ollama) whenever approaching a budget note or warning floor.",
             "",
         ]
     )

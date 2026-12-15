@@ -634,7 +634,23 @@ def test_inbound_start_and_outbound_stop_update_live_alloc_doc(tmp_path):
 
     alloc_watch.set_anchor(tmp_path, platform="neon", remaining_pct=100.0, reset_in_hours=5.0, source="cockpit_hud")
 
-    code, started = _run(tmp_path, ["start", "--repo", "sample", "--seat", "neon", "--task", "Check burn tracking"])
+    # Routine GSD / small turn stays silent by default (no burn double-count, no extra alloc chatter)
+    code_gsd, gsd_started = _run(
+        tmp_path, ["start", "--repo", "sample", "--seat", "neon", "--mode", "gsd", "--task", "Small tweak"]
+    )
+    assert code_gsd == 0
+    assert "alloc" not in gsd_started
+    code_gsd_stop, gsd_stopped = _run(
+        tmp_path,
+        ["stop", "--repo", "sample", "--seat", "neon", "--run-id", gsd_started["flag"]["run_id"], "--knows", "Done"],
+    )
+    assert code_gsd_stop == 0
+    assert "alloc" not in gsd_stopped
+
+    # Big task (--mode beast or --mode do-it-right or --alloc-track) engages automatic reserve/settle
+    code, started = _run(
+        tmp_path, ["start", "--repo", "sample", "--seat", "neon", "--mode", "beast", "--task", "Big campaign"]
+    )
     assert code == 0
     run_id = started["flag"]["run_id"]
     assert started["alloc"]["platform"] == "google"

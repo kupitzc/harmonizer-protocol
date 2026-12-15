@@ -805,9 +805,21 @@ def _alloc_summary(root: Path, brief: bool) -> dict | None:
         return {"error": str(exc)}
 
 
+BIG_ALLOC_MODES = frozenset({"audit_prep", "campaign_multi_agent"})
+
+
 def _sync_flag_alloc(root: Path, args: argparse.Namespace, seat_name: str, record: dict) -> dict | None:
-    """Update alloc_watch & audit_lane/LIVE_ALLOC.md automatically on start/stop/plant."""
+    """Update alloc_watch & audit_lane/LIVE_ALLOC.md only on big runs or explicit calibration.
+
+    Silent by default on routine fast_solo (gsd) turns so tracking never burns tokens
+    or double-counts multi-repo syncs. Engages automatically on do-it-right / beast runs,
+    explicit --alloc-track, or explicit --alloc-pct.
+    """
     alloc_pct = getattr(args, "alloc_pct", None)
+    force_track = bool(getattr(args, "alloc_track", False))
+    big_mode = str(record.get("mode") or "") in BIG_ALLOC_MODES
+    if alloc_pct is None and not force_track and not big_mode:
+        return None
     reset_h = getattr(args, "alloc_reset_hours", None)
     note = getattr(args, "alloc_note", None) or ""
     if alloc_pct is None and not (root / "audit_lane").is_dir():
@@ -1253,7 +1265,7 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
         elif alloc and alloc.get("summary_line"):
             tag = " [ALERT]" if alloc.get("alerts") else ""
             print(f"Alloc{tag}: {alloc['summary_line']}")
-            if alloc.get("live_alloc_path"):
+            if alloc.get("live_alloc_path") and (alloc.get("alerts") or not payload.get("brief")):
                 print(f"  Live alloc file: {alloc['live_alloc_path']}")
         if payload.get("project_delta_path"):
             dstate = payload.get("delta_state") or "unknown"
@@ -1352,6 +1364,11 @@ def build_parser() -> argparse.ArgumentParser:
         )
         pp.add_argument("--alloc-reset-hours", type=float, help="Optional reset countdown in hours with --alloc-pct")
         pp.add_argument("--alloc-note", default="", help="Optional burn/budget note stored with --alloc-pct")
+        pp.add_argument(
+            "--alloc-track",
+            action="store_true",
+            help="Explicitly engage alloc_watch reserve/settle tracking on a non-beast/non-do-it-right run",
+        )
         pp.add_argument(
             "--no-alloc-track",
             action="store_true",
