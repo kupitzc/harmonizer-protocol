@@ -106,6 +106,19 @@ python -B tools/publish_gate.py stage --domain x --seat writer --text "Release s
 python -B tools/publish_gate.py publish --id PACKET_ID --authorized-by Owner --confirm-hash HASH_PREFIX
 ```
 
+## Free-compute execution swarmer (`free_swarm.py`)
+
+Offload clearly specified, self-contained coding, test-generation, or formatting subtasks across all armed free-tier OpenAI-compatible vendors (local Ollama GPU plus Groq, Cerebras, Google AI Studio Gemini, OpenRouter `:free`, NVIDIA NIM, Cloudflare Workers AI, Hugging Face Inference Router, Mistral Experiment, Cohere Trial, SambaNova) with automatic HTTP 429 failover, per-vendor cooldown rotation, optional `verify_cmd` retry loops, and a fail-closed cloud privacy filter (`--privacy local_only` routes strictly to local loopback Ollama):
+
+```sh
+python -B tools/free_swarm.py catalog
+python -B tools/free_swarm.py add-key --vendor groq
+python -B tools/free_swarm.py probe --live
+python -B tools/free_swarm.py fanout --spec tasks.json --out-dir out/ --workers 4
+```
+
+Keys saved via `free_swarm.py add-key` live in `~/.config/hzm-auth/free_compute.json` (outside git and `HZM_ROOT`) and are automatically picked up by both `free_swarm.py` and `cross_invoke.py`.
+
 ## Optional open checks
 
 The free Harmonizer Protocol distribution supplies the separate `hzm` command. From a trusted installation, a human can run `hzm check identity.json --seat writer --seat reviewer --skip-disk --json` on a local HZM identity declaration. Zero means the requested static checks passed. A failed or incomplete check calls for inspecting the stated gap. Follow the upstream instructions for disk checks. A registered seat has no automatic access to a person's records.

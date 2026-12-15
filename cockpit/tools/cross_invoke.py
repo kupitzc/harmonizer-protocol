@@ -518,12 +518,28 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
          "DeepSeek Direct API (read-only auditor; set DEEPSEEK_API_KEY)"),
         ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "deepseek/deepseek-r1", "openrouter",
          "OpenRouter multi-model gateway (read-only auditor; set OPENROUTER_API_KEY)"),
+        ("openrouter-free", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter/free", "openrouter",
+         "OpenRouter :free pool auto-router (set OPENROUTER_API_KEY)"),
         ("grok", "https://api.x.ai/v1", "XAI_API_KEY", "grok-4", "xai",
          "xAI Grok API (read-only auditor; set XAI_API_KEY)"),
-        ("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", "llama-3.3-70b-versatile", "groq",
-         "Groq LPU fast inference API (read-only auditor; set GROQ_API_KEY)"),
+        ("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", "openai/gpt-oss-120b", "groq",
+         "Groq LPU free/fast inference API (set GROQ_API_KEY)"),
+        ("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "gpt-oss-120b", "cerebras",
+         "Cerebras wafer-scale free inference API (set CEREBRAS_API_KEY)"),
+        ("gemini-free", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-2.5-flash", "google",
+         "Google AI Studio free tier (public-safe tasks only; set GEMINI_API_KEY)"),
+        ("nvidia-nim", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", "meta/llama-3.3-70b-instruct", "nvidia",
+         "NVIDIA NIM free developer prototyping API (set NVIDIA_API_KEY)"),
+        ("huggingface", "https://router.huggingface.co/v1", "HF_TOKEN", "Qwen/Qwen2.5-Coder-32B-Instruct", "huggingface",
+         "Hugging Face Inference Router free tier (set HF_TOKEN)"),
+        ("mistral-free", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "mistral-small-latest", "mistral",
+         "Mistral La Plateforme free Experiment tier (set MISTRAL_API_KEY)"),
+        ("cohere-free", "https://api.cohere.ai/compatibility/v1", "COHERE_API_KEY", "command-a-03-2025", "cohere",
+         "Cohere Trial OpenAI-compatible API (set COHERE_API_KEY)"),
+        ("sambanova", "https://api.sambanova.ai/v1", "SAMBANOVA_API_KEY", "Meta-Llama-3.3-70B-Instruct", "sambanova",
+         "SambaNova Cloud RDU inference API (set SAMBANOVA_API_KEY)"),
     ):
-        has_key = bool(os.environ.get(key_env))
+        has_key = bool(_resolve_api_key(key_env))
         record(
             AdapterSpec(
                 seat=api_seat,
@@ -534,10 +550,34 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
                 model_family=family,
                 hosting="cloud",
                 supports_write=False,
-                notes=note if has_key else f"{note} [env {key_env} not set]",
+                notes=note if has_key else f"{note} [env/vault {key_env} not set]",
             ),
             available=has_key,
         )
+    cf_acct = _resolve_api_key("CLOUDFLARE_ACCOUNT_ID")
+    cf_tok = _resolve_api_key("CLOUDFLARE_API_TOKEN")
+    record(
+        AdapterSpec(
+            seat="cloudflare-ai",
+            driver="openai_compat_api",
+            base_url=(
+                f"https://api.cloudflare.com/client/v4/accounts/{urllib.parse.quote(cf_acct, safe='')}/ai/v1"
+                if cf_acct
+                else "https://api.cloudflare.com/client/v4/accounts/UNSET/ai/v1"
+            ),
+            api_key_env="CLOUDFLARE_API_TOKEN",
+            model="@cf/openai/gpt-oss-20b",
+            model_family="cloudflare",
+            hosting="cloud",
+            supports_write=False,
+            notes=(
+                "Cloudflare Workers AI free tier (10k Neurons/day)"
+                if (cf_acct and cf_tok)
+                else "Cloudflare Workers AI free tier [set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN]"
+            ),
+        ),
+        available=bool(cf_acct and cf_tok),
+    )
     if ollama_bin:
         record(
             AdapterSpec(
@@ -1068,6 +1108,30 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+def _resolve_api_key(key_env: str) -> str:
+    """Read an API key from environment first, then locked ~/.config/hzm-auth/free_compute.json."""
+    direct = os.environ.get(key_env, "").strip()
+    if direct:
+        return direct
+    vault_raw = os.environ.get("HZM_AUTH_DIR")
+    vault = Path(vault_raw).expanduser() if vault_raw else (Path.home() / ".config" / "hzm-auth")
+    store_path = vault / "free_compute.json"
+    if not store_path.is_file() or store_path.is_symlink():
+        return ""
+    try:
+        data = json.loads(store_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    env_map = data.get("env")
+    if isinstance(env_map, dict):
+        val = str(env_map.get(key_env) or "").strip()
+        if val:
+            return val
+    return ""
+
+
 def _resolve_api_endpoint(base_url: str, hosting: str) -> str:
     clean_base = _validate_api_base_url(base_url, hosting)
     return clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
@@ -1081,9 +1145,12 @@ def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int
     endpoint = _resolve_api_endpoint(spec.base_url, spec.hosting)
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if spec.api_key_env:
-        token = os.environ.get(spec.api_key_env, "").strip()
+        token = _resolve_api_key(spec.api_key_env)
         if not token:
-            raise RuntimeError(f"Missing API key in environment variable {spec.api_key_env!r} for seat {spec.seat!r}.")
+            raise RuntimeError(
+                f"Missing API key in env {spec.api_key_env!r} or ~/.config/hzm-auth/free_compute.json "
+                f"for seat {spec.seat!r}."
+            )
         headers["Authorization"] = f"Bearer {token}"
     body = {
         "model": spec.model,
