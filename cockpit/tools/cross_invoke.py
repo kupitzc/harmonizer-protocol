@@ -526,7 +526,7 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
          "Groq LPU free/fast inference API (set GROQ_API_KEY)"),
         ("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "gpt-oss-120b", "cerebras",
          "Cerebras wafer-scale free inference API (set CEREBRAS_API_KEY)"),
-        ("gemini-free", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-2.5-flash", "google",
+        ("gemini-free", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-3.5-flash-lite", "google",
          "Google AI Studio free tier (public-safe tasks only; set GEMINI_API_KEY)"),
         ("nvidia-nim", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", "meta/llama-3.3-70b-instruct", "nvidia",
          "NVIDIA NIM free developer prototyping API (set NVIDIA_API_KEY)"),
