@@ -67,6 +67,17 @@ python -B tools/seat_flag.py stop --repo manual --seat writer --run-id RUN_ID --
 
 Brief pickup shows active and blocked peers. Full pickup includes completed flags and the project delta. In private or commercial repositories, flags live under `.hzm/seats/`. Public and unclassified targets use `audit_lane/seat_flags/` in the private workspace. Never put secrets or sensitive personal data in these records. Keep unrelated private projects outside the workspace. Nothing here grants publication authority or performs a push.
 
+## Commits: who did what
+
+Any seat may commit for any other. The record names each part plainly:
+
+```text
+python -B tools/seat_commit.py commit --repo manual --by claude --built neon --files manual/brief.md -m "Correct the date"
+python -B tools/seat_commit.py log --repo manual --unaudited
+```
+
+Each commit gets `Built-by`, `Committed-by` and `Audited-by` trailers. `Audited-by: none` means nobody has reviewed it. Repeat `--built` or `--audited` for several seats. Only the named files are committed, and nothing is pushed. `log --unaudited` lists commits that no seat besides the builder has reviewed. These are statements by the seats, not proof of identity or release approval.
+
 ## Optional coordinates and command checks
 
 For repeated references to one source, add `"matrix_coords": "index.md"` to the manual entry. Use a seven column Markdown table in `manual/index.md` as in the demo.

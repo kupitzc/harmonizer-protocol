@@ -49,6 +49,7 @@ SHIM_MAP: tuple[tuple[str, str], ...] = (
     ("hzm-bus", "seat_bus.py"),
     ("hzm-alloc", "alloc_watch.py"),
     ("hzm-freeze", "matrix_freeze.py"),
+    ("hzm-commit", "seat_commit.py"),
     ("hzm-invoke", "cross_invoke.py"),
     ("hzm-swarm", "free_swarm.py"),
     ("hzm-publish", "publish_gate.py"),
@@ -87,6 +88,8 @@ repository and outside public cloud sync folders.
    `python -B tools/seat_flag.py start --repo <project-id> --seat <seat> --task "<task>" --mode gsd --role builder --json`
 4. Read `audit_lane/LIVE_ALLOC.md` to self-monitor calibrated quota & burn notes; build, test, thaw any freeze, and close the flag (pass `--alloc-pct <0-100>` if you observed a fresh quota reading):
    `python -B tools/seat_flag.py stop --repo <project-id> --seat <seat> --run-id <run_id> --knows "<verified>" --last-action "<done>"`
+5. Commit named files with a record of who did what (any seat may commit for another):
+   `python -B tools/seat_commit.py commit --repo <project-id> --by <seat> --built <seat> --files <paths> -m "<message>"`
 
 ## Daily Human Flow
 - Drop rough ideas or seat directives (`For Claude: ...`, `@codex ...`) into `{inbox_file}`, then run:
