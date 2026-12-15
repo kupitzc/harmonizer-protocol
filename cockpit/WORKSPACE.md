@@ -88,6 +88,24 @@ python -B tools/guarded_run.py run trusted.json --json
 Substitute a trusted recipe file. The demo contains a working example. A successful receipt covers only its listed checks. The owner decides what to release.
 
 
+## Unified auth vault and human-approved publishing (`publish_gate.py`)
+
+Keep all upload credentials in one locked directory outside every git repository and outside `HZM_ROOT` (default `~/.config/hzm-auth/`, overridable via `HZM_AUTH_DIR`). Every local seat reads the same vault through `publish_gate.py` so no seat duplicates keys into repos or depends on a single host plugin:
+
+```sh
+python -B tools/publish_gate.py init-vault
+python -B tools/publish_gate.py probe
+python -B tools/publish_gate.py x-auth
+python -B tools/publish_gate.py google-auth --client-secret-file path/to/client_secret.json
+```
+
+Any seat may stage an immutable upload packet (checked against leak rules and bound by a SHA-256 `approval_hash`); `publish` fails closed without explicit `--authorized-by <HumanName>` (AI seat names are rejected) and `--confirm-hash`:
+
+```sh
+python -B tools/publish_gate.py stage --domain x --seat writer --text "Release summary + DOI"
+python -B tools/publish_gate.py publish --id PACKET_ID --authorized-by Owner --confirm-hash HASH_PREFIX
+```
+
 ## Optional open checks
 
 The free Harmonizer Protocol distribution supplies the separate `hzm` command. From a trusted installation, a human can run `hzm check identity.json --seat writer --seat reviewer --skip-disk --json` on a local HZM identity declaration. Zero means the requested static checks passed. A failed or incomplete check calls for inspecting the stated gap. Follow the upstream instructions for disk checks. A registered seat has no automatic access to a person's records.
