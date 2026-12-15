@@ -34,9 +34,11 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import ipaddress
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -59,6 +61,7 @@ VAULT_FILENAME = "free_compute.json"
 
 VALID_ROLES = ("default", "fast", "coder")
 VALID_PRIVACY = ("public_safe", "local_only")
+DEFAULT_NODE_PRIORITY = 900
 DEFAULT_COOLDOWN_SEC = 35.0
 MAX_COOLDOWN_SEC = 300.0
 CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\r?\n(.*?)```", re.DOTALL)
@@ -506,6 +509,36 @@ class ResolvedVendor:
         return self.spec.default_model
 
 
+def _is_private_or_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified or ip.is_multicast:
+        return False
+    return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+
+
+def _host_is_private_or_loopback(host: str) -> bool:
+    clean = host.strip().lower().strip("[]").split("%", 1)[0]
+    if not clean:
+        return False
+    try:
+        return _is_private_or_loopback_ip(ipaddress.ip_address(clean))
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(clean, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        try:
+            addrs.append(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            return False
+    return bool(addrs) and all(_is_private_or_loopback_ip(addr) for addr in addrs)
+
+
 def _validate_node_url(base_url: str, *, allow_lan: bool = False) -> str:
     cleaned = base_url.strip().rstrip("/")
     parsed = urllib.parse.urlsplit(cleaned)
@@ -516,8 +549,16 @@ def _validate_node_url(base_url: str, *, allow_lan: bool = False) -> str:
     is_loopback = host in {"127.0.0.1", "localhost", "::1"}
     if scheme == "https":
         return cleaned
-    if scheme == "http" and (allow_lan or is_loopback):
-        return cleaned
+    if scheme == "http":
+        if is_loopback:
+            return cleaned
+        if allow_lan:
+            if _host_is_private_or_loopback(host):
+                return cleaned
+            raise ValueError(
+                f"Refusing plaintext http:// to non-private host {host!r} even with --allow-lan; "
+                "use https:// TLS or a loopback/private LAN address."
+            )
     raise ValueError(
         f"Contributed compute node requires https:// TLS URL (use --allow-lan only for private LAN tests), got {base_url!r}"
     )
@@ -543,7 +584,7 @@ def _node_to_spec(node_id: str, cfg: dict[str, Any]) -> VendorSpec:
         data_policy="community_public_only",
         free_quota=quota,
         signup_url="https://github.com/kupitzc/harmonizer-cockpit/blob/main/docs/CONTRIBUTE_COMPUTE.md",
-        priority=int(cfg.get("priority") or 5),
+        priority=int(cfg.get("priority") or DEFAULT_NODE_PRIORITY),
     )
 
 
@@ -564,7 +605,7 @@ def all_vendor_specs(vault: Path) -> list[VendorSpec]:
     for nid, cfg in load_community_nodes(vault).items():
         if nid not in VENDOR_CATALOG:
             specs.append(_node_to_spec(nid, cfg))
-    specs.sort(key=lambda s: (s.priority, s.vendor_id))
+    specs.sort(key=lambda s: (1 if s.data_policy == "community_public_only" else 0, s.priority, s.vendor_id))
     return specs
 
 
@@ -690,6 +731,7 @@ def resolve_armed_pool(
     privacy: str,
     order: list[str] | None = None,
     prefer_local: bool = False,
+    include_donor_nodes: bool = False,
 ) -> list[ResolvedVendor]:
     if privacy not in VALID_PRIVACY:
         raise ValueError(f"Invalid privacy mode {privacy!r}; choose from {', '.join(VALID_PRIVACY)}")
@@ -697,6 +739,8 @@ def resolve_armed_pool(
         ids = [v.strip().lower() for v in order if v.strip()]
     else:
         ordered = all_vendor_specs(vault)
+        if not include_donor_nodes:
+            ordered = [s for s in ordered if s.data_policy != "community_public_only"]
         ids = [s.vendor_id for s in ordered]
         if prefer_local and "ollama" in ids:
             ids.remove("ollama")
@@ -1391,7 +1435,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     full_prompt = f"{ctx}\n\n{prompt}" if ctx else prompt
 
     order = None if args.vendor == "auto" else [args.vendor]
-    pool = resolve_armed_pool(vault, privacy=args.privacy, order=order, prefer_local=args.prefer_local)
+    pool = resolve_armed_pool(
+        vault,
+        privacy=args.privacy,
+        order=order,
+        prefer_local=args.prefer_local,
+        include_donor_nodes=bool(getattr(args, "include_donor_nodes", False)),
+    )
     if not pool:
         raise RuntimeError(
             f"No armed free-compute vendors available for privacy={args.privacy!r} vendor={args.vendor!r}. "
@@ -1460,7 +1510,13 @@ def cmd_fanout(args: argparse.Namespace) -> int:
     default_role = str(spec_data.get("role") or "coder")
     order = [v.strip() for v in args.order.split(",") if v.strip()] if args.order else None
 
-    pool = resolve_armed_pool(vault, privacy=privacy, order=order, prefer_local=args.prefer_local)
+    pool = resolve_armed_pool(
+        vault,
+        privacy=privacy,
+        order=order,
+        prefer_local=args.prefer_local,
+        include_donor_nodes=bool(getattr(args, "include_donor_nodes", False)),
+    )
     if not pool:
         raise RuntimeError(f"No armed free-compute vendors available for privacy={privacy!r}.")
 
@@ -1668,7 +1724,7 @@ def cmd_nodes(args: argparse.Namespace) -> int:
             "label": str(cfg.get("label") or nid),
             "base_url": str(cfg.get("base_url") or ""),
             "model": str(cfg.get("model") or ""),
-            "priority": int(cfg.get("priority") or 5),
+            "priority": int(cfg.get("priority") or DEFAULT_NODE_PRIORITY),
             "has_key": bool(str(cfg.get("api_key") or "").strip()),
             "local_only_safe": False,
             "added_utc": str(cfg.get("added_utc") or ""),
@@ -1762,7 +1818,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--fast-model", default="", help="Optional fast-role model override.")
     p_an.add_argument("--label", default="", help="Human-friendly label for HUD display.")
     p_an.add_argument("--quota-note", default="", help="Optional donor capacity/limit note.")
-    p_an.add_argument("--priority", type=int, default=5, help="Dispatch priority (lower runs first; default 5).")
+    p_an.add_argument(
+        "--priority",
+        type=int,
+        default=DEFAULT_NODE_PRIORITY,
+        help=f"Dispatch priority among donor nodes (default {DEFAULT_NODE_PRIORITY}; sorts after built-in catalog).",
+    )
     p_an.add_argument("--from-env", default="", help="Read bearer token from this environment variable name.")
     p_an.add_argument("--api-key-stdin", action="store_true", help="Read bearer token from stdin.")
     p_an.add_argument("--no-key", action="store_true", help="Register without a bearer token.")
@@ -1797,6 +1858,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--role", default="default", choices=VALID_ROLES)
     p_run.add_argument("--privacy", default="public_safe", choices=VALID_PRIVACY)
     p_run.add_argument("--prefer-local", action="store_true", help="Try local Ollama GPU before cloud free tiers.")
+    p_run.add_argument(
+        "--include-donor-nodes",
+        action="store_true",
+        help="Allow contributed donor nodes in auto-routing fallback (after built-in catalog vendors).",
+    )
     p_run.add_argument("--temperature", type=float, default=0.2)
     p_run.add_argument("--max-tokens", type=int, default=None)
     p_run.add_argument("--timeout", type=int, default=90)
@@ -1811,6 +1877,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fan.add_argument("--order", default="", help="Comma-separated vendor preference order.")
     p_fan.add_argument("--privacy", default="", help="Override spec privacy (public_safe or local_only).")
     p_fan.add_argument("--prefer-local", action="store_true", help="Try local Ollama GPU first.")
+    p_fan.add_argument(
+        "--include-donor-nodes",
+        action="store_true",
+        help="Allow contributed donor nodes in auto-routing fallback (after built-in catalog vendors).",
+    )
     p_fan.add_argument("--max-retries", type=int, default=1, help="Verification retry rounds on alternate vendor.")
     p_fan.add_argument("--temperature", type=float, default=0.2)
     p_fan.add_argument("--max-tokens", type=int, default=None)

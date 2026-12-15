@@ -350,11 +350,20 @@ def test_community_compute_node_lifecycle_and_privacy_boundary(
     assert "donor_secret_token_do_not_leak_999" not in ls_out
     assert json.loads(ls_out)["count"] == 1
 
-    # Included in public_safe pool, strictly EXCLUDED from local_only pool!
+    # Unmarked auto-routing EXCLUDES third-party donor nodes by default!
+    # Explicit naming (--vendor / order) or --include-donor-nodes opts in (sorted AFTER catalog vendors),
+    # while local_only ALWAYS excludes donor nodes.
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy_111111111111111111111111")
     with mock.patch.object(free_swarm, "_ollama_installed_models", return_value=[]):
-        pub_pool = free_swarm.resolve_armed_pool(vault, privacy="public_safe")
-        loc_pool = free_swarm.resolve_armed_pool(vault, privacy="local_only")
-    assert any(rv.spec.vendor_id == "donor-h100" for rv in pub_pool)
+        auto_pool = free_swarm.resolve_armed_pool(vault, privacy="public_safe")
+        explicit_pool = free_swarm.resolve_armed_pool(vault, privacy="public_safe", order=["donor-h100"])
+        optin_pool = free_swarm.resolve_armed_pool(vault, privacy="public_safe", include_donor_nodes=True)
+        loc_pool = free_swarm.resolve_armed_pool(vault, privacy="local_only", include_donor_nodes=True)
+    assert not any(rv.spec.vendor_id == "donor-h100" for rv in auto_pool)
+    assert [rv.spec.vendor_id for rv in explicit_pool] == ["donor-h100"]
+    optin_ids = [rv.spec.vendor_id for rv in optin_pool]
+    assert "groq" in optin_ids and "donor-h100" in optin_ids
+    assert optin_ids.index("groq") < optin_ids.index("donor-h100")
     assert not any(rv.spec.vendor_id == "donor-h100" for rv in loc_pool)
 
     # Remove node cleanly
@@ -362,3 +371,77 @@ def test_community_compute_node_lifecycle_and_privacy_boundary(
     assert rc_rm == 0
     assert json.loads(capsys.readouterr().out)["status"] == "REMOVED"
     assert free_swarm.load_community_nodes(vault) == {}
+
+
+def test_allow_lan_refuses_public_hosts_and_accepts_private_lan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, vault, _state = _dirs(tmp_path)
+
+    # 1. Public IP literal refused even with --allow-lan
+    rc_pub_ip = free_swarm.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "add-node",
+            "--id",
+            "pub-ip",
+            "--url",
+            "http://8.8.8.8:8000/v1",
+            "--model",
+            "qwen2.5-coder:32b",
+            "--no-key",
+            "--allow-lan",
+        ]
+    )
+    assert rc_pub_ip == 2
+    assert "non-private host" in capsys.readouterr().err
+
+    # 2. Hostname resolving to a public IP refused even with --allow-lan
+    monkeypatch.setattr(
+        free_swarm.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", 0))],
+    )
+    rc_pub_dns = free_swarm.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "add-node",
+            "--id",
+            "pub-dns",
+            "--url",
+            "http://public.example.org:8000/v1",
+            "--model",
+            "qwen2.5-coder:32b",
+            "--no-key",
+            "--allow-lan",
+        ]
+    )
+    assert rc_pub_dns == 2
+    assert "non-private host" in capsys.readouterr().err
+
+    # 3. Hostname resolving to mixed private + public IPs fails closed
+    monkeypatch.setattr(
+        free_swarm.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (2, 1, 6, "", ("192.168.1.50", 0)),
+            (2, 1, 6, "", ("93.184.216.34", 0)),
+        ],
+    )
+    with pytest.raises(ValueError, match="non-private host"):
+        free_swarm._validate_node_url("http://dual.example.org:8000/v1", allow_lan=True)
+
+    # 4. Private RFC1918 IP and hostname resolving strictly to private IP succeed with --allow-lan
+    assert free_swarm._validate_node_url("http://192.168.1.50:8000/v1", allow_lan=True) == "http://192.168.1.50:8000/v1"
+    monkeypatch.setattr(
+        free_swarm.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(2, 1, 6, "", ("10.0.0.42", 0))],
+    )
+    assert free_swarm._validate_node_url("http://lan-gpu.local:8000/v1", allow_lan=True) == "http://lan-gpu.local:8000/v1"

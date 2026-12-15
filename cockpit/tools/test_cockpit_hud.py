@@ -522,3 +522,68 @@ def test_verified_hud_health_and_token_shutdown_closes_real_instance(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_host_header_blocks_dns_rebinding_on_get_and_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+
+    assert cockpit_hud._is_allowed_host_header("127.0.0.1:8787") is True
+    assert cockpit_hud._is_allowed_host_header("localhost:8787") is True
+    assert cockpit_hud._is_allowed_host_header("LOCALHOST") is True
+    assert cockpit_hud._is_allowed_host_header("[::1]:8787") is True
+    assert cockpit_hud._is_allowed_host_header("evil.example:8787") is False
+    assert cockpit_hud._is_allowed_host_header("127.0.0.1.evil.example:8787") is False
+    assert cockpit_hud._is_allowed_host_header("") is False
+    assert cockpit_hud._is_allowed_host_header(None) is False
+
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    csrf = "super-secret-csrf-token"
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        cockpit_hud.make_handler(
+            root,
+            csrf,
+            cockpit_hud._CacheBox(),
+            instance_id="inst-host-check",
+            shutdown_token="shut-tok",
+        ),
+    )
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for method, path in (
+            ("GET", "/"),
+            ("GET", "/api/state"),
+            ("GET", "/api/health"),
+            ("POST", "/api/anchor"),
+            ("POST", "/api/shutdown"),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request(
+                method,
+                path,
+                body=b"{}" if method == "POST" else None,
+                headers={"Host": f"attacker.rebind.example:{port}", "X-HZM-Token": csrf},
+            )
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8")
+            conn.close()
+            assert resp.status == 403, f"{method} {path} returned {resp.status}"
+            assert "forbidden Host header" in body
+            assert csrf not in body
+
+        # Valid loopback Host header still succeeds cleanly
+        conn_ok = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn_ok.request("GET", "/api/health", headers={"Host": f"localhost:{port}"})
+        resp_ok = conn_ok.getresponse()
+        body_ok = resp_ok.read().decode("utf-8")
+        conn_ok.close()
+        assert resp_ok.status == 200
+        assert "inst-host-check" in body_ok
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

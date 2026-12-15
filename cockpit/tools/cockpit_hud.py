@@ -1498,6 +1498,35 @@ setInterval(refresh, 3000);
 """
 
 
+def _is_allowed_host_header(raw_host: str | None) -> bool:
+    """Strictly validate HTTP Host header against ALLOWED_LOOPBACK_HOSTS to block DNS rebinding."""
+    if not raw_host:
+        return False
+    val = raw_host.strip()
+    if not val or any(ch in val for ch in (" ", "\t", "\r", "\n", ",", "@", "/")):
+        return False
+    if val.startswith("["):
+        end = val.find("]")
+        if end < 0:
+            return False
+        host_part = val[1:end].lower()
+        rest = val[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+            port_num = int(rest[1:])
+            if not (1 <= port_num <= 65535):
+                return False
+    elif val.count(":") == 1:
+        host_part, port_str = val.rsplit(":", 1)
+        host_part = host_part.lower()
+        if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+            return False
+    else:
+        host_part = val.lower()
+    return host_part in ALLOWED_LOOPBACK_HOSTS
+
+
 def make_handler(
     root: Path,
     csrf_token: str,
@@ -1519,7 +1548,15 @@ def make_handler(
             self.end_headers()
             self.wfile.write(raw)
 
+        def _check_host(self) -> bool:
+            if not _is_allowed_host_header(self.headers.get("Host")):
+                self._send_json(403, {"error": "forbidden Host header"})
+                return False
+            return True
+
         def do_GET(self) -> None:
+            if not self._check_host():
+                return
             path = urllib.parse.urlsplit(self.path).path
             if path in ("/", "/index.html"):
                 self.send_response(200)
@@ -1556,6 +1593,8 @@ def make_handler(
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
+            if not self._check_host():
+                return
             path = urllib.parse.urlsplit(self.path).path
             if path == "/api/shutdown":
                 supplied = (self.headers.get("X-HZM-Shutdown-Token") or "").strip()
