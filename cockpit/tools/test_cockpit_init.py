@@ -156,7 +156,9 @@ def test_install_shims_windows_posix_and_idempotent_shell_rc(
     payload = json.loads(capsys.readouterr().out)
     assert "hzm-hud" in payload["shims"]["commands"]
     assert "hzm-swarm" in payload["shims"]["commands"]
-    assert "hzm-menu-check" in payload["shims"]["commands"]
+    assert ("hzm-menu-check", "menu_check.py") in cockpit_init.SHIM_MAP
+    if (TOOLS_DIR / "menu_check.py").is_file():
+        assert "hzm-menu-check" in payload["shims"]["commands"]
     assert "env_persisted" not in payload
 
     # Explicit POSIX shim generation check
@@ -170,7 +172,22 @@ def test_install_shims_windows_posix_and_idempotent_shell_rc(
     assert posix_res["platform"] == "posix"
     hud_sh = (posix_bin / "hzm-hud").read_text(encoding="utf-8")
     assert "--detach" in hud_sh and "cockpit_hud.py" in hud_sh
-    assert "menu_check.py" in (posix_bin / "hzm-menu-check").read_text(encoding="utf-8")
+    if (TOOLS_DIR / "menu_check.py").is_file():
+        assert "menu_check.py" in (posix_bin / "hzm-menu-check").read_text(encoding="utf-8")
+    else:
+        synth_tools = tmp_path / "synth_tools"
+        synth_tools.mkdir()
+        (synth_tools / "menu_check.py").write_text("# stub\n", encoding="utf-8")
+        synth_bin = tmp_path / "synth_bin"
+        synth_res = cockpit_init.install_shims(
+            tools_dir=synth_tools,
+            root=root,
+            vault=vault,
+            bin_dir=synth_bin,
+            platform_name="posix",
+        )
+        assert "hzm-menu-check" in synth_res["commands"]
+        assert "menu_check.py" in (synth_bin / "hzm-menu-check").read_text(encoding="utf-8")
 
     # Explicit Windows shim generation check
     win_res = cockpit_init.install_shims(
