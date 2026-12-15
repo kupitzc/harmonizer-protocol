@@ -759,3 +759,58 @@ def test_replace_running_hud_cmdline_guards_and_graceful_replace(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_living_signal_flow_graph_endpoint_and_used_pct_toggle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    # Drop one recent global bus message so interchange rate > 0
+    ch = root / "audit_lane" / "global_channels" / "inbox--mira"
+    ch.mkdir(parents=True, exist_ok=True)
+    (ch / "msg_20261215T210000_000000Z_neon_deadbeef.json").write_text("{}", encoding="utf-8")
+
+    data = cockpit_hud.collect_telemetry(root)
+    sg = data["signal_graph"]
+    assert sg["root"]["id"] == "root:npg"
+    assert sg["root"]["label"] == "NPG PROJECT"
+    assert len(sg["boundaries"]) >= 1
+    agents_by_seat = {a["seat"]: a for a in sg["agents"]}
+    assert "neon" in agents_by_seat
+    assert agents_by_seat["neon"]["color"] == "#14f1d9"
+    assert agents_by_seat["neon"]["depth"] == "D3"  # beast mode!
+    assert agents_by_seat["neon"]["role"] == "builder"
+    assert sg["interchange"]["msgs_1h"] >= 1
+    assert "gsk_SUPER_SECRET_NEVER_EXPOSE_999" not in json.dumps(sg)
+
+    # Verify HUD HTML wires both 60Hz canvas graph AND Claude % USED auto-invert toggle
+    assert 'id="flowCanvas"' in cockpit_hud.HUD_HTML
+    assert 'id="fpsBtn"' in cockpit_hud.HUD_HTML
+    assert 'id="calModeUsed"' in cockpit_hud.HUD_HTML
+
+    # Verify GET /api/graph returns valid graph JSON and respects Host header rebinding guard
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        cockpit_hud.make_handler(root, "csrf-tok", cockpit_hud._CacheBox()),
+    )
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph", timeout=5) as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+            assert payload["signal_graph"]["root"]["label"] == "NPG PROJECT"
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn.request("GET", "/api/graph", headers={"Host": f"evil.rebind:{port}"})
+        bad_resp = conn.getresponse()
+        bad_resp.read()
+        conn.close()
+        assert bad_resp.status == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

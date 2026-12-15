@@ -504,6 +504,307 @@ def _scan_free_swarm_usage(hours: float = 24.0) -> dict[str, dict[str, Any]]:
     return by_vendor
 
 
+_BOUNDARY_LABELS: tuple[tuple[str, str], ...] = (
+    ("npg-project", "NPG Matrix & Research"),
+    ("harmonizer-protocol", "HZM Control Plane"),
+    ("harmonizer-cockpit", "HZM Cockpit & HUD"),
+    ("open-research-checks", "Open Research & Lean"),
+    ("colinkupitz-site", "Public Site & Matrix"),
+    ("harmonizer-lexicon", "HZM Lexicon"),
+    ("midas", "MIDAS Engine"),
+    ("digimira", "DigiMira Habitat"),
+)
+
+
+def _semantic_boundary_for_repo(repo_id: str) -> tuple[str, str]:
+    low = (repo_id or "workspace").strip().lower()
+    for prefix, label in _BOUNDARY_LABELS:
+        if low == prefix or low.startswith(prefix):
+            return prefix, label
+    clean = low.replace("_", "-").strip("-") or "workspace"
+    pretty = " ".join(part.capitalize() for part in clean.split("-"))[:28]
+    return clean, pretty
+
+
+def _seat_signature_color(seat_name: str) -> str:
+    low = (seat_name or "").strip().lower()
+    if low.startswith(("neon", "agy")):
+        return "#14f1d9"
+    if low.startswith("gemini"):
+        return "#38bdf8"
+    if low.startswith(("mira", "codex", "openai")):
+        return "#c084fc"
+    if low.startswith("claude"):
+        return "#d9533c"
+    if low.startswith(("pip", "local", "ollama")):
+        return "#22c55e"
+    return "#f59e0b"
+
+
+def _infer_incursion_depth(mode: str, role: str, phase: str, task: str) -> str:
+    low_m = (mode or "").lower()
+    low_r = (role or "").lower()
+    low_t = (task or "").lower()
+    if any(k in low_t for k in ("publish", "release", "zenodo", "doi", "push public")):
+        return "D4"
+    if "beast" in low_m or "campaign_multi_agent" in low_m or low_r in ("auditor", "orchestrator"):
+        return "D3"
+    if "do-it-right" in low_m or "audit_prep" in low_m or any(k in low_t for k in ("verify", "lean", "audit", "pytest")):
+        return "D2"
+    if phase == "active" or "gsd" in low_m or "fast_solo" in low_m:
+        return "D1"
+    return "D0"
+
+
+def _scan_bus_interchange(root: Path, now: datetime) -> dict[str, Any]:
+    """Count recent seat-to-seat bus messages via fast filename/mtime scan (zero body reads)."""
+    cutoff_1h = now - timedelta(hours=1)
+    cutoff_24h = now - timedelta(hours=24)
+    msgs_1h = 0
+    msgs_24h = 0
+    pair_counts: dict[tuple[str, str], int] = {}
+    channel_dirs: list[Path] = []
+    global_dir = root / "audit_lane" / "global_channels"
+    if global_dir.is_dir():
+        channel_dirs.extend(p for p in global_dir.iterdir() if p.is_dir() and not p.is_symlink())
+    flags_root = root / "audit_lane" / "seat_flags"
+    if flags_root.is_dir():
+        for repo_dir in flags_root.iterdir():
+            ch_root = repo_dir / "channels"
+            if ch_root.is_dir() and not ch_root.is_symlink():
+                channel_dirs.extend(p for p in ch_root.iterdir() if p.is_dir() and not p.is_symlink())
+    for cdir in channel_dirs:
+        cname = cdir.name
+        for mp in cdir.glob("msg_*.json"):
+            try:
+                mtime = datetime.fromtimestamp(mp.stat().st_mtime, tz=UTC)
+            except OSError:
+                continue
+            if mtime < cutoff_24h:
+                continue
+            msgs_24h += 1
+            if mtime >= cutoff_1h:
+                msgs_1h += 1
+                parts = mp.stem.split("_")
+                sender = parts[3].lower() if len(parts) >= 5 else ""
+                if cname.startswith("inbox--"):
+                    target = cname.split("inbox--", 1)[1].lower()
+                    if sender and target and sender != target:
+                        key = (sender, target)
+                        pair_counts[key] = pair_counts.get(key, 0) + 1
+                elif cname.startswith("dm--"):
+                    peers = [x.lower() for x in cname[4:].split("--") if x]
+                    if len(peers) == 2 and sender in peers:
+                        other = peers[1] if peers[0] == sender else peers[0]
+                        key = (sender, other)
+                        pair_counts[key] = pair_counts.get(key, 0) + 1
+    top_links = [
+        {"from": a, "to": b, "count_1h": cnt}
+        for (a, b), cnt in sorted(pair_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    ]
+    return {"msgs_1h": msgs_1h, "msgs_24h": msgs_24h, "recent_links": top_links}
+
+
+def _build_signal_graph(
+    root: Path,
+    seats: list[dict[str, Any]],
+    freezes: list[dict[str, Any]],
+    campaigns: dict[str, Any],
+    free_cards: list[dict[str, Any]],
+    bus_stats: dict[str, Any],
+) -> dict[str, Any]:
+    """Build 3-tier left->center->right living signal-flow knowledge graph for 60Hz HUD canvas."""
+    now = datetime.now(UTC)
+
+    def _recency_score(iso_utc: str, phase: str) -> float:
+        if phase == "active":
+            return 1.0
+        if phase == "blocked":
+            return 0.85
+        try:
+            dt = datetime.fromisoformat(iso_utc)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            age_min = max(0.0, (now - dt).total_seconds() / 60.0)
+        except (ValueError, TypeError):
+            return 0.2
+        if age_min <= 15:
+            return 0.78
+        if age_min <= 60:
+            return 0.55
+        if age_min <= 360:
+            return 0.35
+        return 0.18
+
+    by_seat: dict[str, dict[str, Any]] = {}
+    for s in seats:
+        sname = str(s.get("seat") or "").strip()
+        if not sname:
+            continue
+        cur = by_seat.get(sname)
+        score_new = _recency_score(str(s.get("updated_utc") or ""), str(s.get("phase") or ""))
+        if cur is None or (s.get("phase") == "active" and cur.get("phase") != "active") or score_new > cur["_score"]:
+            by_seat[sname] = {**s, "_score": score_new}
+
+    boundaries: dict[str, dict[str, Any]] = {}
+
+    def _ensure_boundary(bid: str, label: str) -> dict[str, Any]:
+        if bid not in boundaries:
+            boundaries[bid] = {
+                "id": f"bnd:{bid}",
+                "slug": bid,
+                "label": label,
+                "active_count": 0,
+                "freeze_count": 0,
+                "open_items": 0,
+                "max_depth": "D0",
+                "activity": 0.22,
+                "color": "#38bdf8",
+            }
+        return boundaries[bid]
+
+    depth_rank = {"D0": 0, "D1": 1, "D2": 2, "D3": 3, "D4": 4}
+    agent_nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+
+    sorted_seats = sorted(
+        by_seat.values(),
+        key=lambda x: (x.get("phase") != "active", -x["_score"], x.get("seat", "")),
+    )[:7]
+
+    for s in sorted_seats:
+        repo_id = str(s.get("repo_id") or "workspace")
+        bslug, blabel = _semantic_boundary_for_repo(repo_id)
+        bnd = _ensure_boundary(bslug, blabel)
+        phase = str(s.get("phase") or "idle")
+        mode = str(s.get("mode") or "")
+        role = str(s.get("role") or ("worker" if phase == "active" else "seat"))
+        task = str(s.get("task") or s.get("knows_up_to") or "standby").strip()
+        depth = _infer_incursion_depth(mode, role, phase, task)
+        act = round(float(s["_score"]), 2)
+        col = _seat_signature_color(str(s.get("seat") or ""))
+
+        if phase == "active":
+            bnd["active_count"] += 1
+        if depth_rank[depth] > depth_rank[bnd["max_depth"]]:
+            bnd["max_depth"] = depth
+        if act > bnd["activity"]:
+            bnd["activity"] = act
+            bnd["color"] = col
+
+        aid = f"seat:{s['seat']}"
+        agent_nodes.append(
+            {
+                "id": aid,
+                "seat": str(s["seat"]),
+                "role": role,
+                "phase": phase,
+                "depth": depth,
+                "repo_id": repo_id,
+                "task": task[:72],
+                "color": col,
+                "activity": act,
+                "updated_utc": str(s.get("updated_utc") or ""),
+            }
+        )
+        edges.append({"from": bnd["id"], "to": aid, "color": col, "intensity": act, "label": depth})
+
+    for fr in freezes:
+        sc = str(fr.get("scope") or "")
+        bslug, blabel = (
+            ("npg-project", "NPG Matrix & Research")
+            if sc.startswith(("R", "NEW:"))
+            else ("harmonizer-protocol", "HZM Control Plane")
+        )
+        bnd = _ensure_boundary(bslug, blabel)
+        bnd["freeze_count"] += 1
+        bnd["activity"] = max(bnd["activity"], 0.85)
+    for it in (campaigns.get("board_items") or [])[:20]:
+        bslug, blabel = _semantic_boundary_for_repo(str(it.get("repo") or "npg-project"))
+        if bslug in boundaries or len(boundaries) < 5:
+            bnd = _ensure_boundary(bslug, blabel)
+            bnd["open_items"] += 1
+
+    armed_free = [f for f in free_cards if f.get("ready")]
+    free_calls = sum(int(f.get("calls_24h") or 0) for f in free_cards)
+    if armed_free:
+        fb = _ensure_boundary("free-swarm", f"Free Compute ({len(armed_free)}/{len(free_cards)})")
+        fb["max_depth"] = "D2" if free_calls > 0 else "D1"
+        fb["activity"] = round(min(1.0, 0.30 + 0.08 * min(free_calls, 8)), 2)
+        fb["color"] = "#f59e0b"
+        aid = "seat:free-swarm"
+        agent_nodes.append(
+            {
+                "id": aid,
+                "seat": "free-swarm",
+                "role": "$0 workers",
+                "phase": "active" if free_calls > 0 else "ready",
+                "depth": "D1",
+                "repo_id": "free-compute",
+                "task": f"{len(armed_free)} armed vendors · {free_calls} calls (24h)",
+                "color": "#f59e0b",
+                "activity": fb["activity"],
+                "updated_utc": hzm_paths.utc_now_str(),
+            }
+        )
+        edges.append({"from": fb["id"], "to": aid, "color": "#f59e0b", "intensity": fb["activity"], "label": "D1"})
+
+    boundary_list = sorted(
+        boundaries.values(),
+        key=lambda b: (-b["activity"], -b["active_count"], b["slug"]),
+    )[:6]
+    kept_b_ids = {b["id"] for b in boundary_list}
+    root_edges = [
+        {
+            "from": "root:npg",
+            "to": b["id"],
+            "color": b["color"],
+            "intensity": round(float(b["activity"]), 2),
+            "label": b["max_depth"],
+        }
+        for b in boundary_list
+    ]
+    kept_agent_edges = [e for e in edges if e["from"] in kept_b_ids]
+    kept_agent_ids = {e["to"] for e in kept_agent_edges}
+    kept_agents = [a for a in agent_nodes if a["id"] in kept_agent_ids]
+
+    max_depth = "D0"
+    for b in boundary_list:
+        if depth_rank[b["max_depth"]] > depth_rank[max_depth]:
+            max_depth = b["max_depth"]
+
+    root_activity = round(
+        min(
+            1.0,
+            0.25
+            + 0.15 * sum(1 for a in kept_agents if a["phase"] == "active")
+            + 0.04 * min(int(bus_stats.get("msgs_1h") or 0), 10),
+        ),
+        2,
+    )
+
+    return {
+        "root": {
+            "id": "root:npg",
+            "label": "NPG PROJECT",
+            "sublabel": f"{root.name} · {len(boundary_list)} boundaries · {bus_stats.get('msgs_1h', 0)} msgs/1h",
+            "depth": max_depth,
+            "activity": root_activity,
+            "color": "#14f1d9",
+        },
+        "boundaries": boundary_list,
+        "agents": kept_agents,
+        "edges": root_edges + kept_agent_edges,
+        "interchange": {
+            "msgs_1h": int(bus_stats.get("msgs_1h") or 0),
+            "msgs_24h": int(bus_stats.get("msgs_24h") or 0),
+            "recent_links": bus_stats.get("recent_links") or [],
+            "active_depth_max": max_depth,
+            "free_calls_24h": free_calls,
+        },
+    }
+
+
 def _read_alloc_status_readonly(root: Path) -> dict[str, Any]:
     """Read alloc_watch status without mutating disk state on 3-second HUD polls."""
     try:
@@ -695,6 +996,9 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         or total_free_calls_24h > 0
     )
 
+    bus_stats = c.get_or_compute("bus_interchange", 5.0, lambda: _scan_bus_interchange(root, datetime.now(UTC)))
+    signal_graph = _build_signal_graph(root, seats, freezes, campaigns, free_cards, bus_stats)
+
     return {
         "utc": now_utc,
         "workspace_name": root.name,
@@ -712,6 +1016,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         "seats": seats,
         "freezes": freezes,
         "campaigns": campaigns,
+        "signal_graph": signal_graph,
         "publish": {
             "approval_mode": pub_probe.get("approval_mode", "cooperative_hash"),
             "domains": publish_rail,
@@ -1054,6 +1359,35 @@ HUD_HTML = r"""<!DOCTYPE html>
     background: #070b16; color: var(--text); border: 1px solid var(--border);
   }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+  /* Living Signal-Flow Knowledge Graph (hzm-viz 60Hz Canvas) */
+  .flow-panel {
+    margin-top: 14px; border-radius: 14px; overflow: hidden;
+    background: var(--panel); border: 1px solid rgba(20, 241, 217, 0.24);
+    box-shadow: 0 0 28px rgba(20, 241, 217, 0.06);
+  }
+  .flow-head {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em;
+  }
+  .flow-legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 10px; color: var(--muted); }
+  .flow-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  .flow-wrap { position: relative; width: 100%; height: 310px; background: radial-gradient(circle at 18% 50%, rgba(20,241,217,0.06), transparent 55%), rgba(5,8,16,0.75); }
+  #flowCanvas { width: 100%; height: 100%; display: block; }
+  .flow-tip {
+    position: absolute; pointer-events: none; display: none; z-index: 5;
+    max-width: 310px; padding: 8px 10px; border-radius: 9px;
+    background: rgba(8, 12, 24, 0.96); border: 1px solid rgba(20, 241, 217, 0.45);
+    font-family: var(--mono); font-size: 10.5px; line-height: 1.45; color: var(--text);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.65);
+  }
+  .mode-pills { display: flex; gap: 6px; margin-bottom: 8px; }
+  .mpill {
+    font-family: var(--mono); font-size: 10px; padding: 4px 8px; border-radius: 6px;
+    border: 1px solid var(--border); background: rgba(255,255,255,0.04); color: var(--muted); cursor: pointer;
+  }
+  .mpill.active { border-color: var(--teal); color: var(--teal); background: rgba(20,241,217,0.12); }
 </style>
 </head>
 <body>
@@ -1103,6 +1437,24 @@ HUD_HTML = r"""<!DOCTYPE html>
       </div>
       <section class="frontier-grid" id="frontierGrid"></section>
 
+      <section class="flow-panel" id="flowPanel" aria-label="Living signal-flow knowledge graph">
+        <div class="flow-head">
+          <span>🌐 LIVING SIGNAL-FLOW GRAPH // <span style="color:var(--teal)" id="flowStats">NPG → BOUNDARIES → AGENTS</span></span>
+          <div class="flow-legend">
+            <span><span class="flow-dot" style="background:#14f1d9"></span>NEON</span>
+            <span><span class="flow-dot" style="background:#c084fc"></span>MIRA</span>
+            <span><span class="flow-dot" style="background:#d9533c"></span>CLAUDE</span>
+            <span><span class="flow-dot" style="background:#22c55e"></span>PIP</span>
+            <span><span class="flow-dot" style="background:#f59e0b"></span>FREE SWARM</span>
+            <button class="btn" id="fpsBtn" type="button" style="padding:3px 8px;font-size:10px;" title="Canvas visual refresh rate (backend stays light 3s cached)">60 Hz</button>
+          </div>
+        </div>
+        <div class="flow-wrap">
+          <canvas id="flowCanvas"></canvas>
+          <div class="flow-tip" id="flowTip"></div>
+        </div>
+      </section>
+
       <section class="mid-grid">
         <div class="panel">
           <div class="panel-head">
@@ -1148,8 +1500,13 @@ HUD_HTML = r"""<!DOCTYPE html>
     <h3 id="calTitle">Calibrate Vendor</h3>
     <p>Saves straight into <code>audit_lane/alloc_state.json</code> + <code>audit_lane/LIVE_ALLOC.md</code> so every AI seat self-monitors your real quota &amp; burn budget.</p>
     <div class="field">
-      <label>Remaining Allocation: <b id="calPctOut" style="color:var(--teal)">100%</b></label>
+      <div class="mode-pills">
+        <button class="mpill active" id="calModeLeft" type="button">% REMAINING</button>
+        <button class="mpill" id="calModeUsed" type="button">% USED (auto-invert · Claude UI)</button>
+      </div>
+      <label id="calPctLabel">Remaining Allocation: <b id="calPctOut" style="color:var(--teal)">100%</b></label>
       <input type="range" id="calRange" min="0" max="100" step="1" value="100">
+      <div id="calInvertHint" style="font-family:var(--mono);font-size:10px;color:var(--amber);margin-top:4px;display:none;"></div>
     </div>
     <div class="field">
       <label>Window resets in (hours, optional — e.g. 5 for 5h bucket)</label>
@@ -1175,6 +1532,14 @@ const SEAT_COLORS = {
   pip: "#22c55e", local: "#22c55e", ollama: "#22c55e"
 };
 let activeCalPlatform = null;
+let calInputMode = "remaining"; // "remaining" | "used"
+let latestFlowGraph = null;
+let flowTargetFps = 60;
+const FLOW_FPS_CYCLE = [60, 30, 15, 5, 0];
+let flowNodesLayout = [];
+let flowHoverNode = null;
+let flowLastFrameTs = 0;
+let flowPhase = 0;
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[m]));
@@ -1424,11 +1789,229 @@ async function refresh() {
 
     renderSystemRail(data.system || {}, data.gpu || {});
     renderFrontier(data.frontier || []);
+    updateFlowGraph(data.signal_graph || null);
     renderCampaigns(data);
     renderSeats(data.seats || []);
     renderFreeSwarm(data.free_swarm || {});
     renderPublish(data.publish || {});
   } catch (_) {}
+}
+
+function updateFlowGraph(graph) {
+  latestFlowGraph = graph;
+  const st = document.getElementById("flowStats");
+  if (!graph || !st) return;
+  const ic = graph.interchange || {};
+  st.textContent = `${ic.msgs_1h || 0} MSGS/1H · ${ic.msgs_24h || 0} MSGS/24H · MAX ${ic.active_depth_max || "D0"} · ${ic.free_calls_24h || 0} FREE CALLS`;
+  if (flowTargetFps === 0) drawFlowFrame(performance.now());
+}
+
+function drawFlowFrame(ts) {
+  const canvas = document.getElementById("flowCanvas");
+  if (!canvas || !latestFlowGraph) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = canvas.clientWidth || 900;
+  const h = canvas.clientHeight || 310;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const g = latestFlowGraph;
+  const bnds = g.boundaries || [];
+  const agents = g.agents || [];
+  const edges = g.edges || [];
+  const xRoot = Math.max(92, w * 0.11);
+  const xBnd = w * 0.44;
+  const xAgent = Math.min(w - 135, w * 0.78);
+  const pos = {};
+  flowNodesLayout = [];
+
+  pos[g.root.id] = { x: xRoot, y: h * 0.5, r: 22, data: g.root, kind: "root" };
+  flowNodesLayout.push(pos[g.root.id]);
+
+  bnds.forEach((b, i) => {
+    const y = ((i + 0.5) / Math.max(1, bnds.length)) * (h - 40) + 20;
+    pos[b.id] = { x: xBnd, y, r: 14 + b.activity * 5, data: b, kind: "boundary" };
+    flowNodesLayout.push(pos[b.id]);
+  });
+
+  agents.forEach((a, i) => {
+    const y = ((i + 0.5) / Math.max(1, agents.length)) * (h - 36) + 18;
+    pos[a.id] = { x: xAgent, y, r: 11 + a.activity * 6, data: a, kind: "agent" };
+    flowNodesLayout.push(pos[a.id]);
+  });
+
+  const stealth = document.body.classList.contains("stealth");
+  const t = stealth ? 0 : flowPhase;
+
+  for (const e of edges) {
+    const p1 = pos[e.from], p2 = pos[e.to];
+    if (!p1 || !p2) continue;
+    const hot = Math.max(0.15, Math.min(1.0, Number(e.intensity || 0.25)));
+    const hovered = flowHoverNode && (flowHoverNode.data.id === e.from || flowHoverNode.data.id === e.to);
+    const alpha = hovered ? 0.92 : (0.18 + hot * 0.55);
+    const c1x = p1.x + (p2.x - p1.x) * 0.48;
+    const c2x = p1.x + (p2.x - p1.x) * 0.52;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(p1.x, p1.y);
+    ctx.bezierCurveTo(c1x, p1.y, c2x, p2.y, p2.x, p2.y);
+    ctx.strokeStyle = e.color || "#14f1d9";
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = hovered ? 3.0 : (1.1 + hot * 2.2);
+    if (hot > 0.6 && !stealth) {
+      ctx.shadowColor = e.color || "#14f1d9";
+      ctx.shadowBlur = 10 * hot;
+    }
+    ctx.stroke();
+
+    if (!stealth) {
+      const count = hot >= 0.8 ? 3 : (hot >= 0.45 ? 2 : 1);
+      const speed = 0.22 + hot * 0.68;
+      for (let k = 0; k < count; k++) {
+        const u = ((t * speed) + (k / count)) % 1.0;
+        const mu = 1 - u;
+        const px = mu*mu*mu*p1.x + 3*mu*mu*u*c1x + 3*mu*u*u*c2x + u*u*u*p2.x;
+        const py = mu*mu*mu*p1.y + 3*mu*mu*u*p1.y + 3*mu*u*u*p2.y + u*u*u*p2.y;
+        ctx.beginPath();
+        ctx.arc(px, py, 2.2 + hot * 2.4, 0, Math.PI * 2);
+        ctx.fillStyle = "#ffffff";
+        ctx.globalAlpha = 0.45 + hot * 0.55;
+        ctx.shadowColor = e.color || "#14f1d9";
+        ctx.shadowBlur = 12;
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  for (const node of flowNodesLayout) {
+    const d = node.data;
+    const hot = Math.max(0.15, Math.min(1.0, Number(d.activity || 0.25)));
+    const col = d.color || "#14f1d9";
+    const pulse = stealth ? 1 : (1 + Math.sin(t * (2.5 + hot * 4.5)) * 0.08 * hot);
+    const rr = node.r * pulse;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, rr + 5 + hot * 6, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.globalAlpha = 0.08 + hot * 0.16;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, rr, 0, Math.PI * 2);
+    ctx.fillStyle = "#0a1020";
+    ctx.globalAlpha = 0.96;
+    ctx.fill();
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = col;
+    ctx.shadowColor = col;
+    ctx.shadowBlur = stealth ? 0 : (8 + hot * 14);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.save();
+    ctx.font = "700 10px ui-monospace, Consolas, monospace";
+    ctx.fillStyle = col;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(d.depth || d.max_depth || "D0", node.x, node.y);
+
+    if (node.kind === "root") {
+      ctx.font = "700 11px ui-monospace, Consolas, monospace";
+      ctx.fillStyle = "#eef2ff";
+      ctx.fillText(d.label || "NPG PROJECT", node.x, node.y + rr + 14);
+      ctx.font = "10px ui-monospace, Consolas, monospace";
+      ctx.fillStyle = "#8b9bb8";
+      ctx.fillText(d.sublabel || "", node.x, node.y + rr + 27);
+    } else if (node.kind === "boundary") {
+      ctx.textAlign = "center";
+      ctx.font = "600 10.5px Segoe UI, system-ui, sans-serif";
+      ctx.fillStyle = "#eef2ff";
+      const lockTag = d.freeze_count > 0 ? " 🔒" : "";
+      ctx.fillText(`${d.label}${lockTag}`, node.x, node.y - rr - 8);
+    } else {
+      ctx.textAlign = "left";
+      ctx.font = "700 11px ui-monospace, Consolas, monospace";
+      ctx.fillStyle = col;
+      const head = `${String(d.seat || "").toUpperCase()} · ${d.role || "seat"} [${d.phase}]`;
+      ctx.fillText(head, node.x + rr + 10, node.y - 6);
+      ctx.font = "10px Segoe UI, system-ui, sans-serif";
+      ctx.fillStyle = "#b8c7e0";
+      const taskTxt = (d.task || "").length > 42 ? (d.task || "").slice(0, 41) + "…" : (d.task || "");
+      ctx.fillText(taskTxt, node.x + rr + 10, node.y + 8);
+    }
+    ctx.restore();
+  }
+}
+
+function flowLoop(ts) {
+  requestAnimationFrame(flowLoop);
+  if (document.hidden || flowTargetFps <= 0) return;
+  const minDt = 1000 / flowTargetFps;
+  if (ts - flowLastFrameTs < minDt) return;
+  const dt = Math.min(0.1, (ts - (flowLastFrameTs || ts)) / 1000);
+  flowLastFrameTs = ts;
+  flowPhase += dt;
+  drawFlowFrame(ts);
+}
+requestAnimationFrame(flowLoop);
+
+const flowCanvasEl = document.getElementById("flowCanvas");
+const flowTipEl = document.getElementById("flowTip");
+if (flowCanvasEl && flowTipEl) {
+  flowCanvasEl.addEventListener("mousemove", ev => {
+    const rect = flowCanvasEl.getBoundingClientRect();
+    const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+    let hit = null;
+    for (const n of flowNodesLayout) {
+      if (Math.hypot(mx - n.x, my - n.y) <= n.r + 12) { hit = n; break; }
+    }
+    flowHoverNode = hit;
+    if (!hit) { flowTipEl.style.display = "none"; return; }
+    const d = hit.data;
+    if (hit.kind === "agent") {
+      flowTipEl.innerHTML = `<b style="color:${esc(d.color)}">${esc(d.seat.toUpperCase())}</b> (${esc(d.role)} · ${esc(d.depth)} · ${esc(d.phase)})<br>Repo: ${esc(d.repo_id)}<br>${esc(d.task)}<br><span style="color:var(--muted)">Updated ${fmtRelTime(d.updated_utc)}</span>`;
+    } else if (hit.kind === "boundary") {
+      flowTipEl.innerHTML = `<b style="color:${esc(d.color)}">${esc(d.label)}</b> (${esc(d.max_depth)})<br>Active seats: ${d.active_count} · Freezes: ${d.freeze_count} · Open items: ${d.open_items}`;
+    } else {
+      flowTipEl.innerHTML = `<b style="color:var(--teal)">${esc(d.label)}</b><br>${esc(d.sublabel)}`;
+    }
+    flowTipEl.style.display = "block";
+    flowTipEl.style.left = `${Math.min(rect.width - 280, Math.max(8, mx + 14))}px`;
+    flowTipEl.style.top = `${Math.min(rect.height - 90, Math.max(8, my - 10))}px`;
+  });
+  flowCanvasEl.addEventListener("mouseleave", () => { flowHoverNode = null; flowTipEl.style.display = "none"; });
+}
+document.getElementById("fpsBtn")?.addEventListener("click", e => {
+  const idx = (FLOW_FPS_CYCLE.indexOf(flowTargetFps) + 1) % FLOW_FPS_CYCLE.length;
+  flowTargetFps = FLOW_FPS_CYCLE[idx];
+  e.target.textContent = flowTargetFps > 0 ? `${flowTargetFps} Hz` : "STATIC";
+  drawFlowFrame(performance.now());
+});
+
+function syncCalReadout() {
+  const val = Number(document.getElementById("calRange").value);
+  const lbl = document.getElementById("calPctLabel");
+  const hint = document.getElementById("calInvertHint");
+  document.getElementById("calModeLeft").classList.toggle("active", calInputMode === "remaining");
+  document.getElementById("calModeUsed").classList.toggle("active", calInputMode === "used");
+  if (calInputMode === "used") {
+    const rem = Math.max(0, Math.min(100, 100 - val));
+    lbl.innerHTML = `Vendor UI % USED: <b id="calPctOut" style="color:var(--amber)">${val}% used</b>`;
+    hint.style.display = "block";
+    hint.textContent = `Auto-inverted: saves ${rem}% REMAINING into alloc_watch & LIVE_ALLOC.md`;
+  } else {
+    lbl.innerHTML = `Remaining Allocation: <b id="calPctOut" style="color:var(--teal)">${val}%</b>`;
+    hint.style.display = "none";
+  }
 }
 
 window.quickCal = async function(platform, pct, resetHours) {
@@ -1444,23 +2027,38 @@ window.openCal = function(platform, label, currentPct) {
   activeCalPlatform = platform;
   document.getElementById("calTitle").textContent = `Calibrate ${label}`;
   const rng = document.getElementById("calRange");
-  rng.value = Math.round(currentPct);
-  document.getElementById("calPctOut").textContent = `${rng.value}%`;
+  calInputMode = platform === "anthropic" ? "used" : "remaining";
+  const cur = Math.round(currentPct);
+  rng.value = calInputMode === "used" ? Math.max(0, Math.min(100, 100 - cur)) : cur;
+  syncCalReadout();
   document.getElementById("calReset").value = "";
   const noteEl = document.getElementById("calNote");
   if (noteEl) noteEl.value = "";
   document.getElementById("calModal").classList.add("open");
 };
 
-document.getElementById("calRange").addEventListener("input", e => {
-  document.getElementById("calPctOut").textContent = `${e.target.value}%`;
+document.getElementById("calModeLeft").addEventListener("click", () => {
+  if (calInputMode === "remaining") return;
+  const rng = document.getElementById("calRange");
+  rng.value = Math.max(0, Math.min(100, 100 - Number(rng.value)));
+  calInputMode = "remaining";
+  syncCalReadout();
 });
+document.getElementById("calModeUsed").addEventListener("click", () => {
+  if (calInputMode === "used") return;
+  const rng = document.getElementById("calRange");
+  rng.value = Math.max(0, Math.min(100, 100 - Number(rng.value)));
+  calInputMode = "used";
+  syncCalReadout();
+});
+document.getElementById("calRange").addEventListener("input", () => syncCalReadout());
 document.getElementById("calCancel").addEventListener("click", () => {
   document.getElementById("calModal").classList.remove("open");
 });
 document.getElementById("calSave").addEventListener("click", async () => {
   if (!activeCalPlatform) return;
-  const pct = Number(document.getElementById("calRange").value);
+  const rawVal = Number(document.getElementById("calRange").value);
+  const pct = calInputMode === "used" ? Math.max(0, Math.min(100, 100 - rawVal)) : rawVal;
   const resetRaw = document.getElementById("calReset").value.trim();
   const noteRaw = (document.getElementById("calNote")?.value || "").trim();
   const payload = { platform: activeCalPlatform, remaining_pct: pct };
@@ -1577,6 +2175,10 @@ def make_handler(
                 return
             if path == "/api/state":
                 self._send_json(200, collect_telemetry(root, cache=cache))
+                return
+            if path == "/api/graph":
+                tel = collect_telemetry(root, cache=cache)
+                self._send_json(200, {"utc": tel["utc"], "signal_graph": tel["signal_graph"]})
                 return
             if path == "/api/alloc.md":
                 snap = alloc_watch.write_live_snapshot(root)
