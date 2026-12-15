@@ -46,6 +46,7 @@ dev-mode-dirs = ["src"]
 include = [
     "/cockpit/tools/alloc_watch.py",
     "/cockpit/tools/campaign.py",
+    "/cockpit/tools/campaign_inbox.py",
     "/cockpit/tools/code_map.py",
     "/cockpit/tools/cross_invoke.py",
     "/cockpit/tools/demo.py",
@@ -149,6 +150,7 @@ include = [
     "/cockpit/skills/scientific-voice/SKILL.md",
     "/cockpit/tools/alloc_watch.py",
     "/cockpit/tools/campaign.py",
+    "/cockpit/tools/campaign_inbox.py",
     "/cockpit/tools/code_map.py",
     "/cockpit/tools/cross_invoke.py",
     "/cockpit/tools/demo.py",
@@ -169,6 +171,7 @@ include = [
     "/cockpit/tools/swarm_ctl.py",
     "/cockpit/tools/test_alloc_watch.py",
     "/cockpit/tools/test_campaign.py",
+    "/cockpit/tools/test_campaign_inbox.py",
     "/cockpit/tools/test_code_map.py",
     "/cockpit/tools/test_cross_invoke.py",
     "/cockpit/tools/test_free_swarm.py",

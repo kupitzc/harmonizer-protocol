@@ -119,6 +119,18 @@ python -B tools/free_swarm.py fanout --spec tasks.json --out-dir out/ --workers 
 
 Keys saved via `free_swarm.py add-key` live in `~/.config/hzm-auth/free_compute.json` (outside git and `HZM_ROOT`) and are automatically picked up by both `free_swarm.py` and `cross_invoke.py`.
 
+## Human campaign drop-box & project hub (`campaign_inbox.py`)
+
+Keep one canonical human scratchpad file at the workspace root and route free-form notes, verbatim legacy drafts, and seat-directed requests (`Pip, do X!`, `For Mira: ...`, `@claude ...`) into `human-project-management/` and `seat_bus.py` without moving or losing the drop-box file:
+
+```sh
+python -B tools/campaign_inbox.py init-hub --inbox active-campaign-plans.txt
+python -B tools/campaign_inbox.py status
+python -B tools/campaign_inbox.py dispatch --purge
+```
+
+Every dispatch archives a verbatim timestamped copy under `human-project-management/archive/`, appends project blocks to `projects/<slug>/HUMAN_NOTES.md`, delivers seat directives to `seat_bus.py` (`_global` `inbox--<seat>`), refreshes `human-project-management/INDEX.md`, and optionally resets the drop-box buffer in place.
+
 ## Optional open checks
 
 The free Harmonizer Protocol distribution supplies the separate `hzm` command. From a trusted installation, a human can run `hzm check identity.json --seat writer --seat reviewer --skip-disk --json` on a local HZM identity declaration. Zero means the requested static checks passed. A failed or incomplete check calls for inspecting the stated gap. Follow the upstream instructions for disk checks. A registered seat has no automatic access to a person's records.
