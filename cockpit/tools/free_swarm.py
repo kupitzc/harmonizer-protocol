@@ -350,25 +350,36 @@ def resolve_state_dir(explicit: str | None = None) -> Path:
     return state.resolve()
 
 
-def _restrict_permissions(path: Path, *, is_dir: bool) -> None:
+def _restrict_permissions(path: Path, *, is_dir: bool, strict: bool = False) -> None:
     if os.name == "nt":
         user = os.environ.get("USERNAME") or ""
         if not user:
+            if strict:
+                raise RuntimeError(f"Refusing to leave {path} unlocked: USERNAME env var is unset.")
             return
         grant = f"{user}:(OI)(CI)F" if is_dir else f"{user}:F"
         try:
-            subprocess.run(
+            proc = subprocess.run(
                 ["icacls", str(path), "/inheritance:r", "/grant:r", grant],
                 capture_output=True,
                 text=True,
                 timeout=15,
                 check=False,
             )
-        except OSError:
+        except OSError as exc:
+            if strict:
+                raise RuntimeError(f"Failed to lock NTFS permissions on {path}: {exc}") from None
             return
+        if strict and proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip()
+            raise RuntimeError(f"Failed to lock NTFS permissions on {path}: {detail}")
         return
-    mode = stat.S_IRWXU if is_dir else (stat.S_IRUSR | stat.S_IWUSR)
-    os.chmod(path, mode)
+    try:
+        mode = stat.S_IRWXU if is_dir else (stat.S_IRUSR | stat.S_IWUSR)
+        os.chmod(path, mode)
+    except OSError as exc:
+        if strict:
+            raise RuntimeError(f"Failed to chmod {path}: {exc}") from None
 
 
 def _load_vault_store(vault: Path) -> dict[str, Any]:
@@ -385,12 +396,12 @@ def _load_vault_store(vault: Path) -> dict[str, Any]:
 
 def _save_vault_store(vault: Path, store: dict[str, Any]) -> Path:
     vault.mkdir(parents=True, exist_ok=True)
-    _restrict_permissions(vault, is_dir=True)
+    _restrict_permissions(vault, is_dir=True, strict=True)
     dest = vault / VAULT_FILENAME
     if dest.is_symlink():
         raise ValueError(f"Refusing symlink credential store: {dest}")
     hzm_paths.atomic_write_json(dest, store)
-    _restrict_permissions(dest, is_dir=False)
+    _restrict_permissions(dest, is_dir=False, strict=True)
     return dest
 
 

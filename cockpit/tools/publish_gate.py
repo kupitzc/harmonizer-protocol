@@ -2,31 +2,30 @@
 """Multi-seat upload broker and unified auth pipeline for Human AI Cockpit.
 
 Gives every collaborating seat (Neon, Mira, Claude, Codex, OpenCode, Aider, etc.)
-uniform, fail-closed access to every configured upload domain (X, GitHub, Zenodo,
-Gmail, Google Drive, Moltbook) while enforcing three invariants:
+uniform, fail-closed access to every configured publishing domain:
+  - ``github``   Git push & GitHub Releases (`gh` CLI keyring + git)
+  - ``zenodo``   Zenodo REST deposit publication
+  - ``youtube``  YouTube Data API v3 resumable video upload (shares ``google.json``)
+  - ``x``        Dual-mode: free 1-click Web Intent (``--mode intent``, $0) OR
+                 headless X API v2 OAuth 1.0a HMAC-SHA1 (``x.json``)
+  - ``facebook`` Dual-mode: Meta Graph API v22.0 Page posts (``facebook.json``, $0
+                 in Dev Mode for Page admins) OR free share intent (``--mode intent``)
+  - ``orcid``    Public ORCID v3.0 read/DOI-sync check + BibTeX export (pairs with
+                 free Zenodo->ORCID auto-sync) OR institutional Member API write
+  - ``gmail``    Gmail API v1 draft & send (shares ``google.json``)
+  - ``gdrive``   Google Drive API v3 multipart upload (shares ``google.json``)
+  - ``moltbook`` Local credential probe
 
+Security invariants:
 1. Single canonical secret vault outside all git checkouts and outside HZM_ROOT:
    default ``~/.config/hzm-auth/`` (overridable via ``HZM_AUTH_DIR``).
 2. Two-phase human approval: any seat may ``probe`` domain readiness or ``stage``
    an immutable upload packet with a SHA-256 ``approval_hash``, but ``publish``
    fails closed without explicit ``--authorized-by <HumanName>`` (AI seat names
    rejected) and a matching ``--confirm-hash``.
-3. Zero-dependency stdlib implementation (Python 3.11+): includes pure-stdlib
-   RFC 5849 OAuth 1.0a HMAC-SHA1 signing for X API v2 (``POST /2/tweets``),
-   one-command Google OAuth 2.0 + PKCE localhost loopback onboarding
-   (``google-auth``) + Gmail/Drive dispatch, interactive X key onboarding
-   (``x-auth``), redirect blocking on auth requests, idempotency guards against
-   double-posting, and secret redaction.
-
-Commands:
-  python -B tools/publish_gate.py probe [--live] [--json]
-  python -B tools/publish_gate.py init-vault [--json]
-  python -B tools/publish_gate.py x-auth [--from-file FILE] [--skip-verify] [--json]
-  python -B tools/publish_gate.py google-auth --client-secret-file FILE [--no-browser] [--json]
-  python -B tools/publish_gate.py stage --domain x --seat neon --text "..." [--reply-to ID] [--json]
-  python -B tools/publish_gate.py list [--status staged|published|cancelled|all] [--json]
-  python -B tools/publish_gate.py publish --id PACKET_ID --authorized-by Owner --confirm-hash HASH [--dry-run] [--json]
-  python -B tools/publish_gate.py cancel --id PACKET_ID --reason "..." [--json]
+3. Zero-dependency stdlib implementation (Python 3.11+): blocks HTTP 3xx redirects
+   on authenticated requests, locks against duplicate double-posts, redacts all
+   secrets from previews/errors/logs, and records append-only audit receipts.
 """
 
 from __future__ import annotations
@@ -59,24 +58,66 @@ import hzm_paths
 
 SCHEMA_PACKET = "hzm.publish_packet.v1"
 SCHEMA_AUDIT = "hzm.publish_audit.v1"
-SUPPORTED_DOMAINS = ("x", "github", "zenodo", "gmail", "gdrive", "moltbook")
+SUPPORTED_DOMAINS = (
+    "github",
+    "zenodo",
+    "youtube",
+    "x",
+    "facebook",
+    "orcid",
+    "gmail",
+    "gdrive",
+    "moltbook",
+)
+STAGEABLE_DOMAINS = (
+    "github",
+    "zenodo",
+    "youtube",
+    "x",
+    "facebook",
+    "orcid",
+    "gmail",
+    "gdrive",
+)
+
+PIN_ITERATIONS = 600_000
+
+
+class UncertainPublishError(RuntimeError):
+    """Raised when a mutating upload may have succeeded remotely (5xx, timeout, missing ID)."""
 
 X_TWEETS_URL = "https://api.x.com/2/tweets"
 X_USERS_ME_URL = "https://api.x.com/2/users/me"
+X_INTENT_URL = "https://x.com/intent/tweet"
 X_MAX_WEIGHTED_CHARS = 280
 X_TCO_URL_WEIGHT = 23
+
+FB_GRAPH_BASE = "https://graph.facebook.com/v22.0"
+FB_SHARER_URL = "https://www.facebook.com/sharer/sharer.php"
+
+ORCID_PUBLIC_BASE = "https://pub.orcid.org/v3.0"
+ORCID_MEMBER_BASE = "https://api.orcid.org/v3.0"
+ORCID_SANDBOX_PUBLIC = "https://pub.sandbox.orcid.org/v3.0"
+ORCID_SANDBOX_MEMBER = "https://api.sandbox.orcid.org/v3.0"
+ORCID_ID_RE = re.compile(r"^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]$")
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
+YOUTUBE_UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+YOUTUBE_READ_SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
+YOUTUBE_UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status"
+YOUTUBE_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true"
+YOUTUBE_PRIVACY_VALUES = ("private", "unlisted", "public")
+
 DEFAULT_GOOGLE_SCOPES = (
     "openid",
     "email",
     "https://www.googleapis.com/auth/gmail.compose",
     "https://www.googleapis.com/auth/gmail.send",
-    "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/drive.file",
-    "https://www.googleapis.com/auth/drive.readonly",
+    YOUTUBE_UPLOAD_SCOPE,
+    YOUTUBE_READ_SCOPE,
 )
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -85,6 +126,7 @@ PACKET_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{3,95}$")
 HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{8,64}$")
 HUMAN_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 .,'-]{1,63}$")
 TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+FB_PAGE_ID_RE = re.compile(r"^[0-9]{4,32}$")
 
 AI_SEAT_BLOCKLIST = frozenset(
     {
@@ -142,8 +184,8 @@ EXTRA_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "API secret token",
     ),
     (
-        re.compile(r"\b(?:AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{16,})\b"),
-        "cloud or chat secret token",
+        re.compile(r"\b(?:AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{16,}|EAA[A-Za-z0-9]{30,})\b"),
+        "cloud, social, or chat secret token",
     ),
     (
         re.compile(r"\b(?:rk_live_|sk_live_|whsec_)[0-9A-Za-z]{16,}\b"),
@@ -170,8 +212,8 @@ X_TEMPLATE: dict[str, str] = {
     "access_token_secret": "",
     "handle": "",
     "_note": (
-        "Never commit to git. Run `publish_gate.py x-auth` or fill these 4 OAuth 1.0a keys from "
-        "developer.x.com (App permissions: Read and Write; regenerate Access Token and Secret)."
+        "Optional for headless X API v2 posting (requires developer.x.com credits). "
+        "Free $0 browser posting works without this file via `stage --domain x --mode intent`."
     ),
 }
 
@@ -181,8 +223,28 @@ GOOGLE_TEMPLATE: dict[str, str] = {
     "refresh_token": "",
     "account": "",
     "_note": (
-        "Never commit to git. Run `publish_gate.py google-auth --client-secret-file <json>` "
-        "to populate automatically for all seats (Gmail + Drive)."
+        "Never commit to git. Run `publish_gate.py google-auth` (or `--reuse-client`) "
+        "to share Gmail, Google Drive, and YouTube upload access across all seats."
+    ),
+}
+
+FACEBOOK_TEMPLATE: dict[str, str] = {
+    "page_id": "",
+    "page_name": "",
+    "page_access_token": "",
+    "_note": (
+        "Never commit to git. Run `publish_gate.py fb-auth` for Facebook Page API posting. "
+        "Note: Meta Development Mode posts are only visible to App Admins/Testers (switch app to "
+        "Live mode for public visibility). Personal walls use `--mode intent` ($0 browser share)."
+    ),
+}
+
+ORCID_TEMPLATE: dict[str, str] = {
+    "orcid_id": "",
+    "member_access_token": "",
+    "_note": (
+        "Run `publish_gate.py orcid-config --orcid-id 0000-000X-XXXX-XXXX`. "
+        "Public ORCID API is read-only; link ORCID inside Zenodo Account Settings for free automatic DOI sync."
     ),
 }
 
@@ -194,31 +256,42 @@ This directory lives OUTSIDE all git repositories and OUTSIDE HZM_ROOT.
 Every collaborating seat on this machine reads credentials through
 `publish_gate.py` without duplicating secrets into repos or chat logs.
 
-1. X (Twitter) API v2 posting (`x.json`)
-   - Run `python -B tools/publish_gate.py x-auth` and paste your 4 OAuth 1.0a
-     keys from https://developer.x.com (Project -> App -> User authentication
-     settings -> App permissions: Read and Write -> Keys and tokens ->
-     regenerate Access Token and Secret after changing permissions).
-   - Ensure your X developer account has active pay-per-use API credits
-     (required for `POST /2/tweets` on current X API plans).
+1. Google (Gmail + Drive + YouTube) (`google.json`)
+   - Run `publish_gate.py google-auth` (or `--reuse-client` after enabling
+     YouTube Data API v3 in Google Cloud Console).
+   - IMPORTANT: Google expires refresh tokens after 7 days while an OAuth app
+     is in "Testing" mode. Click "Publish App" on Google Auth Platform ->
+     Audience to prevent 7-day token expiry.
 
-2. Shared Google OAuth2 for Gmail & Drive across ALL seats (`google.json`)
-   - In Google Cloud Console -> APIs & Services -> Credentials, create a free
-     "Desktop app" OAuth 2.0 Client ID (enable Gmail API and Google Drive API
-     on the project, add yourself as a Test User under OAuth consent screen),
-     download the JSON file, and run:
-       `python -B tools/publish_gate.py google-auth --client-secret-file <downloaded.json>`
-   - That opens a one-time localhost browser login and saves a permanent
-     refresh token here so every seat shares Gmail and Drive directly.
+2. X (Twitter) (`x.json` optional)
+   - Free $0 posting works without keys via `--mode intent` (1-click pre-filled
+     browser composer).
+   - For headless API posting (requires X API pay-per-use credits), run
+     `publish_gate.py x-auth`.
 
-3. GitHub & Zenodo (already shared across seats when configured)
+3. Facebook (`facebook.json` optional)
+   - Facebook Page API posting (`publish_gate.py fb-auth`): note that posts
+     made while a Meta App is in Development Mode are ONLY visible to App
+     Admins/Testers until the app is switched to Live Mode.
+   - Personal Facebook walls are blocked by Meta API; use `--mode intent` ($0).
+
+4. Optional Human Approval PIN (`approval_pin.json`)
+   - Run `publish_gate.py set-approval-pin` to seal live `publish` calls behind
+     a hidden human-typed PIN (PBKDF2-HMAC-SHA256) so an unattended seat cannot
+     self-approve with `--authorized-by`.
+
+5. ORCID (`orcid.json`)
+   - Run `publish_gate.py orcid-config --orcid-id 0000-000X-XXXX-XXXX`.
+   - Link ORCID in Zenodo (https://zenodo.org/account/settings/linkedaccounts/)
+     so Zenodo's institutional Member integration auto-pushes every DOI to your
+     ORCID record for free.
+
+6. GitHub & Zenodo
    - GitHub uses `gh auth login` (OS keyring) + Git Credential Manager.
    - Zenodo uses `zenodo.json` here or `~/.config/zenodo/token`.
 
-4. Optional private leak blocklist (`blocklist.txt`)
-   - Add one case-insensitive literal substring per line (lines starting with
-     `#` are ignored) to block operator-specific private terms from ever being
-     staged for external upload.
+7. Optional private leak blocklist (`blocklist.txt`)
+   - One case-insensitive literal substring per line (`#` comments ignored).
 """
 
 
@@ -291,10 +364,12 @@ def publish_queue_dir(root: Path) -> Path:
     return path
 
 
-def _restrict_permissions(path: Path, *, is_dir: bool) -> dict[str, Any]:
+def _restrict_permissions(path: Path, *, is_dir: bool, strict: bool = False) -> dict[str, Any]:
     if os.name == "nt":
         user = os.environ.get("USERNAME") or ""
         if not user:
+            if strict:
+                raise RuntimeError(f"Refusing to leave {path} unlocked: USERNAME env var is unset.")
             return {"applied": False, "detail": "USERNAME not set; skipping icacls"}
         grant = f"{user}:(OI)(CI)F" if is_dir else f"{user}:F"
         try:
@@ -305,26 +380,99 @@ def _restrict_permissions(path: Path, *, is_dir: bool) -> dict[str, Any]:
                 timeout=15,
                 check=False,
             )
-            return {
-                "applied": proc.returncode == 0,
-                "detail": "owner-only NTFS ACL applied" if proc.returncode == 0 else proc.stderr.strip(),
-            }
+            ok = proc.returncode == 0
+            detail = "owner-only NTFS ACL applied" if ok else (proc.stderr.strip() or proc.stdout.strip())
+            if strict and not ok:
+                raise RuntimeError(f"Failed to lock NTFS permissions on {path}: {detail}")
+            return {"applied": ok, "detail": detail}
         except OSError as exc:
+            if strict:
+                raise RuntimeError(f"Failed to lock NTFS permissions on {path}: {exc}") from None
             return {"applied": False, "detail": str(exc)}
-    mode = stat.S_IRWXU if is_dir else (stat.S_IRUSR | stat.S_IWUSR)
-    os.chmod(path, mode)
-    return {"applied": True, "detail": oct(mode)}
+    try:
+        mode = stat.S_IRWXU if is_dir else (stat.S_IRUSR | stat.S_IWUSR)
+        os.chmod(path, mode)
+        return {"applied": True, "detail": oct(mode)}
+    except OSError as exc:
+        if strict:
+            raise RuntimeError(f"Failed to chmod {path}: {exc}") from None
+        return {"applied": False, "detail": str(exc)}
 
 
 def _write_locked_vault_json(vault: Path, filename: str, payload: dict[str, Any]) -> Path:
     vault.mkdir(parents=True, exist_ok=True)
-    _restrict_permissions(vault, is_dir=True)
+    _restrict_permissions(vault, is_dir=True, strict=True)
     dest = vault / filename
     if dest.is_symlink():
         raise ValueError(f"Refusing symlink inside vault: {dest}")
     hzm_paths.atomic_write_json(dest, payload)
-    _restrict_permissions(dest, is_dir=False)
+    _restrict_permissions(dest, is_dir=False, strict=True)
     return dest
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest(), total
+
+
+def _git_head_sha(repo_path: Path) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(f"Unable to resolve git HEAD in {repo_path}: {proc.stderr.strip()[:200]}")
+    return proc.stdout.strip()
+
+
+def _hash_approval_pin(pin: str, salt_hex: str, iterations: int = PIN_ITERATIONS) -> str:
+    dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), bytes.fromhex(salt_hex), iterations)
+    return dk.hex()
+
+
+def _has_approval_pin(vault: Path) -> bool:
+    pin_file = vault / "approval_pin.json"
+    return pin_file.is_file() and not pin_file.is_symlink()
+
+
+def _verify_approval_pin(vault: Path, *, pin_override: str | None = None) -> None:
+    pin_file = vault / "approval_pin.json"
+    if not pin_file.is_file():
+        return
+    data = _load_json_dict(pin_file)
+    salt = str(data.get("salt") or "")
+    expected = str(data.get("digest") or "")
+    iters = int(data.get("iterations") or PIN_ITERATIONS)
+    if not salt or not expected:
+        raise RuntimeError(f"Corrupt approval_pin.json in {vault}")
+    if pin_override is not None:
+        supplied = pin_override
+    else:
+        fd_env = os.environ.get("HZM_APPROVAL_PIN_FD", "").strip()
+        if fd_env:
+            with os.fdopen(int(fd_env), "r", encoding="utf-8", closefd=False) as handle:
+                supplied = handle.readline().strip()
+        elif sys.stdin.isatty():
+            supplied = getpass.getpass("Human approval PIN (sealed vault): ").strip()
+        else:
+            raise RuntimeError(
+                "Vault is sealed with a human approval PIN (approval_pin.json); "
+                "run `publish` from an interactive human terminal."
+            )
+    actual = _hash_approval_pin(supplied, salt, iters)
+    if not hmac.compare_digest(actual, expected):
+        raise ValueError("Invalid human approval PIN; refusing publish.")
 
 
 def _load_json_dict(path: Path) -> dict[str, Any]:
@@ -413,16 +561,63 @@ def validate_human_approver(name: str) -> str:
     return cleaned
 
 
+def validate_orcid_id(raw: str) -> str:
+    cleaned = raw.strip().upper().removeprefix("HTTPS://ORCID.ORG/").removeprefix("HTTP://ORCID.ORG/")
+    if not ORCID_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid ORCID iD format (expected 0000-000X-XXXX-XXXX): {raw!r}")
+    digits = cleaned.replace("-", "")
+    total = 0
+    for ch in digits[:-1]:
+        total = (total + int(ch)) * 2
+    rem = total % 11
+    res = (12 - rem) % 11
+    expected = "X" if res == 10 else str(res)
+    if digits[-1] != expected:
+        raise ValueError(f"Invalid ORCID iD ISO 7064 checksum in {cleaned!r}")
+    return cleaned
+
+
+def _x_char_weight(ch: str) -> int:
+    """Return X twitter-text v3 character weight (1 for Latin/ASCII, 2 for emoji/CJK/high Unicode)."""
+    cp = ord(ch)
+    if (
+        cp <= 0x10FF
+        or 0x2000 <= cp <= 0x200D
+        or 0x2010 <= cp <= 0x201F
+        or 0x2032 <= cp <= 0x2037
+    ):
+        return 1
+    return 2
+
+
 def x_weighted_length(text: str) -> int:
-    """Compute X post character length where each http(s) URL counts as 23 chars."""
+    """Compute X post weighted length (URLs = 23, Latin = 1, emoji/CJK = 2)."""
     total = 0
     pos = 0
     for match in URL_RE.finditer(text):
-        total += match.start() - pos
+        total += sum(_x_char_weight(ch) for ch in text[pos : match.start()])
         total += X_TCO_URL_WEIGHT
         pos = match.end()
-    total += len(text) - pos
+    total += sum(_x_char_weight(ch) for ch in text[pos:])
     return total
+
+
+def build_x_intent_url(text: str, reply_to: str | None = None) -> str:
+    params: dict[str, str] = {"text": text}
+    if reply_to:
+        params["in_reply_to"] = reply_to
+    return f"{X_INTENT_URL}?{urllib.parse.urlencode(params)}"
+
+
+def build_fb_intent_url(text: str, link: str | None = None) -> str:
+    params: dict[str, str] = {}
+    if link:
+        params["u"] = link
+    if text:
+        params["quote"] = text
+    if not params:
+        return "https://www.facebook.com/"
+    return f"{FB_SHARER_URL}?{urllib.parse.urlencode(params)}"
 
 
 def _pct_encode(value: str) -> str:
@@ -553,18 +748,61 @@ def _load_zenodo_token(vault: Path) -> tuple[str, str]:
     return "", ""
 
 
-def _load_google_creds(vault: Path) -> tuple[dict[str, str], str]:
+def _load_google_creds(vault: Path) -> tuple[dict[str, Any], str]:
     vault_file = vault / "google.json"
     if vault_file.is_file():
         data = _load_json_dict(vault_file)
-        creds = {
+        scopes_raw = data.get("scopes")
+        scopes = [str(s) for s in scopes_raw] if isinstance(scopes_raw, list) else []
+        creds: dict[str, Any] = {
             "client_id": str(data.get("client_id") or "").strip(),
             "client_secret": str(data.get("client_secret") or "").strip(),
             "refresh_token": str(data.get("refresh_token") or "").strip(),
             "account": str(data.get("account") or "").strip(),
+            "scopes": scopes,
         }
         if creds["client_id"] and creds["client_secret"] and creds["refresh_token"]:
             return creds, str(vault_file)
+    return {}, ""
+
+
+def _load_facebook_creds(vault: Path) -> tuple[dict[str, str], str]:
+    vault_file = vault / "facebook.json"
+    if vault_file.is_file():
+        data = _load_json_dict(vault_file)
+        page_id = str(data.get("page_id") or "").strip()
+        token = str(data.get("page_access_token") or "").strip()
+        if page_id and token:
+            return {
+                "page_id": page_id,
+                "page_name": str(data.get("page_name") or "").strip(),
+                "page_access_token": token,
+            }, str(vault_file)
+    env_pid = os.environ.get("FB_PAGE_ID", "").strip()
+    env_tok = os.environ.get("FB_PAGE_ACCESS_TOKEN", "").strip()
+    if env_pid and env_tok:
+        return {"page_id": env_pid, "page_name": "", "page_access_token": env_tok}, "env:FB_PAGE_ID+FB_PAGE_ACCESS_TOKEN"
+    return {}, ""
+
+
+def _load_orcid_config(vault: Path) -> tuple[dict[str, Any], str]:
+    vault_file = vault / "orcid.json"
+    if vault_file.is_file():
+        data = _load_json_dict(vault_file)
+        oid = str(data.get("orcid_id") or "").strip()
+        if oid:
+            return {
+                "orcid_id": oid,
+                "member_access_token": str(data.get("member_access_token") or "").strip(),
+                "sandbox": bool(data.get("sandbox", False)),
+            }, str(vault_file)
+    env_oid = os.environ.get("ORCID_ID", "").strip()
+    if env_oid:
+        return {
+            "orcid_id": env_oid,
+            "member_access_token": os.environ.get("ORCID_MEMBER_TOKEN", "").strip(),
+            "sandbox": False,
+        }, "env:ORCID_ID"
     return {}, ""
 
 
@@ -681,8 +919,8 @@ def _verify_x_live(creds: dict[str, str], timeout_sec: int = 20) -> dict[str, An
     return {"ok": bool(handle), "handle": f"@{handle}" if handle else "", "user_id": str(user.get("id") or "")}
 
 
-def _verify_zenodo_live(token: str, timeout_sec: int = 20) -> dict[str, Any]:
-    url = "https://zenodo.org/api/deposit/depositions?size=1"
+def _verify_zenodo_live(token: str, timeout_sec: int = 25) -> dict[str, Any]:
+    url = "https://zenodo.org/api/deposit/depositions?size=1&page=1"
     req = urllib.request.Request(
         url,
         method="GET",
@@ -694,7 +932,70 @@ def _verify_zenodo_live(token: str, timeout_sec: int = 20) -> dict[str, Any]:
     except urllib.error.HTTPError as exc:
         return {"ok": False, "detail": f"HTTP {exc.code}"}
     except OSError as exc:
-        return {"ok": False, "detail": redact_secrets(str(exc), [token])}
+        return {"ok": False, "detail": f"Zenodo slow/unreachable: {redact_secrets(str(exc), [token])}"}
+
+
+def _verify_facebook_live(creds: dict[str, str], timeout_sec: int = 20) -> dict[str, Any]:
+    url = f"{FB_GRAPH_BASE}/{urllib.parse.quote(creds['page_id'], safe='')}?fields=id,name"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"Authorization": f"Bearer {creds['page_access_token']}", "Accept": "application/json"},
+    )
+    try:
+        with _http_opener().open(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return {"ok": True, "detail": f"Page '{data.get('name', creds['page_id'])}'"}
+    except urllib.error.HTTPError as exc:
+        err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        return {"ok": False, "detail": f"HTTP {exc.code}: {redact_secrets(err[:160], [creds['page_access_token']])}"}
+    except OSError as exc:
+        return {"ok": False, "detail": redact_secrets(str(exc), [creds["page_access_token"]])}
+
+
+def _fetch_orcid_works(orcid_id: str, *, sandbox: bool = False, timeout_sec: int = 20) -> dict[str, Any]:
+    base = ORCID_SANDBOX_PUBLIC if sandbox else ORCID_PUBLIC_BASE
+    url = f"{base}/{orcid_id}/works"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"Accept": "application/json", "User-Agent": "harmonizer-publish-gate/1.0"},
+    )
+    with _http_opener().open(req, timeout=timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    groups = data.get("group") if isinstance(data, dict) else []
+    dois: set[str] = set()
+    if isinstance(groups, list):
+        for grp in groups:
+            ext = (grp.get("external-ids") or {}).get("external-id") if isinstance(grp, dict) else []
+            if isinstance(ext, list):
+                for item in ext:
+                    if isinstance(item, dict) and str(item.get("external-id-type") or "").lower() == "doi":
+                        val = str(item.get("external-id-value") or "").strip().lower()
+                        if val:
+                            dois.add(val)
+    return {"count": len(groups) if isinstance(groups, list) else 0, "dois": sorted(dois)}
+
+
+def _verify_youtube_live(access_token: str, timeout_sec: int = 20) -> dict[str, Any]:
+    req = urllib.request.Request(
+        YOUTUBE_CHANNELS_URL,
+        method="GET",
+        headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+    )
+    try:
+        with _http_opener().open(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        items = data.get("items") if isinstance(data, dict) else []
+        if isinstance(items, list) and items:
+            title = str((items[0].get("snippet") or {}).get("title") or items[0].get("id") or "")
+            return {"ok": True, "detail": f"Channel '{title}'"}
+        return {"ok": True, "detail": "OAuth valid (no YouTube channel created yet on account)"}
+    except urllib.error.HTTPError as exc:
+        err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        return {"ok": False, "detail": f"HTTP {exc.code}: {redact_secrets(err[:180], [access_token])}"}
+    except OSError as exc:
+        return {"ok": False, "detail": redact_secrets(str(exc), [access_token])}
 
 
 def probe_all_domains(vault: Path, *, live: bool = False) -> dict[str, Any]:
@@ -715,31 +1016,119 @@ def probe_all_domains(vault: Path, *, live: bool = False) -> dict[str, Any]:
         z_row["live_check"] = _verify_zenodo_live(z_tok)
     domains.append(z_row)
 
+    g_creds, g_src = _load_google_creds(vault)
+    g_access_token = ""
+    g_live: dict[str, Any] | None = None
+    if live and g_creds:
+        try:
+            g_access_token = _google_refresh_access_token(g_creds, timeout_sec=15)
+            g_live = {"ok": True, "detail": "OAuth2 refresh succeeded"}
+        except (RuntimeError, OSError, ValueError) as exc:
+            g_live = {"ok": False, "detail": str(exc)}
+
+    # YouTube (shares google.json)
+    has_yt_scope = bool(g_creds and YOUTUBE_UPLOAD_SCOPE in g_creds.get("scopes", []))
+    yt_row: dict[str, Any] = {
+        "domain": "youtube",
+        "status": "ready" if has_yt_scope else "needs_scope" if g_creds else "missing_auth",
+        "shared_across_seats": has_yt_scope,
+        "auth_source": (
+            f"{g_src} ({g_creds['account']})" if has_yt_scope and g_creds.get("account") else g_src if has_yt_scope else ""
+        ),
+        "setup_hint": (
+            ""
+            if has_yt_scope
+            else (
+                "Enable YouTube Data API v3 in Google Cloud Console, then run "
+                "`publish_gate.py google-auth --reuse-client`."
+                if g_creds
+                else "Run `publish_gate.py google-auth` (includes YouTube upload scope)."
+            )
+        ),
+    }
+    if live and has_yt_scope:
+        if g_access_token:
+            yt_row["live_check"] = _verify_youtube_live(g_access_token)
+        elif g_live is not None:
+            yt_row["live_check"] = g_live
+    domains.append(yt_row)
+
+    # X (Twitter) — always ready in free $0 browser intent mode; API optional
     x_creds, x_src = _load_x_creds(vault)
     x_row: dict[str, Any] = {
         "domain": "x",
-        "status": "ready" if x_creds else "missing_auth",
-        "shared_across_seats": bool(x_creds),
-        "auth_source": f"{x_src} ({x_creds['mode']})" if x_creds else "",
+        "status": "ready" if x_creds else "intent_only",
+        "shared_across_seats": True,
+        "auth_source": f"{x_src} ({x_creds['mode']})" if x_creds else "free $0 Web Intent (--mode intent)",
         "setup_hint": ""
         if x_creds
         else (
-            f"Run `publish_gate.py x-auth` to save OAuth 1.0a Read+Write keys into {vault / 'x.json'} "
-            "(with active developer.x.com pay-per-use credits)."
+            "Free $0 1-click browser posting works now via `--mode intent`. "
+            "For headless API posting (paid X credits), run `publish_gate.py x-auth`."
         ),
     }
     if live and x_creds:
         x_row["live_check"] = _verify_x_live(x_creds)
     domains.append(x_row)
 
-    g_creds, g_src = _load_google_creds(vault)
-    g_live: dict[str, Any] | None = None
-    if live and g_creds:
+    # Facebook — Graph API Page posts ($0 in Dev Mode) OR free share intent
+    fb_creds, fb_src = _load_facebook_creds(vault)
+    fb_row: dict[str, Any] = {
+        "domain": "facebook",
+        "status": "ready" if fb_creds else "intent_only",
+        "shared_across_seats": True,
+        "auth_source": (
+            f"{fb_src} (Page {fb_creds['page_name'] or fb_creds['page_id']})"
+            if fb_creds
+            else "free $0 Web Share Intent (--mode intent)"
+        ),
+        "setup_hint": ""
+        if fb_creds
+        else (
+            "Free browser share links work now via `--mode intent`. For headless Facebook Page API posting "
+            "($0 in Meta Dev Mode), run `publish_gate.py fb-auth`."
+        ),
+    }
+    if live and fb_creds:
+        fb_row["live_check"] = _verify_facebook_live(fb_creds)
+    domains.append(fb_row)
+
+    # ORCID — public read/DOI diff + Zenodo Member auto-sync (or optional Member token)
+    orc, orc_src = _load_orcid_config(vault)
+    has_member = bool(orc.get("member_access_token"))
+    orc_row: dict[str, Any] = {
+        "domain": "orcid",
+        "status": "ready" if has_member else "public_sync" if orc else "missing_auth",
+        "shared_across_seats": bool(orc),
+        "auth_source": (
+            f"{orc_src} ({orc['orcid_id']}, {'member_api' if has_member else 'public_read+zenodo_sync'})"
+            if orc
+            else ""
+        ),
+        "setup_hint": (
+            ""
+            if has_member
+            else (
+                "Public ORCID API is read-only; link ORCID in Zenodo Account Settings "
+                "(https://zenodo.org/account/settings/linkedaccounts/) for free automatic DOI sync, "
+                "or use `publish --domain orcid` to export BibTeX."
+                if orc
+                else (
+                    "Run `publish_gate.py orcid-config --orcid-id 0000-000X-XXXX-XXXX` and link ORCID "
+                    "in Zenodo Account Settings for automatic $0 DOI sync."
+                )
+            )
+        ),
+    }
+    if live and orc:
         try:
-            _google_refresh_access_token(g_creds, timeout_sec=15)
-            g_live = {"ok": True, "detail": "OAuth2 refresh succeeded"}
-        except (RuntimeError, OSError, ValueError) as exc:
-            g_live = {"ok": False, "detail": str(exc)}
+            works = _fetch_orcid_works(orc["orcid_id"], sandbox=bool(orc.get("sandbox")))
+            orc_row["live_check"] = {"ok": True, "detail": f"{works['count']} public work(s), {len(works['dois'])} DOI(s)"}
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            orc_row["live_check"] = {"ok": False, "detail": str(exc)[:180]}
+    domains.append(orc_row)
+
+    # Gmail & Drive (share google.json or fall back to host plugin CLI)
     for g_domain, cli_name in (("gmail", "gmail"), ("gdrive", "gdrive")):
         if g_creds:
             row: dict[str, Any] = {
@@ -760,7 +1149,7 @@ def probe_all_domains(vault: Path, *, live: bool = False) -> dict[str, Any]:
                     "shared_across_seats": False,
                     "auth_source": f"host plugin CLI (`{cli_name}`)",
                     "setup_hint": (
-                        f"Host-plugin seats only; run `publish_gate.py google-auth --client-secret-file <json>` "
+                        f"Host-plugin seats only; run `publish_gate.py google-auth` "
                         f"to write {vault / 'google.json'} for all seats."
                     ),
                 }
@@ -772,10 +1161,7 @@ def probe_all_domains(vault: Path, *, live: bool = False) -> dict[str, Any]:
                     "status": "missing_auth",
                     "shared_across_seats": False,
                     "auth_source": "",
-                    "setup_hint": (
-                        f"Run `publish_gate.py google-auth --client-secret-file <json>` to create "
-                        f"{vault / 'google.json'} for all seats."
-                    ),
+                    "setup_hint": f"Run `publish_gate.py google-auth` to create {vault / 'google.json'}.",
                 }
             )
 
@@ -795,6 +1181,7 @@ def probe_all_domains(vault: Path, *, live: bool = False) -> dict[str, Any]:
     return {
         "vault_dir": str(vault),
         "vault_initialized": vault.is_dir(),
+        "approval_mode": "pin_sealed" if _has_approval_pin(vault) else "cooperative_hash",
         "domains": domains,
     }
 
@@ -840,9 +1227,34 @@ def _dispatch_x(
     vault: Path,
     *,
     dry_run: bool,
+    force_intent: bool = False,
+    open_browser: bool = False,
     timeout_sec: int = 30,
 ) -> dict[str, Any]:
     creds, src = _load_x_creds(vault)
+    mode = "intent" if force_intent else str(payload.get("delivery_mode") or "auto")
+    if mode == "auto":
+        mode = "api" if creds else "intent"
+
+    if mode == "intent":
+        intent_url = build_x_intent_url(str(payload["text"]), reply_to=payload.get("reply_to"))
+        if dry_run:
+            return {
+                "dry_run": True,
+                "auth_ready": True,
+                "delivery": "web_intent",
+                "cost_usd": 0.0,
+                "intent_url": intent_url,
+            }
+        if open_browser:
+            webbrowser.open(intent_url)
+        return {
+            "dry_run": False,
+            "delivery": "web_intent",
+            "remote_id": "web_intent",
+            "live_url": intent_url,
+        }
+
     body: dict[str, Any] = {"text": payload["text"]}
     if payload.get("reply_to"):
         body["reply"] = {"in_reply_to_tweet_id": str(payload["reply_to"])}
@@ -859,11 +1271,11 @@ def _dispatch_x(
                 "url": X_TWEETS_URL,
                 "auth_header": "<missing x.json credentials>",
                 "body": body,
-                "setup_hint": f"Run `publish_gate.py x-auth` to populate {vault / 'x.json'}.",
+                "setup_hint": "Pass --intent for $0 browser posting, or run `publish_gate.py x-auth`.",
             }
         raise RuntimeError(
-            f"Missing X credentials. Run `publish_gate.py x-auth` to populate {vault / 'x.json'} "
-            "or set X_API_KEY/X_API_SECRET/X_ACCESS_TOKEN/X_ACCESS_TOKEN_SECRET."
+            f"Missing X API credentials in {vault / 'x.json'}. "
+            "Pass --intent on publish for free $0 browser posting, or run `publish_gate.py x-auth`."
         )
 
     secret_values = [v for k, v in creds.items() if k != "mode" and v]
@@ -909,22 +1321,392 @@ def _dispatch_x(
     except urllib.error.HTTPError as exc:
         err_text = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
         safe_err = redact_secrets(err_text[:600], secret_values)
+        if 500 <= exc.code < 600:
+            raise UncertainPublishError(
+                f"X API HTTP {exc.code} (post may have succeeded; verify live timeline before retrying): {safe_err}"
+            ) from None
         raise RuntimeError(f"X API HTTP {exc.code}: {safe_err}") from None
     except (TimeoutError, OSError) as exc:
         safe_err = redact_secrets(str(exc), secret_values)
-        raise TimeoutError(
+        raise UncertainPublishError(
             f"X API transport error (verify live timeline before retrying): {safe_err}"
         ) from None
 
-    parsed = json.loads(resp_body)
+    try:
+        parsed = json.loads(resp_body)
+    except ValueError:
+        raise UncertainPublishError(
+            f"X API HTTP {status_code} returned unparseable body (verify live timeline): {resp_body[:200]}"
+        ) from None
     tweet_id = str((parsed.get("data") or {}).get("id") or "").strip()
     if not tweet_id:
-        raise RuntimeError(f"X API HTTP {status_code} returned no tweet id: {resp_body[:300]}")
+        raise UncertainPublishError(
+            f"X API HTTP {status_code} returned no tweet id (verify live timeline before retrying): {resp_body[:300]}"
+        )
     return {
         "dry_run": False,
+        "delivery": "api",
         "http_status": status_code,
         "remote_id": tweet_id,
         "live_url": f"https://x.com/i/web/status/{tweet_id}",
+    }
+
+
+def _dispatch_facebook(
+    payload: dict[str, Any],
+    vault: Path,
+    *,
+    dry_run: bool,
+    force_intent: bool = False,
+    open_browser: bool = False,
+    timeout_sec: int = 30,
+) -> dict[str, Any]:
+    creds, src = _load_facebook_creds(vault)
+    mode = "intent" if force_intent else str(payload.get("delivery_mode") or "auto")
+    if mode == "auto":
+        mode = "api" if creds else "intent"
+
+    if mode == "intent":
+        intent_url = build_fb_intent_url(str(payload.get("text") or ""), link=payload.get("link"))
+        if dry_run:
+            return {
+                "dry_run": True,
+                "auth_ready": True,
+                "delivery": "web_intent",
+                "cost_usd": 0.0,
+                "intent_url": intent_url,
+            }
+        if open_browser:
+            webbrowser.open(intent_url)
+        return {
+            "dry_run": False,
+            "delivery": "web_intent",
+            "remote_id": "web_intent",
+            "live_url": intent_url,
+        }
+
+    if not creds:
+        if dry_run:
+            return {
+                "dry_run": True,
+                "auth_ready": False,
+                "method": "POST",
+                "url": f"{FB_GRAPH_BASE}/<page_id>/feed",
+                "setup_hint": "Pass --intent for $0 browser share, or run `publish_gate.py fb-auth` for Page API.",
+            }
+        raise RuntimeError(
+            f"Missing Facebook Page token in {vault / 'facebook.json'}. "
+            "Pass --intent for free $0 browser share, or run `publish_gate.py fb-auth`."
+        )
+
+    url = f"{FB_GRAPH_BASE}/{urllib.parse.quote(creds['page_id'], safe='')}/feed"
+    form_fields: dict[str, str] = {"message": str(payload.get("text") or "")}
+    if payload.get("link"):
+        form_fields["link"] = str(payload["link"])
+    if dry_run:
+        return {
+            "dry_run": True,
+            "auth_ready": True,
+            "auth_source": src,
+            "method": "POST",
+            "url": url,
+            "auth_header": "Bearer <redacted>",
+            "fields": form_fields,
+        }
+
+    req = urllib.request.Request(
+        url,
+        data=urllib.parse.urlencode(form_fields).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {creds['page_access_token']}",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with _http_opener().open(req, timeout=timeout_sec) as resp:
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        safe = redact_secrets(err[:500], [creds["page_access_token"]])
+        if 500 <= exc.code < 600:
+            raise UncertainPublishError(
+                f"Facebook Graph API HTTP {exc.code} (verify Page before retrying): {safe}"
+            ) from None
+        raise RuntimeError(f"Facebook Graph API HTTP {exc.code}: {safe}") from None
+    except (TimeoutError, OSError) as exc:
+        raise UncertainPublishError(
+            f"Facebook transport error (verify Page before retrying): {redact_secrets(str(exc), [creds['page_access_token']])}"
+        ) from None
+    post_id = str(parsed.get("id") or "").strip()
+    if not post_id:
+        raise UncertainPublishError(
+            f"Facebook API returned no post id (verify Page before retrying): {str(parsed)[:300]}"
+        )
+    return {
+        "dry_run": False,
+        "delivery": "api",
+        "remote_id": post_id,
+        "live_url": f"https://www.facebook.com/{post_id}",
+    }
+
+
+def _dispatch_youtube(
+    payload: dict[str, Any],
+    vault: Path,
+    *,
+    dry_run: bool,
+    timeout_sec: int = 300,
+) -> dict[str, Any]:
+    creds, src = _load_google_creds(vault)
+    video_path = Path(str(payload["file_path"])).expanduser().resolve()
+    if not video_path.is_file():
+        raise RuntimeError(f"Video file not found: {video_path}")
+    cur_sha, cur_size = _sha256_file(video_path)
+    if payload.get("file_sha256") and cur_sha != payload["file_sha256"]:
+        raise RuntimeError(
+            f"Video file bytes changed since staging ({video_path.name}); re-stage before publishing."
+        )
+    if payload.get("file_size") is not None and cur_size != int(payload["file_size"]):
+        raise RuntimeError(
+            f"Video file size changed since staging ({video_path.name}); re-stage before publishing."
+        )
+    has_scope = bool(creds and YOUTUBE_UPLOAD_SCOPE in creds.get("scopes", []))
+    metadata = {
+        "snippet": {
+            "title": str(payload["title"]),
+            "description": str(payload.get("text") or ""),
+            "tags": list(payload.get("tags") or []),
+            "categoryId": str(payload.get("category_id") or "28"),
+        },
+        "status": {
+            "privacyStatus": str(payload.get("privacy") or "unlisted"),
+            "selfDeclaredMadeForKids": bool(payload.get("made_for_kids", False)),
+        },
+    }
+    if dry_run:
+        return {
+            "dry_run": True,
+            "auth_ready": has_scope,
+            "auth_source": src,
+            "method": "POST (resumable)",
+            "url": YOUTUBE_UPLOAD_URL,
+            "file_name": video_path.name,
+            "file_bytes": video_path.stat().st_size,
+            "metadata": metadata,
+            "setup_hint": "" if has_scope else "Enable YouTube Data API v3 and run `google-auth --reuse-client`.",
+        }
+    if not has_scope:
+        raise RuntimeError(
+            "YouTube upload requires youtube.upload scope in google.json. "
+            "Enable YouTube Data API v3 in Google Cloud Console, then run `publish_gate.py google-auth --reuse-client`."
+        )
+    access_token = _google_refresh_access_token(creds, timeout_sec=20)
+    mime = mimetypes.guess_type(video_path.name)[0] or "video/mp4"
+    video_bytes = video_path.read_bytes()
+    init_req = urllib.request.Request(
+        YOUTUBE_UPLOAD_URL,
+        data=json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": mime,
+            "X-Upload-Content-Length": str(len(video_bytes)),
+        },
+    )
+    try:
+        with _http_opener().open(init_req, timeout=30) as init_resp:
+            upload_url = str(init_resp.headers.get("Location") or "").strip()
+    except urllib.error.HTTPError as exc:
+        err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        raise RuntimeError(f"YouTube upload init HTTP {exc.code}: {redact_secrets(err[:500], [access_token])}") from None
+    parsed_up = urllib.parse.urlsplit(upload_url)
+    if parsed_up.scheme != "https" or not (parsed_up.hostname or "").endswith(".googleapis.com"):
+        raise RuntimeError("YouTube resumable upload returned an unexpected non-Google Location URL.")
+
+    put_req = urllib.request.Request(
+        upload_url,
+        data=video_bytes,
+        method="PUT",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": mime,
+            "Content-Length": str(len(video_bytes)),
+        },
+    )
+    try:
+        with _http_opener().open(put_req, timeout=timeout_sec) as put_resp:
+            parsed = json.loads(put_resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        safe = redact_secrets(err[:500], [access_token])
+        if 500 <= exc.code < 600:
+            raise UncertainPublishError(
+                f"YouTube upload PUT HTTP {exc.code} (check YouTube Studio before retrying): {safe}"
+            ) from None
+        raise RuntimeError(f"YouTube upload PUT HTTP {exc.code}: {safe}") from None
+    except (TimeoutError, OSError) as exc:
+        raise UncertainPublishError(
+            f"YouTube upload transport error (check YouTube Studio before retrying): "
+            f"{redact_secrets(str(exc), [access_token])}"
+        ) from None
+    vid = str(parsed.get("id") or "").strip()
+    if not vid:
+        raise UncertainPublishError(
+            f"YouTube upload returned no video id (check YouTube Studio): {str(parsed)[:300]}"
+        )
+    actual_privacy = str((parsed.get("status") or {}).get("privacyStatus") or "unknown")
+    return {
+        "dry_run": False,
+        "delivery": "api",
+        "remote_id": vid,
+        "live_url": f"https://youtu.be/{vid}",
+        "requested_privacy": str(payload.get("privacy") or "unlisted"),
+        "actual_privacy": actual_privacy,
+    }
+
+
+def _build_orcid_bibtex(payload: dict[str, Any]) -> str:
+    doi = str(payload.get("doi") or "").strip()
+    title = str(payload.get("title") or "Untitled").strip()
+    year = str(payload.get("year") or time.strftime("%Y")).strip()
+    url = str(payload.get("url") or (f"https://doi.org/{doi}" if doi else "")).strip()
+    author = str(payload.get("author") or "").strip()
+    cite_key = re.sub(r"[^a-zA-Z0-9]+", "_", f"{year}_{title[:24]}").strip("_").lower() or "work"
+    lines = [f"@misc{{{cite_key},", f"  title = {{{title}}},", f"  year = {{{year}}},"]
+    if author:
+        lines.append(f"  author = {{{author}}},")
+    if doi:
+        lines.append(f"  doi = {{{doi}}},")
+    if url:
+        lines.append(f"  url = {{{url}}},")
+    lines.append("}\n")
+    return "\n".join(lines)
+
+
+def _dispatch_orcid(
+    action: str,
+    payload: dict[str, Any],
+    vault: Path,
+    queue_dir: Path,
+    packet_id: str,
+    *,
+    dry_run: bool,
+    timeout_sec: int = 25,
+) -> dict[str, Any]:
+    orc, src = _load_orcid_config(vault)
+    if not orc:
+        if dry_run:
+            return {
+                "dry_run": True,
+                "auth_ready": False,
+                "setup_hint": "Run `publish_gate.py orcid-config --orcid-id 0000-000X-XXXX-XXXX`.",
+            }
+        raise RuntimeError(
+            "Missing ORCID configuration. Run `publish_gate.py orcid-config --orcid-id 0000-000X-XXXX-XXXX`."
+        )
+    orcid_id = orc["orcid_id"]
+    sandbox = bool(orc.get("sandbox"))
+    member_token = orc.get("member_access_token") or ""
+    doi = str(payload.get("doi") or "").strip()
+
+    if member_token and action == "work":
+        base = ORCID_SANDBOX_MEMBER if sandbox else ORCID_MEMBER_BASE
+        url = f"{base}/{orcid_id}/work"
+        work_body: dict[str, Any] = {
+            "title": {"title": {"value": str(payload["title"])}},
+            "type": str(payload.get("work_type") or "preprint"),
+            "publication-date": {"year": {"value": str(payload.get("year") or time.strftime("%Y"))}},
+        }
+        if doi:
+            work_body["external-ids"] = {
+                "external-id": [
+                    {
+                        "external-id-type": "doi",
+                        "external-id-value": doi,
+                        "external-id-url": {"value": f"https://doi.org/{doi}"},
+                        "external-id-relationship": "self",
+                    }
+                ]
+            }
+        if dry_run:
+            return {
+                "dry_run": True,
+                "auth_ready": True,
+                "auth_source": src,
+                "method": "POST",
+                "url": url,
+                "auth_header": "Bearer <redacted>",
+                "body": work_body,
+            }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(work_body, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {member_token}",
+                "Content-Type": "application/vnd.orcid+json",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with _http_opener().open(req, timeout=timeout_sec) as resp:
+                loc = str(resp.headers.get("Location") or "")
+                put_code = loc.rstrip("/").split("/")[-1] if loc else "created"
+        except urllib.error.HTTPError as exc:
+            err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+            safe = redact_secrets(err[:400], [member_token])
+            if 500 <= exc.code < 600:
+                raise UncertainPublishError(f"ORCID Member API HTTP {exc.code}: {safe}") from None
+            raise RuntimeError(f"ORCID Member API HTTP {exc.code}: {safe}") from None
+        except (TimeoutError, OSError) as exc:
+            raise UncertainPublishError(
+                f"ORCID Member API transport error: {redact_secrets(str(exc), [member_token])}"
+            ) from None
+        return {
+            "dry_run": False,
+            "delivery": "member_api",
+            "remote_id": put_code,
+            "live_url": f"https://orcid.org/{orcid_id}",
+        }
+
+    # Personal researcher free path: check live ORCID public works for Zenodo auto-sync + export BibTeX
+    bibtex = _build_orcid_bibtex(payload)
+    bib_path = queue_dir / f"{packet_id}.bib"
+    if dry_run:
+        return {
+            "dry_run": True,
+            "auth_ready": True,
+            "delivery": "public_sync_bibtex",
+            "orcid_id": orcid_id,
+            "bibtex_path": str(bib_path),
+            "note": (
+                "ORCID Public API is read-only; live publish checks if Zenodo already synced this DOI "
+                "and exports ready-to-import BibTeX if not."
+            ),
+        }
+    already_synced = False
+    if doi:
+        try:
+            works = _fetch_orcid_works(orcid_id, sandbox=sandbox, timeout_sec=timeout_sec)
+            already_synced = doi.lower() in set(works["dois"])
+        except (urllib.error.URLError, OSError, ValueError):
+            already_synced = False
+    if already_synced:
+        return {
+            "dry_run": False,
+            "delivery": "already_synced_via_zenodo",
+            "remote_id": doi,
+            "live_url": f"https://orcid.org/{orcid_id}",
+        }
+    bib_path.write_text(bibtex, encoding="utf-8", newline="\n")
+    return {
+        "dry_run": False,
+        "delivery": "bibtex_export",
+        "remote_id": str(bib_path),
+        "live_url": f"https://orcid.org/my-orcid (import {bib_path.name})",
     }
 
 
@@ -932,6 +1714,12 @@ def _dispatch_github(action: str, payload: dict[str, Any], *, dry_run: bool) -> 
     repo_path = Path(str(payload["repo_path"])).expanduser().resolve()
     if not (repo_path / ".git").exists():
         raise RuntimeError(f"Not a git checkout: {repo_path}")
+    cur_head = _git_head_sha(repo_path)
+    if payload.get("head_sha") and cur_head != payload["head_sha"]:
+        raise RuntimeError(
+            f"Repository HEAD moved since staging (staged {str(payload['head_sha'])[:12]}, "
+            f"current {cur_head[:12]}); re-stage before publishing."
+        )
     if action == "release":
         tag = str(payload["tag"])
         title = str(payload.get("title") or tag)
@@ -1010,7 +1798,14 @@ def _dispatch_zenodo(
             resp_body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         err_text = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        raise RuntimeError(f"Zenodo HTTP {exc.code}: {redact_secrets(err_text[:500], [token])}") from None
+        safe = redact_secrets(err_text[:500], [token])
+        if 500 <= exc.code < 600:
+            raise UncertainPublishError(f"Zenodo HTTP {exc.code} (check deposit before retrying): {safe}") from None
+        raise RuntimeError(f"Zenodo HTTP {exc.code}: {safe}") from None
+    except (TimeoutError, OSError) as exc:
+        raise UncertainPublishError(
+            f"Zenodo transport error (check deposit before retrying): {redact_secrets(str(exc), [token])}"
+        ) from None
     parsed = json.loads(resp_body)
     doi = str(parsed.get("doi") or (parsed.get("metadata") or {}).get("doi") or "").strip()
     rec_id = str(parsed.get("record_id") or parsed.get("id") or deposition_id)
@@ -1021,7 +1816,7 @@ def _dispatch_zenodo(
     }
 
 
-def _google_refresh_access_token(creds: dict[str, str], timeout_sec: int = 20) -> str:
+def _google_refresh_access_token(creds: dict[str, Any], timeout_sec: int = 20) -> str:
     form = urllib.parse.urlencode(
         {
             "client_id": creds["client_id"],
@@ -1036,7 +1831,7 @@ def _google_refresh_access_token(creds: dict[str, str], timeout_sec: int = 20) -
         method="POST",
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
-    secret_values = [creds["client_secret"], creds["refresh_token"]]
+    secret_values = [str(creds["client_secret"]), str(creds["refresh_token"])]
     try:
         with _http_opener().open(req, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -1077,8 +1872,7 @@ def _dispatch_gmail(
         }
     if not creds:
         raise RuntimeError(
-            f"Direct cross-seat Gmail requires {vault / 'google.json'} "
-            "(run `publish_gate.py google-auth --client-secret-file <json>`)."
+            f"Direct cross-seat Gmail requires {vault / 'google.json'} (run `publish_gate.py google-auth`)."
         )
     access_token = _google_refresh_access_token(creds, timeout_sec=timeout_sec)
     msg = email.message.EmailMessage()
@@ -1102,7 +1896,16 @@ def _dispatch_gmail(
             parsed = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         err_text = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        raise RuntimeError(f"Gmail API HTTP {exc.code}: {redact_secrets(err_text[:400], [access_token])}") from None
+        safe = redact_secrets(err_text[:400], [access_token])
+        if action == "send" and 500 <= exc.code < 600:
+            raise UncertainPublishError(f"Gmail send HTTP {exc.code} (check Sent folder before retrying): {safe}") from None
+        raise RuntimeError(f"Gmail API HTTP {exc.code}: {safe}") from None
+    except (TimeoutError, OSError) as exc:
+        if action == "send":
+            raise UncertainPublishError(
+                f"Gmail send transport error (check Sent folder before retrying): {redact_secrets(str(exc), [access_token])}"
+            ) from None
+        raise RuntimeError(f"Gmail API transport error: {redact_secrets(str(exc), [access_token])}") from None
     rec_id = str(parsed.get("id") or "")
     return {"dry_run": False, "remote_id": rec_id, "live_url": f"gmail:{action}:{rec_id}"}
 
@@ -1118,6 +1921,15 @@ def _dispatch_gdrive(
     file_path = Path(str(payload["file_path"])).expanduser().resolve()
     if not file_path.is_file():
         raise RuntimeError(f"File to upload not found: {file_path}")
+    cur_sha, cur_size = _sha256_file(file_path)
+    if payload.get("file_sha256") and cur_sha != payload["file_sha256"]:
+        raise RuntimeError(
+            f"File bytes changed since staging ({file_path.name}); re-stage before publishing."
+        )
+    if payload.get("file_size") is not None and cur_size != int(payload["file_size"]):
+        raise RuntimeError(
+            f"File size changed since staging ({file_path.name}); re-stage before publishing."
+        )
     url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink"
     if dry_run:
         return {
@@ -1131,8 +1943,7 @@ def _dispatch_gdrive(
         }
     if not creds:
         raise RuntimeError(
-            f"Direct cross-seat Drive upload requires {vault / 'google.json'} "
-            "(run `publish_gate.py google-auth --client-secret-file <json>`)."
+            f"Direct cross-seat Drive upload requires {vault / 'google.json'} (run `publish_gate.py google-auth`)."
         )
     access_token = _google_refresh_access_token(creds, timeout_sec=20)
     boundary = f"hzm-drive-{secrets.token_hex(12)}"
@@ -1182,6 +1993,8 @@ def cmd_init_vault(args: argparse.Namespace) -> int:
     files = [
         ("x.template.json", json.dumps(X_TEMPLATE, indent=2) + "\n"),
         ("google.template.json", json.dumps(GOOGLE_TEMPLATE, indent=2) + "\n"),
+        ("facebook.template.json", json.dumps(FACEBOOK_TEMPLATE, indent=2) + "\n"),
+        ("orcid.template.json", json.dumps(ORCID_TEMPLATE, indent=2) + "\n"),
         ("README.txt", VAULT_README),
     ]
     for name, content in files:
@@ -1209,7 +2022,6 @@ def cmd_init_vault(args: argparse.Namespace) -> int:
             print(f"Created: {', '.join(created)}")
         if skipped:
             print(f"Kept existing: {', '.join(skipped)}")
-        print("Next: run `publish_gate.py x-auth` and/or `publish_gate.py google-auth`, then `probe`.")
     return 0
 
 
@@ -1239,7 +2051,6 @@ def cmd_x_auth(args: argparse.Namespace) -> int:
     if missing:
         raise ValueError(f"Missing required X OAuth 1.0a field(s): {', '.join(missing)}")
 
-    live_check: dict[str, Any] | None = None
     if not args.skip_verify:
         live_check = _verify_x_live({"mode": "oauth1", **creds})
         if not live_check.get("ok"):
@@ -1265,10 +2076,124 @@ def cmd_x_auth(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fb_auth(args: argparse.Namespace) -> int:
+    root = hzm_paths.discover_root(args.root)
+    vault = resolve_vault_dir(root, args.vault)
+    raw_token = getpass.getpass("Enter Facebook Page Access Token (or User Token with pages_manage_posts, hidden): ").strip()
+    if not raw_token:
+        raise ValueError("Facebook token cannot be empty.")
+
+    page_id = (args.page_id or "").strip()
+    page_name = ""
+    page_token = raw_token
+
+    if not args.skip_verify:
+        if not page_id:
+            # Auto-discover managed Pages from User Token via /me/accounts
+            req = urllib.request.Request(
+                f"{FB_GRAPH_BASE}/me/accounts?fields=id,name,access_token",
+                method="GET",
+                headers={"Authorization": f"Bearer {raw_token}", "Accept": "application/json"},
+            )
+            try:
+                with _http_opener().open(req, timeout=20) as resp:
+                    acct_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            except urllib.error.HTTPError as exc:
+                err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+                raise RuntimeError(
+                    f"Facebook /me/accounts HTTP {exc.code}: {redact_secrets(err[:300], [raw_token])}. "
+                    "If passing a Page Access Token directly, supply --page-id <PAGE_ID>."
+                ) from None
+            pages = acct_data.get("data") if isinstance(acct_data, dict) else []
+            if not isinstance(pages, list) or not pages:
+                raise RuntimeError(
+                    "No managed Facebook Pages found for this token. Create a Facebook Page first "
+                    "(personal walls cannot be posted via Meta Graph API; use `--mode intent` instead)."
+                )
+            chosen = pages[0]
+            page_id = str(chosen.get("id") or "").strip()
+            page_name = str(chosen.get("name") or "").strip()
+            page_token = str(chosen.get("access_token") or raw_token).strip()
+        else:
+            if not FB_PAGE_ID_RE.fullmatch(page_id):
+                raise ValueError(f"Invalid numeric Facebook --page-id: {page_id!r}")
+            check = _verify_facebook_live({"page_id": page_id, "page_access_token": page_token})
+            if not check.get("ok"):
+                raise RuntimeError(f"Facebook Page verification failed: {check.get('detail')}")
+            page_name = str(check.get("detail") or "")
+
+    if not page_id or not FB_PAGE_ID_RE.fullmatch(page_id):
+        raise ValueError("A numeric Facebook --page-id is required (pass --page-id or omit --skip-verify).")
+
+    stored = {
+        "page_id": page_id,
+        "page_name": page_name,
+        "page_access_token": page_token,
+        "configured_utc": hzm_paths.utc_now_str(),
+    }
+    dest = _write_locked_vault_json(vault, "facebook.json", stored)
+    report = {"saved": str(dest), "page_id": page_id, "page_name": page_name, "shared_across_seats": True}
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Saved locked Facebook Page credentials ({page_name or page_id}) -> {dest}")
+    return 0
+
+
+def cmd_orcid_config(args: argparse.Namespace) -> int:
+    root = hzm_paths.discover_root(args.root)
+    vault = resolve_vault_dir(root, args.vault)
+    orcid_id = validate_orcid_id(args.orcid_id)
+    member_token = ""
+    if args.member_token:
+        member_token = getpass.getpass("Enter ORCID Member API access token (hidden): ").strip()
+
+    works_count: int | None = None
+    if not args.skip_verify:
+        try:
+            works = _fetch_orcid_works(orcid_id, sandbox=bool(args.sandbox))
+            works_count = works["count"]
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise RuntimeError(
+                f"Unable to verify public ORCID record {orcid_id}: {exc} (pass --skip-verify to store offline)."
+            ) from None
+
+    stored = {
+        "orcid_id": orcid_id,
+        "member_access_token": member_token,
+        "sandbox": bool(args.sandbox),
+        "configured_utc": hzm_paths.utc_now_str(),
+    }
+    dest = _write_locked_vault_json(vault, "orcid.json", stored)
+    report = {
+        "saved": str(dest),
+        "orcid_id": orcid_id,
+        "member_api_configured": bool(member_token),
+        "public_works_count": works_count,
+        "zenodo_link_url": "https://zenodo.org/account/settings/linkedaccounts/",
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Saved ORCID config ({orcid_id}) -> {dest}")
+        if works_count is not None:
+            print(f"Verified public ORCID profile: {works_count} work(s) currently listed.")
+        if not member_token:
+            print("Link ORCID at https://zenodo.org/account/settings/linkedaccounts/ for free auto-sync of Zenodo DOIs.")
+    return 0
+
+
 def cmd_google_auth(args: argparse.Namespace) -> int:
     root = hzm_paths.discover_root(args.root)
     vault = resolve_vault_dir(root, args.vault)
-    if args.client_secret_file:
+    if args.reuse_client:
+        existing, _ = _load_google_creds(vault)
+        if not existing:
+            raise FileNotFoundError(
+                f"No existing google.json in {vault} to reuse; run `google-auth` without --reuse-client first."
+            )
+        client_id, client_secret = str(existing["client_id"]), str(existing["client_secret"])
+    elif args.client_secret_file:
         src = Path(args.client_secret_file).expanduser().resolve()
         if not src.is_file():
             raise FileNotFoundError(
@@ -1327,7 +2252,7 @@ def cmd_google_auth(args: argparse.Namespace) -> int:
         )
         auth_url = f"{GOOGLE_AUTH_URL}?{params}"
         if not args.json:
-            print("Approve Google access in your browser (Gmail + Drive for all local seats):")
+            print("Approve Google access in your browser (Gmail + Drive + YouTube for all local seats):")
             print(f"  {auth_url}")
         if not args.no_browser:
             webbrowser.open(auth_url)
@@ -1413,7 +2338,36 @@ def cmd_google_auth(args: argparse.Namespace) -> int:
     else:
         who = f" ({account})" if account else ""
         print(f"Saved locked Google OAuth credentials{who} -> {dest}")
-        print("Every local seat now has direct Gmail + Drive access through publish_gate.py.")
+        print("Every local seat now shares Gmail + Drive + YouTube access through publish_gate.py.")
+    return 0
+
+
+def cmd_set_approval_pin(args: argparse.Namespace) -> int:
+    root = hzm_paths.discover_root(args.root)
+    vault = resolve_vault_dir(root, args.vault)
+    pin = getpass.getpass("New human approval PIN/passphrase (min 6 chars, hidden): ").strip()
+    if len(pin) < 6:
+        raise ValueError("Approval PIN/passphrase must be at least 6 characters.")
+    confirm = getpass.getpass("Confirm PIN/passphrase: ").strip()
+    if not hmac.compare_digest(pin, confirm):
+        raise ValueError("PIN confirmation did not match.")
+    salt = secrets.token_hex(16)
+    digest = _hash_approval_pin(pin, salt, PIN_ITERATIONS)
+    dest = _write_locked_vault_json(
+        vault,
+        "approval_pin.json",
+        {
+            "kdf": "pbkdf2_hmac_sha256",
+            "iterations": PIN_ITERATIONS,
+            "salt": salt,
+            "digest": digest,
+            "configured_utc": hzm_paths.utc_now_str(),
+        },
+    )
+    if args.json:
+        print(json.dumps({"saved": str(dest), "approval_mode": "pin_sealed"}, indent=2))
+    else:
+        print(f"Vault sealed with human approval PIN -> {dest}")
     return 0
 
 
@@ -1424,7 +2378,11 @@ def cmd_probe(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report, indent=2))
         return 0
-    print(f"Auth vault: {report['vault_dir']} ({'initialized' if report['vault_initialized'] else 'not initialized'})")
+    print(
+        f"Auth vault: {report['vault_dir']} "
+        f"({'initialized' if report['vault_initialized'] else 'not initialized'}, "
+        f"approval={report['approval_mode']})"
+    )
     for row in report["domains"]:
         shared = (
             "all-seats"
@@ -1449,8 +2407,11 @@ def cmd_stage(args: argparse.Namespace) -> int:
     vault = resolve_vault_dir(root, args.vault)
     seat = hzm_paths.clean_seat(args.seat)
     domain = args.domain.lower().strip()
-    if domain not in SUPPORTED_DOMAINS:
-        raise ValueError(f"Unsupported domain {domain!r}; choose from {', '.join(SUPPORTED_DOMAINS)}")
+    if domain not in STAGEABLE_DOMAINS:
+        raise ValueError(
+            f"Domain {domain!r} does not have an automated publish driver; "
+            f"stageable domains: {', '.join(STAGEABLE_DOMAINS)}"
+        )
 
     text = args.text or ""
     if args.text_file:
@@ -1484,21 +2445,76 @@ def cmd_stage(args: argparse.Namespace) -> int:
             "weighted_chars": weighted,
             "reply_to": reply_to,
             "quote_tweet_id": quote_id,
+            "delivery_mode": args.mode,
         }
         scan_fields.append(text)
+    elif domain == "facebook":
+        action = action or "post"
+        if action != "post":
+            raise ValueError(f"Unsupported Facebook action {action!r}; only 'post' is supported.")
+        text = text.strip()
+        link = (args.link or "").strip() or None
+        if not text and not link:
+            raise ValueError("Facebook post requires --text (or --text-file) and/or --link.")
+        payload = {"text": text, "link": link, "delivery_mode": args.mode}
+        scan_fields.extend([text, link or ""])
+    elif domain == "youtube":
+        action = action or "upload"
+        if action != "upload":
+            raise ValueError(f"Unsupported YouTube action {action!r}; only 'upload' is supported.")
+        if not args.file_path or not args.title:
+            raise ValueError("YouTube stage requires --file-path and --title.")
+        vpath = Path(args.file_path).expanduser().resolve()
+        if not vpath.is_file():
+            raise FileNotFoundError(f"Video file does not exist: {vpath}")
+        v_sha, v_size = _sha256_file(vpath)
+        privacy = (args.privacy or "unlisted").strip().lower()
+        if privacy not in YOUTUBE_PRIVACY_VALUES:
+            raise ValueError(f"YouTube --privacy must be one of {', '.join(YOUTUBE_PRIVACY_VALUES)}")
+        tags = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
+        payload = {
+            "file_path": str(vpath),
+            "file_sha256": v_sha,
+            "file_size": v_size,
+            "title": args.title.strip(),
+            "text": text.strip(),
+            "tags": tags,
+            "privacy": privacy,
+            "category_id": (args.category_id or "28").strip(),
+            "made_for_kids": bool(args.made_for_kids),
+        }
+        scan_fields.extend([args.title, text, *tags])
+    elif domain == "orcid":
+        action = action or "work"
+        if action not in {"work", "bibtex", "sync-check"}:
+            raise ValueError("ORCID --action must be 'work', 'bibtex', or 'sync-check'.")
+        if not args.title and not args.doi:
+            raise ValueError("ORCID stage requires --title and/or --doi.")
+        payload = {
+            "title": (args.title or "").strip(),
+            "doi": (args.doi or "").strip(),
+            "year": (args.year or time.strftime("%Y")).strip(),
+            "work_type": (args.work_type or "preprint").strip(),
+            "url": (args.link or "").strip() or None,
+            "author": (args.author or "").strip() or None,
+        }
+        scan_fields.extend([payload["title"], payload["doi"], payload["url"] or ""])
     elif domain == "github":
         action = action or "push"
         if action not in {"push", "release"}:
             raise ValueError(f"Unsupported GitHub action {action!r}; choose 'push' or 'release'.")
         if not args.repo_path:
             raise ValueError("GitHub stage requires --repo-path.")
+        rpath = Path(args.repo_path).expanduser().resolve()
+        head_sha = _git_head_sha(rpath)
         if action == "release":
             tag = (args.tag or "").strip()
             if not tag or not TAG_RE.fullmatch(tag):
                 raise ValueError(f"GitHub release requires valid --tag (got {tag!r}).")
             title = (args.title or tag).strip()
             payload = {
-                "repo_path": str(Path(args.repo_path).expanduser().resolve()),
+                "repo_path": str(rpath),
+                "head_sha": head_sha,
                 "tag": tag,
                 "title": title,
                 "text": text.strip(),
@@ -1506,7 +2522,8 @@ def cmd_stage(args: argparse.Namespace) -> int:
             scan_fields.extend([title, text])
         else:
             payload = {
-                "repo_path": str(Path(args.repo_path).expanduser().resolve()),
+                "repo_path": str(rpath),
+                "head_sha": head_sha,
                 "remote": (args.remote or "origin").strip(),
                 "branch": (args.branch or "main").strip(),
             }
@@ -1532,9 +2549,12 @@ def cmd_stage(args: argparse.Namespace) -> int:
             raise ValueError("Drive stage requires --file-path.")
         target_file = Path(args.file_path).expanduser().resolve()
         if not target_file.is_file():
-            raise ValueError(f"File does not exist: {target_file}")
+            raise FileNotFoundError(f"File does not exist: {target_file}")
+        f_sha, f_size = _sha256_file(target_file)
         payload = {
             "file_path": str(target_file),
+            "file_sha256": f_sha,
+            "file_size": f_size,
             "folder_id": (args.folder_id or "").strip() or None,
         }
     else:
@@ -1607,8 +2627,10 @@ def cmd_list(args: argparse.Namespace) -> int:
         return 0
     for pkt in items:
         summary = ""
-        if isinstance(pkt.get("payload"), dict) and pkt["payload"].get("text"):
-            summary = " | " + str(pkt["payload"]["text"]).replace("\n", " ")[:60]
+        if isinstance(pkt.get("payload"), dict):
+            snippet = pkt["payload"].get("text") or pkt["payload"].get("title") or ""
+            if snippet:
+                summary = " | " + str(snippet).replace("\n", " ")[:60]
         print(
             f"{pkt['packet_id']}  [{pkt['status']}]  {pkt['domain']}/{pkt['action']}  "
             f"hash={pkt['approval_hash_short']}  seat={pkt['staged_by_seat']}{summary}"
@@ -1680,13 +2702,23 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
         scan_fields = [packet.get("note") or ""]
         if isinstance(payload, dict):
-            for key in ("text", "subject", "to", "title"):
+            for key in ("text", "subject", "to", "title", "link"):
                 if payload.get(key):
                     scan_fields.append(str(payload[key]))
         check_publish_safe_text(scan_fields, vault=vault if vault.is_dir() else None)
 
         if args.dry_run:
-            preview = _execute_domain(domain, action, payload, vault, dry_run=True)
+            preview = _execute_domain(
+                domain,
+                action,
+                payload,
+                vault,
+                qdir,
+                packet["packet_id"],
+                dry_run=True,
+                force_intent=bool(args.intent),
+                open_browser=False,
+            )
             result = {
                 "packet_id": packet["packet_id"],
                 "domain": domain,
@@ -1703,14 +2735,29 @@ def cmd_publish(args: argparse.Namespace) -> int:
                 print(f"[DRY RUN] {domain}/{action} packet {packet['packet_id']} verified.")
                 print(f"  Authorized by: {approver} | Hash: {recomputed[:12]}")
                 print(f"  Auth ready: {preview.get('auth_ready')}")
-                if preview.get("url"):
+                if preview.get("intent_url"):
+                    print(f"  Intent URL: {preview['intent_url']}")
+                elif preview.get("url"):
                     print(f"  Target: {preview.get('method', 'POST')} {preview['url']}")
             return 0
 
+        if not args.dry_run:
+            _verify_approval_pin(vault)
+
         try:
-            receipt = _execute_domain(domain, action, payload, vault, dry_run=False)
-        except TimeoutError as exc:
-            packet["status"] = "uncertain_timeout"
+            receipt = _execute_domain(
+                domain,
+                action,
+                payload,
+                vault,
+                qdir,
+                packet["packet_id"],
+                dry_run=False,
+                force_intent=bool(args.intent),
+                open_browser=bool(args.open_browser),
+            )
+        except (TimeoutError, UncertainPublishError) as exc:
+            packet["status"] = "uncertain_delivery"
             packet["last_error"] = str(exc)
             hzm_paths.atomic_write_json(pkt_path, packet)
             _append_audit_log(
@@ -1723,7 +2770,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
                     "staged_by_seat": packet["staged_by_seat"],
                     "published_by_seat": exec_seat,
                     "authorized_by": approver,
-                    "outcome": "uncertain_timeout",
+                    "outcome": "uncertain_delivery",
                     "error": str(exc),
                 },
             )
@@ -1753,6 +2800,10 @@ def cmd_publish(args: argparse.Namespace) -> int:
         packet["published_utc"] = hzm_paths.utc_now_str()
         packet["remote_id"] = receipt.get("remote_id")
         packet["live_url"] = receipt.get("live_url")
+        packet["delivery"] = receipt.get("delivery", "api")
+        if "actual_privacy" in receipt:
+            packet["requested_privacy"] = receipt.get("requested_privacy")
+            packet["actual_privacy"] = receipt.get("actual_privacy")
         packet["last_error"] = None
         hzm_paths.atomic_write_json(pkt_path, packet)
         log_path = _append_audit_log(
@@ -1765,6 +2816,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
                 "staged_by_seat": packet["staged_by_seat"],
                 "published_by_seat": exec_seat,
                 "authorized_by": approver,
+                "delivery": packet["delivery"],
                 "outcome": "published",
                 "remote_id": packet["remote_id"],
                 "live_url": packet["live_url"],
@@ -1775,7 +2827,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(out, indent=2, ensure_ascii=False))
     else:
-        print(f"Published {domain}/{action} packet {packet['packet_id']}")
+        print(f"Published {domain}/{action} packet {packet['packet_id']} ({packet['delivery']})")
         print(f"  Authorized by: {approver} | Seat: {exec_seat}")
         print(f"  Live URL: {packet['live_url']}")
         print(f"  Audit log: {log_path}")
@@ -1787,11 +2839,25 @@ def _execute_domain(
     action: str,
     payload: dict[str, Any],
     vault: Path,
+    queue_dir: Path,
+    packet_id: str,
     *,
     dry_run: bool,
+    force_intent: bool = False,
+    open_browser: bool = False,
 ) -> dict[str, Any]:
     if domain == "x":
-        return _dispatch_x(payload, vault, dry_run=dry_run)
+        return _dispatch_x(
+            payload, vault, dry_run=dry_run, force_intent=force_intent, open_browser=open_browser
+        )
+    if domain == "facebook":
+        return _dispatch_facebook(
+            payload, vault, dry_run=dry_run, force_intent=force_intent, open_browser=open_browser
+        )
+    if domain == "youtube":
+        return _dispatch_youtube(payload, vault, dry_run=dry_run)
+    if domain == "orcid":
+        return _dispatch_orcid(action, payload, vault, queue_dir, packet_id, dry_run=dry_run)
     if domain == "github":
         return _dispatch_github(action, payload, dry_run=dry_run)
     if domain == "zenodo":
@@ -1827,17 +2893,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_xauth.add_argument("--json", action="store_true")
     p_xauth.set_defaults(func=cmd_x_auth)
 
+    p_fb = sub.add_parser("fb-auth", help="Save & verify a Facebook Page Access Token (free in Meta Dev Mode).")
+    p_fb.add_argument("--page-id", default="", help="Numeric Facebook Page ID (auto-detected if omitted).")
+    p_fb.add_argument("--skip-verify", action="store_true", help="Store without calling Graph API.")
+    p_fb.add_argument("--json", action="store_true")
+    p_fb.set_defaults(func=cmd_fb_auth)
+
+    p_orc = sub.add_parser("orcid-config", help="Configure ORCID iD for public sync checks, BibTeX, or Member API.")
+    p_orc.add_argument("--orcid-id", required=True, help="ORCID iD (e.g. 0000-0002-1825-0097).")
+    p_orc.add_argument("--member-token", action="store_true", help="Prompt for optional institutional Member API token.")
+    p_orc.add_argument("--sandbox", action="store_true", help="Use sandbox.orcid.org.")
+    p_orc.add_argument("--skip-verify", action="store_true", help="Store without verifying public ORCID profile.")
+    p_orc.add_argument("--json", action="store_true")
+    p_orc.set_defaults(func=cmd_orcid_config)
+
     p_gauth = sub.add_parser(
         "google-auth",
-        help="Run localhost OAuth 2.0 + PKCE login to share Gmail & Drive access across all seats.",
+        help="Run localhost OAuth 2.0 + PKCE login to share Gmail, Drive & YouTube across all seats.",
     )
+    p_gauth.add_argument("--reuse-client", action="store_true", help="Reuse client_id/secret already in google.json.")
     p_gauth.add_argument("--client-secret-file", default="", help="Google Cloud Desktop OAuth client JSON file.")
     p_gauth.add_argument("--client-id", default="", help="Google OAuth Client ID (if not using JSON file).")
-    p_gauth.add_argument("--scopes", default="", help="Comma-separated OAuth scopes (defaults to Gmail + Drive).")
+    p_gauth.add_argument("--scopes", default="", help="Comma-separated OAuth scopes (defaults to Gmail + Drive + YouTube).")
     p_gauth.add_argument("--timeout", type=int, default=180, help="Seconds to wait for browser callback.")
     p_gauth.add_argument("--no-browser", action="store_true", help="Print auth URL without launching browser.")
     p_gauth.add_argument("--json", action="store_true")
     p_gauth.set_defaults(func=cmd_google_auth)
+
+    p_pin = sub.add_parser("set-approval-pin", help="Seal live publish calls behind a human-typed PBKDF2 PIN.")
+    p_pin.add_argument("--json", action="store_true")
+    p_pin.set_defaults(func=cmd_set_approval_pin)
 
     p_probe = sub.add_parser("probe", help="Inspect readiness across every upload domain (no secrets printed).")
     p_probe.add_argument("--live", action="store_true", help="Verify network liveness of configured credentials.")
@@ -1845,11 +2930,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.set_defaults(func=cmd_probe)
 
     p_stage = sub.add_parser("stage", help="Stage an immutable upload packet for human approval.")
-    p_stage.add_argument("--domain", required=True, choices=SUPPORTED_DOMAINS)
+    p_stage.add_argument("--domain", required=True, choices=STAGEABLE_DOMAINS)
     p_stage.add_argument("--seat", required=True, help="Staging seat ID (e.g. neon, mira, claude).")
-    p_stage.add_argument("--action", default="", help="Domain action (post, push, release, publish, draft, send, upload).")
-    p_stage.add_argument("--text", default="", help="Post, release notes, or message text.")
+    p_stage.add_argument("--action", default="", help="Domain action (post, upload, push, release, publish, work, draft, send).")
+    p_stage.add_argument("--mode", default="auto", choices=("auto", "api", "intent"), help="Delivery mode for x/facebook.")
+    p_stage.add_argument("--text", default="", help="Post, video description, release notes, or message text.")
     p_stage.add_argument("--text-file", default="", help="Read text from UTF-8 file.")
+    p_stage.add_argument("--link", default="", help="URL for facebook post or ORCID work.")
     p_stage.add_argument("--reply-to", default="", help="X numeric tweet ID to reply to.")
     p_stage.add_argument("--quote-tweet-id", default="", help="X numeric tweet ID to quote.")
     p_stage.add_argument("--long-post", action="store_true", help="Allow >280 weighted chars for X Premium.")
@@ -1857,12 +2944,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_stage.add_argument("--remote", default="origin", help="Git remote (default: origin).")
     p_stage.add_argument("--branch", default="main", help="Git branch (default: main).")
     p_stage.add_argument("--tag", default="", help="Git tag for github release.")
-    p_stage.add_argument("--title", default="", help="Release title for github release.")
+    p_stage.add_argument("--title", default="", help="Title for youtube video, ORCID work, or github release.")
+    p_stage.add_argument("--tags", default="", help="Comma-separated YouTube tags.")
+    p_stage.add_argument("--privacy", default="unlisted", choices=YOUTUBE_PRIVACY_VALUES, help="YouTube privacy status.")
+    p_stage.add_argument("--category-id", default="28", help="YouTube category ID (default: 28 Science & Tech).")
+    p_stage.add_argument("--made-for-kids", action="store_true", help="YouTube made-for-kids flag.")
+    p_stage.add_argument("--doi", default="", help="DOI for ORCID work/sync-check.")
+    p_stage.add_argument("--year", default="", help="Publication year for ORCID work.")
+    p_stage.add_argument("--work-type", default="preprint", help="ORCID work type (default: preprint).")
+    p_stage.add_argument("--author", default="", help="Author string for ORCID BibTeX export.")
     p_stage.add_argument("--deposition-id", default="", help="Zenodo deposition ID.")
     p_stage.add_argument("--sandbox", action="store_true", help="Use sandbox.zenodo.org.")
     p_stage.add_argument("--to", default="", help="Recipient email for gmail.")
     p_stage.add_argument("--subject", default="", help="Subject line for gmail.")
-    p_stage.add_argument("--file-path", default="", help="Local file path for gdrive upload.")
+    p_stage.add_argument("--file-path", default="", help="Local file path for youtube or gdrive upload.")
     p_stage.add_argument("--folder-id", default="", help="Target Google Drive folder ID.")
     p_stage.add_argument("--note", default="", help="Short operator note for the staged packet.")
     p_stage.add_argument("--json", action="store_true")
@@ -1872,7 +2967,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument(
         "--status",
         default="staged",
-        choices=("staged", "published", "cancelled", "uncertain_timeout", "all"),
+        choices=("staged", "published", "cancelled", "uncertain_delivery", "uncertain_timeout", "all"),
     )
     p_list.add_argument("--json", action="store_true")
     p_list.set_defaults(func=cmd_list)
@@ -1882,6 +2977,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--authorized-by", required=True, help="Approving human name (AI seat names rejected).")
     p_pub.add_argument("--confirm-hash", required=True, help="First >=8 hex chars of packet approval_hash.")
     p_pub.add_argument("--seat", default="", help="Executing seat ID recorded in audit receipt.")
+    p_pub.add_argument("--intent", action="store_true", help="Force free $0 browser Web Intent mode for x/facebook.")
+    p_pub.add_argument("--open-browser", action="store_true", help="Open Web Intent URL in default browser.")
     p_pub.add_argument("--dry-run", action="store_true", help="Validate gate and print redacted request preview.")
     p_pub.add_argument("--json", action="store_true")
     p_pub.set_defaults(func=cmd_publish)

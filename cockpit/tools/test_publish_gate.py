@@ -447,3 +447,376 @@ def test_missing_auth_files_report_file_not_found(
     )
     assert rc == 2
     assert "not found" in capsys.readouterr().err.lower()
+
+
+def test_claude_audit_findings_1_to_6(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, vault, state = _setup_dirs(tmp_path)
+    vault.mkdir()
+
+    # Finding 4: least-privilege Google scopes (no unused *.readonly for gmail/drive, includes youtube.upload)
+    assert "https://www.googleapis.com/auth/gmail.readonly" not in publish_gate.DEFAULT_GOOGLE_SCOPES
+    assert "https://www.googleapis.com/auth/drive.readonly" not in publish_gate.DEFAULT_GOOGLE_SCOPES
+    assert publish_gate.YOUTUBE_UPLOAD_SCOPE in publish_gate.DEFAULT_GOOGLE_SCOPES
+
+    # Finding 6: emoji/CJK count as 2 in X weighted length, and moltbook rejected at stage time
+    assert publish_gate.x_weighted_length("hi 🚀") == 5  # 'h'(1)+'i'(1)+' '(1)+'🚀'(2)
+    assert publish_gate.x_weighted_length("日本語") == 6
+    with pytest.raises(SystemExit):
+        publish_gate.main(["--root", str(root), "--vault", str(vault), "stage", "--domain", "moltbook", "--seat", "neon", "--text", "hi"])
+
+    # Finding 2: gdrive hashes file bytes at stage and rejects file modification at publish
+    doc = tmp_path / "draft.txt"
+    doc.write_text("original bytes", encoding="utf-8")
+    rc = publish_gate.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "--state-dir",
+            str(state),
+            "stage",
+            "--domain",
+            "gdrive",
+            "--seat",
+            "neon",
+            "--file-path",
+            str(doc),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    gpkt = json.loads(capsys.readouterr().out)
+    assert gpkt["payload"]["file_sha256"] == hashlib.sha256(b"original bytes").hexdigest()
+    doc.write_text("swapped malicious bytes", encoding="utf-8")
+    rc = publish_gate.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "--state-dir",
+            str(state),
+            "publish",
+            "--id",
+            gpkt["packet_id"],
+            "--authorized-by",
+            "Alice Owner",
+            "--confirm-hash",
+            gpkt["approval_hash_short"],
+            "--dry-run",
+        ]
+    )
+    assert rc == 2
+    assert "changed since staging" in capsys.readouterr().err
+
+    # Finding 3: HTTP 503 on X marks packet uncertain_delivery and blocks duplicate retry
+    (vault / "x.json").write_text(
+        json.dumps({"api_key": "k1", "api_secret": "s1", "access_token": "t1", "access_token_secret": "ts1"}),
+        encoding="utf-8",
+    )
+    rc = publish_gate.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "--state-dir",
+            str(state),
+            "stage",
+            "--domain",
+            "x",
+            "--seat",
+            "neon",
+            "--mode",
+            "api",
+            "--text",
+            "Testing 5xx uncertainty guard",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    xpkt = json.loads(capsys.readouterr().out)
+    fake_opener = mock.MagicMock()
+    fake_opener.open.side_effect = urllib.error.HTTPError(
+        publish_gate.X_TWEETS_URL, 503, "Service Unavailable", {}, io.BytesIO(b'{"error":"overload"}')
+    )
+    with mock.patch.object(publish_gate, "_http_opener", return_value=fake_opener):
+        rc = publish_gate.main(
+            [
+                "--root",
+                str(root),
+                "--vault",
+                str(vault),
+                "--state-dir",
+                str(state),
+                "publish",
+                "--id",
+                xpkt["packet_id"],
+                "--authorized-by",
+                "Alice Owner",
+                "--confirm-hash",
+                xpkt["approval_hash_short"],
+            ]
+        )
+    assert rc == 2
+    capsys.readouterr()
+    saved_pkt = json.loads((root / "audit_lane" / "publish_queue" / f"{xpkt['packet_id']}.json").read_text(encoding="utf-8"))
+    assert saved_pkt["status"] == "uncertain_delivery"
+
+    # Finding 1: approval_pin.json blocks non-interactive publish and rejects wrong PIN
+    salt = "00112233445566778899aabbccddeeff"
+    digest = publish_gate._hash_approval_pin("correct-pin-99", salt, iterations=1000)
+    (vault / "approval_pin.json").write_text(
+        json.dumps({"kdf": "pbkdf2_hmac_sha256", "iterations": 1000, "salt": salt, "digest": digest}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid human approval PIN"):
+        publish_gate._verify_approval_pin(vault, pin_override="wrong-pin")
+    publish_gate._verify_approval_pin(vault, pin_override="correct-pin-99")
+
+    # Finding 5: _write_locked_vault_json fails closed if ACL restriction fails
+    with (
+        mock.patch.object(publish_gate, "_restrict_permissions", side_effect=RuntimeError("icacls failed")),
+        pytest.raises(RuntimeError, match="icacls failed"),
+    ):
+        publish_gate._write_locked_vault_json(vault, "secret.json", {"k": "v"})
+
+
+def test_x_intent_facebook_youtube_and_orcid_drivers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, vault, state = _setup_dirs(tmp_path)
+    vault.mkdir()
+
+    # 1. Free $0 X web intent mode works with ZERO x.json keys
+    rc = publish_gate.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "--state-dir",
+            str(state),
+            "stage",
+            "--domain",
+            "x",
+            "--seat",
+            "neon",
+            "--mode",
+            "intent",
+            "--text",
+            "Free browser post https://doi.org/10.5281/zenodo.25236815",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    xpkt = json.loads(capsys.readouterr().out)
+    rc = publish_gate.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "--state-dir",
+            str(state),
+            "publish",
+            "--id",
+            xpkt["packet_id"],
+            "--authorized-by",
+            "Alice Owner",
+            "--confirm-hash",
+            xpkt["approval_hash_short"],
+            "--json",
+        ]
+    )
+    assert rc == 0
+    xpub = json.loads(capsys.readouterr().out)
+    assert xpub["delivery"] == "web_intent"
+    assert xpub["live_url"].startswith("https://x.com/intent/tweet?")
+
+    # 2. ORCID checksum validation + BibTeX export path
+    assert publish_gate.validate_orcid_id("https://orcid.org/0000-0002-1825-0097") == "0000-0002-1825-0097"
+    with pytest.raises(ValueError, match="checksum"):
+        publish_gate.validate_orcid_id("0000-0002-1825-0098")
+    (vault / "orcid.json").write_text(json.dumps({"orcid_id": "0000-0002-1825-0097"}), encoding="utf-8")
+    rc = publish_gate.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "--state-dir",
+            str(state),
+            "stage",
+            "--domain",
+            "orcid",
+            "--seat",
+            "neon",
+            "--title",
+            "Example Open Paper",
+            "--doi",
+            "10.5281/zenodo.999999",
+            "--year",
+            "2026",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    opkt = json.loads(capsys.readouterr().out)
+    with mock.patch.object(publish_gate, "_fetch_orcid_works", return_value={"count": 0, "dois": []}):
+        rc = publish_gate.main(
+            [
+                "--root",
+                str(root),
+                "--vault",
+                str(vault),
+                "--state-dir",
+                str(state),
+                "publish",
+                "--id",
+                opkt["packet_id"],
+                "--authorized-by",
+                "Alice Owner",
+                "--confirm-hash",
+                opkt["approval_hash_short"],
+                "--json",
+            ]
+        )
+    assert rc == 0
+    opub = json.loads(capsys.readouterr().out)
+    assert opub["delivery"] == "bibtex_export"
+    assert Path(opub["remote_id"]).is_file()
+
+    # 3. YouTube resumable upload + actual_privacy readback
+    (vault / "google.json").write_text(
+        json.dumps(
+            {
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+                "account": "owner@example.com",
+                "scopes": list(publish_gate.DEFAULT_GOOGLE_SCOPES),
+            }
+        ),
+        encoding="utf-8",
+    )
+    vid = tmp_path / "demo.mp4"
+    vid.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    rc = publish_gate.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "--state-dir",
+            str(state),
+            "stage",
+            "--domain",
+            "youtube",
+            "--seat",
+            "neon",
+            "--file-path",
+            str(vid),
+            "--title",
+            "Open Science Demo",
+            "--privacy",
+            "public",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    ypkt = json.loads(capsys.readouterr().out)
+
+    class _YTInitResp(_FakeResponse):
+        def __init__(self, payload: dict, status: int = 200) -> None:
+            super().__init__(payload, status=status)
+            self.headers = {"Location": "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=abc123"}
+
+    fake_opener = mock.MagicMock()
+    fake_opener.open.side_effect = [
+        _YTInitResp({}, status=200),
+        _FakeResponse({"id": "dQw4w9WgXcQ", "status": {"privacyStatus": "private"}}, status=200),
+    ]
+    with (
+        mock.patch.object(publish_gate, "_google_refresh_access_token", return_value="ya29.fake"),
+        mock.patch.object(publish_gate, "_http_opener", return_value=fake_opener),
+    ):
+        rc = publish_gate.main(
+            [
+                "--root",
+                str(root),
+                "--vault",
+                str(vault),
+                "--state-dir",
+                str(state),
+                "publish",
+                "--id",
+                ypkt["packet_id"],
+                "--authorized-by",
+                "Alice Owner",
+                "--confirm-hash",
+                ypkt["approval_hash_short"],
+                "--json",
+            ]
+        )
+    assert rc == 0
+    ypub = json.loads(capsys.readouterr().out)
+    assert ypub["live_url"] == "https://youtu.be/dQw4w9WgXcQ"
+    assert ypub["requested_privacy"] == "public"
+    assert ypub["actual_privacy"] == "private"
+
+    # 4. Facebook Page API mocked publish
+    (vault / "facebook.json").write_text(
+        json.dumps({"page_id": "1234567890", "page_name": "Research Page", "page_access_token": "fb_tok_secret"}),
+        encoding="utf-8",
+    )
+    rc = publish_gate.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "--state-dir",
+            str(state),
+            "stage",
+            "--domain",
+            "facebook",
+            "--seat",
+            "neon",
+            "--text",
+            "New preprint live!",
+            "--link",
+            "https://doi.org/10.5281/zenodo.25236815",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    fpkt = json.loads(capsys.readouterr().out)
+    fb_opener = mock.MagicMock()
+    fb_opener.open.return_value = _FakeResponse({"id": "1234567890_987654321"}, status=200)
+    with mock.patch.object(publish_gate, "_http_opener", return_value=fb_opener):
+        rc = publish_gate.main(
+            [
+                "--root",
+                str(root),
+                "--vault",
+                str(vault),
+                "--state-dir",
+                str(state),
+                "publish",
+                "--id",
+                fpkt["packet_id"],
+                "--authorized-by",
+                "Alice Owner",
+                "--confirm-hash",
+                fpkt["approval_hash_short"],
+                "--json",
+            ]
+        )
+    assert rc == 0
+    fpub = json.loads(capsys.readouterr().out)
+    assert fpub["live_url"] == "https://www.facebook.com/1234567890_987654321"
+    assert "fb_tok_secret" not in json.dumps(fpub)
