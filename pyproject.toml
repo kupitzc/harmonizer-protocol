@@ -96,6 +96,7 @@ exclude = ["/cockpit/tools/test_*.py", "**/.hzm/**", "**/.cache/**", "**/__pycac
 include = [
     "/docs/CAMPAIGNS.md",
     "/docs/CAMPAIGN_ITEMS.md",
+    "/docs/CONTRIBUTE_COMPUTE.md",
     "/docs/SWARM_PROTOCOL.md",
     "/examples/cockpit-preview/build.py",
     "/examples/cockpit-preview/index.html",

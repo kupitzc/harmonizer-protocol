@@ -289,3 +289,76 @@ def test_extract_ratelimit_headers_normalizes_and_ignores_secrets() -> None:
     assert crl["limit_requests"] == 14400
     assert crl["remaining_requests"] == 14000
     assert crl["retry_after"] == "12"
+
+
+def test_community_compute_node_lifecycle_and_privacy_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, vault, _state = _dirs(tmp_path)
+    monkeypatch.setenv("DONOR_NODE_TOKEN", "donor_secret_token_do_not_leak_999")
+
+    # Refuse plaintext http:// on public host
+    rc_bad = free_swarm.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "add-node",
+            "--id",
+            "bad-http",
+            "--url",
+            "http://donor.example.org/v1",
+            "--model",
+            "qwen2.5-coder:32b",
+            "--no-key",
+        ]
+    )
+    assert rc_bad == 2
+    assert "https:// TLS" in capsys.readouterr().err
+
+    # Add valid HTTPS contributed compute node
+    rc_add = free_swarm.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "add-node",
+            "--id",
+            "donor-h100",
+            "--url",
+            "https://donor.example.org/v1",
+            "--model",
+            "Qwen/Qwen2.5-Coder-32B-Instruct",
+            "--label",
+            "Donor H100",
+            "--from-env",
+            "DONOR_NODE_TOKEN",
+            "--json",
+        ]
+    )
+    assert rc_add == 0
+    add_out = capsys.readouterr().out
+    assert "donor_secret_token_do_not_leak_999" not in add_out
+    assert json.loads(add_out)["node_id"] == "donor-h100"
+
+    # List nodes (zero secret leakage)
+    rc_ls = free_swarm.main(["--root", str(root), "--vault", str(vault), "nodes", "--json"])
+    assert rc_ls == 0
+    ls_out = capsys.readouterr().out
+    assert "donor_secret_token_do_not_leak_999" not in ls_out
+    assert json.loads(ls_out)["count"] == 1
+
+    # Included in public_safe pool, strictly EXCLUDED from local_only pool!
+    with mock.patch.object(free_swarm, "_ollama_installed_models", return_value=[]):
+        pub_pool = free_swarm.resolve_armed_pool(vault, privacy="public_safe")
+        loc_pool = free_swarm.resolve_armed_pool(vault, privacy="local_only")
+    assert any(rv.spec.vendor_id == "donor-h100" for rv in pub_pool)
+    assert not any(rv.spec.vendor_id == "donor-h100" for rv in loc_pool)
+
+    # Remove node cleanly
+    rc_rm = free_swarm.main(["--root", str(root), "--vault", str(vault), "remove-node", "--id", "donor-h100", "--json"])
+    assert rc_rm == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "REMOVED"
+    assert free_swarm.load_community_nodes(vault) == {}

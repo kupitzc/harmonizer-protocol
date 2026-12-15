@@ -320,3 +320,26 @@ def test_stop_when_not_running_and_detach_loopback_guard(
     assert "no PID file" in capsys.readouterr().out
     assert cockpit_hud.main(["--root", str(root), "--detach", "--host", "0.0.0.0"]) == 2
     assert "refusing non-loopback" in capsys.readouterr().err
+
+
+def test_community_compute_node_appears_in_hud_without_leaking_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, vault, _ = _make_isolated_env(tmp_path, monkeypatch)
+    store = json.loads((vault / "free_compute.json").read_text(encoding="utf-8"))
+    store["nodes"] = {
+        "donor-gpu": {
+            "base_url": "https://gpu.example.org/v1",
+            "model": "Qwen/Qwen2.5-Coder-32B-Instruct",
+            "label": "Community H100",
+            "api_key": "donor_top_secret_key_777",
+        }
+    }
+    (vault / "free_compute.json").write_text(json.dumps(store), encoding="utf-8")
+
+    data = cockpit_hud.collect_telemetry(root)
+    by_vendor = {v["vendor"]: v for v in data["free_swarm"]["vendors"]}
+    assert "donor-gpu" in by_vendor
+    assert by_vendor["donor-gpu"]["ready"] is True
+    assert by_vendor["donor-gpu"]["is_community_node"] is True
+    assert "donor_top_secret_key_777" not in json.dumps(data)

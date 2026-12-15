@@ -586,14 +586,16 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         except ValueError:
             vault = Path.home() / ".config" / "hzm-auth"
         out: list[dict[str, Any]] = []
-        for spec in sorted(free_swarm.VENDOR_CATALOG.values(), key=lambda s: s.priority):
+        for spec in free_swarm.all_vendor_specs(vault):
             rv = free_swarm.resolve_vendor(spec.vendor_id, vault, probe_ollama=True)
+            is_node = spec.vendor_id not in free_swarm.VENDOR_CATALOG
             out.append(
                 {
                     "vendor": spec.vendor_id,
                     "display_name": spec.display_name,
-                    "color": FREE_VENDOR_COLORS.get(spec.vendor_id, "#38bdf8"),
+                    "color": FREE_VENDOR_COLORS.get(spec.vendor_id, "#f59e0b" if is_node else "#38bdf8"),
                     "ready": rv.ready,
+                    "is_community_node": is_node,
                     "hosting": spec.hosting,
                     "local_only_safe": spec.local_only_safe,
                     "data_policy": spec.data_policy,
@@ -1316,7 +1318,7 @@ function renderFreeSwarm(fs) {
         capTxt = `<span style="color:var(--teal)">${Math.round(v.ratelimit.remaining_tokens/1000)}k/${Math.round(v.ratelimit.limit_tokens/1000)}k tok · HDR</span>`;
       }
     }
-    const badge = !v.ready ? "UNARMED" : (v.rate_limits_24h > 0 ? `429×${v.rate_limits_24h}` : (v.quota_source === "header" ? "LIVE HDR" : "READY"));
+    const badge = !v.ready ? "UNARMED" : (v.rate_limits_24h > 0 ? `429×${v.rate_limits_24h}` : (v.quota_source === "header" ? "LIVE HDR" : (v.is_community_node ? "DONOR NODE" : "READY")));
     return `<div class="fcard ${v.ready ? "" : "unarmed"}" style="--faccent:${esc(v.color)}">
       <div class="fhead"><span style="color:${esc(v.color)}">${esc(v.vendor.toUpperCase())}</span><span>${badge}</span></div>
       <div class="fmodel" title="${esc(v.model)}">${esc(v.model)}</div>

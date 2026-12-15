@@ -506,11 +506,92 @@ class ResolvedVendor:
         return self.spec.default_model
 
 
-def resolve_vendor(vendor_id: str, vault: Path, *, probe_ollama: bool = True) -> ResolvedVendor:
-    if vendor_id not in VENDOR_CATALOG:
-        raise ValueError(f"Unknown vendor {vendor_id!r}; choose from {', '.join(VENDOR_CATALOG)}")
-    spec = VENDOR_CATALOG[vendor_id]
+def _validate_node_url(base_url: str, *, allow_lan: bool = False) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError(f"Contributed node URL must not embed credentials and must include a host: {base_url!r}")
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.lower()
+    is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and (allow_lan or is_loopback):
+        return cleaned
+    raise ValueError(
+        f"Contributed compute node requires https:// TLS URL (use --allow-lan only for private LAN tests), got {base_url!r}"
+    )
+
+
+def _node_to_spec(node_id: str, cfg: dict[str, Any]) -> VendorSpec:
+    model = str(cfg.get("model") or "").strip() or "default"
+    coder = str(cfg.get("coder_model") or "").strip() or model
+    fast = str(cfg.get("fast_model") or "").strip() or model
+    label = str(cfg.get("label") or node_id).strip()
+    quota = str(cfg.get("quota_note") or "Contributed OpenAI-compatible compute node").strip()
+    return VendorSpec(
+        vendor_id=node_id,
+        display_name=f"Node: {label}",
+        base_url=str(cfg.get("base_url") or "").strip().rstrip("/"),
+        api_key_env="",
+        default_model=model,
+        fast_model=fast,
+        coder_model=coder,
+        hosting="cloud",
+        local_only_safe=False,
+        card_required=False,
+        data_policy="community_public_only",
+        free_quota=quota,
+        signup_url="https://github.com/kupitzc/harmonizer-cockpit/blob/main/docs/CONTRIBUTE_COMPUTE.md",
+        priority=int(cfg.get("priority") or 5),
+    )
+
+
+def load_community_nodes(vault: Path) -> dict[str, dict[str, Any]]:
     store = _load_vault_store(vault)
+    nodes = store.get("nodes")
+    if not isinstance(nodes, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for raw_id, cfg in nodes.items():
+        if isinstance(cfg, dict) and str(cfg.get("base_url") or "").strip():
+            out[str(raw_id).strip().lower()] = cfg
+    return out
+
+
+def all_vendor_specs(vault: Path) -> list[VendorSpec]:
+    specs = list(VENDOR_CATALOG.values())
+    for nid, cfg in load_community_nodes(vault).items():
+        if nid not in VENDOR_CATALOG:
+            specs.append(_node_to_spec(nid, cfg))
+    specs.sort(key=lambda s: (s.priority, s.vendor_id))
+    return specs
+
+
+def resolve_vendor(vendor_id: str, vault: Path, *, probe_ollama: bool = True) -> ResolvedVendor:
+    store = _load_vault_store(vault)
+    nodes_map = store.get("nodes") if isinstance(store.get("nodes"), dict) else {}
+    if vendor_id in nodes_map and isinstance(nodes_map[vendor_id], dict):
+        cfg = nodes_map[vendor_id]
+        allow_lan = bool(cfg.get("allow_lan", False))
+        base_url = _validate_node_url(str(cfg.get("base_url") or ""), allow_lan=allow_lan)
+        spec = _node_to_spec(vendor_id, cfg)
+        key = str(cfg.get("api_key") or "").strip()
+        return ResolvedVendor(
+            spec=spec,
+            api_key=key,
+            account_id="",
+            base_url=base_url,
+            model_override=str(cfg.get("model") or "").strip(),
+            auth_source=f"community node ({vault / VAULT_FILENAME})",
+            ready=True,
+            installed_models=[],
+        )
+
+    if vendor_id not in VENDOR_CATALOG:
+        valid = sorted(set(VENDOR_CATALOG) | set(nodes_map))
+        raise ValueError(f"Unknown vendor {vendor_id!r}; choose from {', '.join(valid)}")
+    spec = VENDOR_CATALOG[vendor_id]
     vendors_map = store.get("vendors") if isinstance(store.get("vendors"), dict) else {}
     entry = vendors_map.get(vendor_id) if isinstance(vendors_map.get(vendor_id), dict) else {}
     env_map = store.get("env") if isinstance(store.get("env"), dict) else {}
@@ -615,7 +696,7 @@ def resolve_armed_pool(
     if order:
         ids = [v.strip().lower() for v in order if v.strip()]
     else:
-        ordered = sorted(VENDOR_CATALOG.values(), key=lambda s: s.priority)
+        ordered = all_vendor_specs(vault)
         ids = [s.vendor_id for s in ordered]
         if prefer_local and "ollama" in ids:
             ids.remove("ollama")
@@ -1183,7 +1264,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
     root = hzm_paths.discover_root(args.root)
     vault = resolve_vault_dir(root, args.vault)
     rows: list[dict[str, Any]] = []
-    for spec in sorted(VENDOR_CATALOG.values(), key=lambda s: s.priority):
+    for spec in all_vendor_specs(vault):
         rv = resolve_vendor(spec.vendor_id, vault, probe_ollama=True)
         row: dict[str, Any] = {
             "vendor": spec.vendor_id,
@@ -1502,6 +1583,110 @@ def cmd_fanout(args: argparse.Namespace) -> int:
     return 0 if failed == 0 else 1
 
 
+def cmd_add_node(args: argparse.Namespace) -> int:
+    root = hzm_paths.discover_root(args.root)
+    vault = resolve_vault_dir(root, args.vault)
+    nid = hzm_paths.clean_slug(args.id, "node")
+    if nid in VENDOR_CATALOG:
+        raise ValueError(f"Node ID {nid!r} collides with built-in vendor catalog; pick a distinct node id (e.g. donor-{nid}).")
+    base_url = _validate_node_url(args.url, allow_lan=bool(args.allow_lan))
+    model = args.model.strip()
+    if not model:
+        raise ValueError("--model is required (e.g. qwen2.5-coder:32b or meta-llama/Llama-3.3-70B-Instruct).")
+    api_key = ""
+    if args.no_key:
+        api_key = ""
+    elif args.api_key_stdin:
+        api_key = sys.stdin.read().strip()
+    elif args.from_env:
+        env_name = args.from_env.strip()
+        api_key = os.environ.get(env_name, "").strip()
+        if not api_key:
+            raise ValueError(f"Environment variable {env_name!r} is empty or unset.")
+    else:
+        api_key = getpass.getpass(f"Bearer token / API key for node {nid!r} (leave blank if unauthenticated): ").strip()
+
+    store = _load_vault_store(vault)
+    nodes = store.setdefault("nodes", {})
+    if not isinstance(nodes, dict):
+        nodes = {}
+        store["nodes"] = nodes
+    nodes[nid] = {
+        "base_url": base_url,
+        "model": model,
+        "coder_model": (args.coder_model or model).strip(),
+        "fast_model": (args.fast_model or model).strip(),
+        "label": (args.label or nid).strip(),
+        "quota_note": (args.quota_note or "Contributed cloud/GPU compute node (public tasks only)").strip(),
+        "priority": int(args.priority),
+        "allow_lan": bool(args.allow_lan),
+        "added_utc": hzm_paths.utc_now_str(),
+        **({"api_key": api_key} if api_key else {}),
+    }
+    saved = _save_vault_store(vault, store)
+    out = {
+        "status": "SAVED",
+        "node_id": nid,
+        "base_url": base_url,
+        "model": model,
+        "label": nodes[nid]["label"],
+        "has_key": bool(api_key),
+        "local_only_safe": False,
+        "vault_file": str(saved),
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Saved contributed compute node {nid!r} -> {base_url} (model={model}, public tasks only) in {saved}")
+    return 0
+
+
+def cmd_remove_node(args: argparse.Namespace) -> int:
+    root = hzm_paths.discover_root(args.root)
+    vault = resolve_vault_dir(root, args.vault)
+    nid = hzm_paths.clean_slug(args.id, "node")
+    store = _load_vault_store(vault)
+    nodes = store.get("nodes")
+    if not isinstance(nodes, dict) or nid not in nodes:
+        raise ValueError(f"No contributed node named {nid!r} in vault.")
+    del nodes[nid]
+    _save_vault_store(vault, store)
+    if args.json:
+        print(json.dumps({"status": "REMOVED", "node_id": nid}, indent=2))
+    else:
+        print(f"Removed contributed compute node {nid!r}.")
+    return 0
+
+
+def cmd_nodes(args: argparse.Namespace) -> int:
+    root = hzm_paths.discover_root(args.root)
+    vault = resolve_vault_dir(root, args.vault)
+    nodes = load_community_nodes(vault)
+    rows = [
+        {
+            "id": nid,
+            "label": str(cfg.get("label") or nid),
+            "base_url": str(cfg.get("base_url") or ""),
+            "model": str(cfg.get("model") or ""),
+            "priority": int(cfg.get("priority") or 5),
+            "has_key": bool(str(cfg.get("api_key") or "").strip()),
+            "local_only_safe": False,
+            "added_utc": str(cfg.get("added_utc") or ""),
+        }
+        for nid, cfg in sorted(nodes.items())
+    ]
+    if args.json:
+        print(json.dumps({"vault_dir": str(vault), "count": len(rows), "nodes": rows}, indent=2))
+        return 0
+    print(f"Contributed Compute Nodes ({len(rows)} registered in {vault}):")
+    if not rows:
+        print("  (none yet — add one with `free_swarm.py add-node --id donor-gpu --url https://.../v1 --model <model>`)")
+    for r in rows:
+        key_tag = "key=set" if r["has_key"] else "key=none"
+        print(f"  {r['id']:<16} [{key_tag}]  {r['label']} -> {r['base_url']} (model={r['model']})")
+    return 0
+
+
 def cmd_usage(args: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(args.state_dir)
     log_path = state_dir / "usage.jsonl"
@@ -1568,6 +1753,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--model", default="", help="Optional default model override for this vendor.")
     p_add.add_argument("--json", action="store_true")
     p_add.set_defaults(func=cmd_add_key)
+
+    p_an = sub.add_parser("add-node", help="Link a contributed OpenAI-compatible HTTPS GPU/cloud compute node.")
+    p_an.add_argument("--id", required=True, help="Short node slug (e.g. donor-h100).")
+    p_an.add_argument("--url", required=True, help="HTTPS OpenAI-compatible base URL (e.g. https://node.example.org/v1).")
+    p_an.add_argument("--model", required=True, help="Default model ID served by this node.")
+    p_an.add_argument("--coder-model", default="", help="Optional coder-role model override.")
+    p_an.add_argument("--fast-model", default="", help="Optional fast-role model override.")
+    p_an.add_argument("--label", default="", help="Human-friendly label for HUD display.")
+    p_an.add_argument("--quota-note", default="", help="Optional donor capacity/limit note.")
+    p_an.add_argument("--priority", type=int, default=5, help="Dispatch priority (lower runs first; default 5).")
+    p_an.add_argument("--from-env", default="", help="Read bearer token from this environment variable name.")
+    p_an.add_argument("--api-key-stdin", action="store_true", help="Read bearer token from stdin.")
+    p_an.add_argument("--no-key", action="store_true", help="Register without a bearer token.")
+    p_an.add_argument("--allow-lan", action="store_true", help="Allow http:// strictly for private LAN / local testing.")
+    p_an.add_argument("--json", action="store_true")
+    p_an.set_defaults(func=cmd_add_node)
+
+    p_rn = sub.add_parser("remove-node", help="Remove a contributed compute node from the vault.")
+    p_rn.add_argument("--id", required=True, help="Node ID to remove.")
+    p_rn.add_argument("--json", action="store_true")
+    p_rn.set_defaults(func=cmd_remove_node)
+
+    p_lsn = sub.add_parser("nodes", help="List linked contributed compute nodes (zero secrets shown).")
+    p_lsn.add_argument("--json", action="store_true")
+    p_lsn.set_defaults(func=cmd_nodes)
 
     p_mod = sub.add_parser("models", help="List live available models on an armed vendor.")
     p_mod.add_argument("--vendor", required=True)
