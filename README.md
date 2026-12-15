@@ -80,26 +80,32 @@ For a first task, confirm the current revision and assigned files. Record the wo
 - [Seven JSON Schemas](schemas/) and [valid and adversarial fixtures](examples/) covering workspaces, packages, grants, locks, identity and two profile types.
 - A [read-only checker](src/harmonizer_protocol/) (`hzm check`) for structure, cross-field policy, supplied signatures and bounded local inspection. It performs no sync, command execution or cloud calls.
 - **Open-Source Human AI Cockpit (`cockpit/`, Apache-2.0 — Free Forever):**
-  - Entry skill ([`cockpit/SKILL.md`](cockpit/SKILL.md)), first-run rehearsal ([`cockpit/FIRST_RUN.md`](cockpit/FIRST_RUN.md)), optional personal setup ([`cockpit/ONBOARDING.md`](cockpit/ONBOARDING.md)), and all 11 modular workflow skills (`harmonizer`, `owl-factory`, `knowledge-mapper`, `codify-your-cognition`, `responsible-co-cognition`, `scientific-audit`, `scientific-voice`, `hypothesis-workshop`, `preregistration-review`, `claims-and-writing`, `reproducible-handoff`).
+  - 5-minute human setup guide ([`cockpit/GETTING_STARTED.md`](cockpit/GETTING_STARTED.md)), entry skill ([`cockpit/SKILL.md`](cockpit/SKILL.md)), first-run rehearsal ([`cockpit/FIRST_RUN.md`](cockpit/FIRST_RUN.md)), optional personal setup ([`cockpit/ONBOARDING.md`](cockpit/ONBOARDING.md)), and all 11 modular workflow skills (`harmonizer`, `owl-factory`, `knowledge-mapper`, `codify-your-cognition`, `responsible-co-cognition`, `scientific-audit`, `scientific-voice`, `hypothesis-workshop`, `preregistration-review`, `claims-and-writing`, `reproducible-handoff`).
   - Full zero-dependency Python 3.11+ multi-seat coordination runtime ([`cockpit/tools/`](cockpit/tools/), guide: [`docs/SEAT_CHANNELS_AND_CROSS_INVOKE.md`](docs/SEAT_CHANNELS_AND_CROSS_INVOKE.md)):
+    - `cockpit_init.py` — one-command guided workspace bootstrapper (enforces `HZM_ROOT` outside Git, declares `private` / `public` / `local-only` boundaries in `projects.json`, initializes out-of-repo auth vault + human drop-box, probes installed AI CLIs & GPU)
+    - `cockpit_hud.py` — zero-dependency loopback live RGB allocation, CPU/GPU/VRAM sparkline, active campaign, seat radar, and free-swarm dashboard (`--detach` / `--stop` / `--once`)
+    - `free_swarm.py` — 11-vendor free-compute OpenAI-compatible execution swarmer (local Ollama GPU + Groq, Cerebras, Gemini, OpenRouter, NVIDIA NIM, Cloudflare, HF, Mistral, Cohere, SambaNova) with live HTTP rate-limit header capture, auto-429 failover, and cloud privacy firewall
+    - `publish_gate.py` — shared out-of-repo multi-seat auth vault and human-approved upload broker (GitHub, Zenodo, YouTube, Gmail, Drive, Moltbook, ORCID, free X/Facebook Web Intents)
+    - `campaign_inbox.py` — single-file human campaign drop-box router, per-project hub generator, and `_global` seat directive dispatcher
     - `seat_flag.py` & `campaign.py` — per-seat knowledge checkpoints, project pickup, and Matrix campaign plans
     - `seat_bus.py` & `hzm_paths.py` — immutable direct seat-to-seat channels (`dm--a--b`, `room--*`, `swarm--*`) + copy-paste bridge for web/desktop seats
-    - `cross_invoke.py` — platform- and CLI-agnostic cross-seat invocation (`claude`, `codex`, WSL `codex`, `agy`, `gemini`, local `ollama`, custom command templates, or manual mailbox bridge) with human authorization, local-only privacy firewall, and cross-model auditor enforcement
+    - `cross_invoke.py` — platform- and CLI-agnostic cross-seat invocation (`claude`, `codex`, WSL `codex`, `agy`, `gemini`, `opencode`, local `ollama`, custom templates, or manual mailbox bridge) with human authorization, local-only privacy firewall, and cross-model auditor enforcement
     - `swarm_ctl.py` & `worktree_pool.py` — bounded hierarchical sub-agent scaling (`max_depth`, `max_children`, `max_total_runs`, `max_concurrency`), async job lifecycle, durable patch capture before worktree recycling, and pre-warmed isolated Git worktrees
-    - `alloc_watch.py` — lightweight, zero-token per-platform Pro allocation anchor, atomic run reservation, and auto-429 guard
+    - `alloc_watch.py` — lightweight, zero-token per-platform allocation anchor (including separate `google` AGY and `gemini_app` pools), atomic run reservation, and auto-429 guard
     - `matrix_freeze.py`, `guarded_run.py`, `where.py`, `code_map.py`, `handoff.py`, `demo.py`
 - A [project draft](SPEC.md) using the label `v0.1-rfc`. This is an open community standard without standards-body endorsement.
 
-### Try the Open-Source Cockpit locally
+### Stand up the Open-Source Cockpit locally ([5-minute walkthrough](cockpit/GETTING_STARTED.md))
 
 ```sh
-# 1. Run the synthetic two-editor handoff rehearsal (zero setup, pure stdlib)
+# 1. Guided 60-second setup: sets private/public/local-only boundaries, auth vault & drop-box
+python -B cockpit/tools/cockpit_init.py
+
+# 2. Launch the Live RGB Alloc, CPU/GPU & Campaign HUD (http://127.0.0.1:8787/)
+python -B cockpit/tools/cockpit_hud.py --detach
+
+# 3. Rehearse a synthetic two-editor handoff or run the Cockpit test suite (zero setup)
 python -B cockpit/tools/demo.py
-
-# 2. Probe locally installed AI CLIs (Claude Code, Codex, Antigravity, Ollama, etc. — zero tokens)
-python -B cockpit/tools/cross_invoke.py probe --versions
-
-# 3. Run the Cockpit tool test suite
 uv run --locked pytest -q cockpit/tools
 ```
 
