@@ -297,6 +297,16 @@ def test_header_ratelimit_overrides_estimate_and_ui_keeps_both_calibrate_modes(
     assert by_vendor["groq"]["est_remaining_pct"] == 84.0
     assert by_vendor["groq"]["ratelimit"]["remaining_requests"] == 840
 
-    # Verify HUD HTML keeps BOTH 1-tap quickCal pills AND openCal full modal
+    # Verify HUD HTML keeps BOTH 1-tap quickCal pills AND openCal full modal + left CPU/GPU rail
     assert "quickCal(" in cockpit_hud.HUD_HTML
     assert "openCal(" in cockpit_hud.HUD_HTML
+    assert 'id="sysRail"' in cockpit_hud.HUD_HTML
+    assert 'id="cpuSpark"' in cockpit_hud.HUD_HTML
+    assert 'id="gpuSpark"' in cockpit_hud.HUD_HTML
+
+    # Verify live system CPU/GPU history payload populates cleanly
+    sys_block = data["system"]
+    assert "cpu" in sys_block
+    assert sys_block["cpu"]["cores"] >= 1
+    assert isinstance(sys_block["history"], list) and len(sys_block["history"]) >= 1
+    assert sys_block["history"][-1]["gpu_pct"] == 12

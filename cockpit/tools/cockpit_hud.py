@@ -26,9 +26,12 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import collections
+import ctypes
 import hmac
 import http.server
 import json
+import os
 import secrets
 import shutil
 import subprocess
@@ -91,11 +94,14 @@ FREE_VENDOR_COLORS: dict[str, str] = {
 
 
 class _CacheBox:
-    """Simple TTL cache so background polling stays near-zero CPU."""
+    """Simple TTL cache + tiny rolling telemetry ring buffer so polling stays near-zero CPU."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._items: dict[str, tuple[float, Any]] = {}
+        self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=24)
+        self._last_hist_ts: float = 0.0
+        self._prev_cpu_times: tuple[int, int] | None = None
 
     def get_or_compute(self, key: str, ttl_sec: float, fn: Any) -> Any:
         now = time.monotonic()
@@ -107,6 +113,129 @@ class _CacheBox:
         with self._lock:
             self._items[key] = (time.monotonic(), val)
         return val
+
+    def record_sample(self, sample: dict[str, Any], min_interval_sec: float = 2.0) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            if not self._history or (now - self._last_hist_ts) >= min_interval_sec:
+                self._history.append(sample)
+                self._last_hist_ts = now
+            return list(self._history)
+
+    def swap_cpu_times(self, current: tuple[int, int]) -> tuple[int, int] | None:
+        with self._lock:
+            prev = self._prev_cpu_times
+            self._prev_cpu_times = current
+            return prev
+
+
+def _read_cpu_ticks() -> tuple[int, int] | None:
+    """Return (idle_ticks, total_ticks) using native OS counters (zero subprocesses)."""
+    if os.name == "nt":
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        idle, kernel, user = _FILETIME(), _FILETIME(), _FILETIME()
+        try:
+            ok = ctypes.windll.kernel32.GetSystemTimes(
+                ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+            )
+            if not ok:
+                return None
+            idle_i = (idle.dwHighDateTime << 32) | idle.dwLowDateTime
+            kern_i = (kernel.dwHighDateTime << 32) | kernel.dwLowDateTime
+            user_i = (user.dwHighDateTime << 32) | user.dwLowDateTime
+            # On Windows, kernel time includes idle time.
+            return (idle_i, kern_i + user_i)
+        except (AttributeError, OSError):
+            return None
+    proc_stat = Path("/proc/stat")
+    if proc_stat.is_file():
+        try:
+            first = proc_stat.read_text(encoding="utf-8").splitlines()[0]
+            nums = [int(x) for x in first.split()[1:]]
+            if len(nums) >= 4:
+                idle_i = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                return (idle_i, sum(nums))
+        except (OSError, ValueError, IndexError):
+            return None
+    return None
+
+
+def _read_mem_info() -> dict[str, Any]:
+    if os.name == "nt":
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        try:
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                total_gb = round(st.ullTotalPhys / (1024**3), 1)
+                used_gb = round(max(0, st.ullTotalPhys - st.ullAvailPhys) / (1024**3), 1)
+                return {
+                    "mem_used_gb": used_gb,
+                    "mem_total_gb": total_gb,
+                    "mem_pct": float(st.dwMemoryLoad),
+                }
+        except (AttributeError, OSError):
+            return {}
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            vals: dict[str, int] = {}
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    vals[parts[0][:-1]] = int(parts[1])
+            tot_kb = vals.get("MemTotal", 0)
+            avail_kb = vals.get("MemAvailable", vals.get("MemFree", 0))
+            if tot_kb > 0:
+                used_kb = max(0, tot_kb - avail_kb)
+                return {
+                    "mem_used_gb": round(used_kb / (1024**2), 1),
+                    "mem_total_gb": round(tot_kb / (1024**2), 1),
+                    "mem_pct": round(100.0 * used_kb / tot_kb, 1),
+                }
+        except (OSError, ValueError):
+            return {}
+    return {}
+
+
+def _probe_system_cpu(cache: _CacheBox) -> dict[str, Any]:
+    cores = os.cpu_count() or 1
+    mem = _read_mem_info()
+    t1 = _read_cpu_ticks()
+    if t1 is None:
+        return {"available": False, "cores": cores, **mem}
+    prev = cache.swap_cpu_times(t1)
+    if prev is None:
+        time.sleep(0.03)
+        t2 = _read_cpu_ticks()
+        if t2 is None:
+            return {"available": False, "cores": cores, **mem}
+        prev = t1
+        cache.swap_cpu_times(t2)
+        t1 = t2
+    d_idle = max(0, t1[0] - prev[0])
+    d_total = max(0, t1[1] - prev[1])
+    util_pct = round(100.0 * max(0.0, d_total - d_idle) / d_total, 1) if d_total > 0 else 0.0
+    return {
+        "available": True,
+        "util_pct": min(100.0, max(0.0, util_pct)),
+        "cores": cores,
+        **mem,
+    }
 
 
 def _probe_nvidia_gpu() -> dict[str, Any]:
@@ -386,8 +515,17 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
     alloc_raw = alloc_watch.get_status(root, refresh=True)
     platforms_raw = alloc_raw.get("platforms") or {}
 
-    # 2. Live GPU telemetry (cached 4s)
-    gpu = c.get_or_compute("gpu", 4.0, _probe_nvidia_gpu)
+    # 2. Live CPU & GPU telemetry (cached 2.5s; zero-dep native CPU + nvidia-smi)
+    cpu = c.get_or_compute("cpu", 2.5, lambda: _probe_system_cpu(c))
+    gpu = c.get_or_compute("gpu", 2.5, _probe_nvidia_gpu)
+    hw_history = c.record_sample(
+        {
+            "cpu_pct": cpu.get("util_pct") if cpu.get("available") else None,
+            "gpu_pct": gpu.get("util_pct") if gpu.get("available") else None,
+            "vram_pct": gpu.get("vram_used_pct") if gpu.get("available") else None,
+        },
+        min_interval_sec=2.0,
+    )
 
     # 3. Seat flags & freezes
     seats = _scan_seat_flags(root)
@@ -570,6 +708,11 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
             "domains": publish_rail,
         },
         "gpu": gpu,
+        "system": {
+            "cpu": cpu,
+            "gpu": gpu,
+            "history": hw_history,
+        },
     }
 
 
@@ -621,7 +764,41 @@ HUD_HTML = r"""<!DOCTYPE html>
   body.stealth .rgb-bar { animation: none; opacity: 0.45; }
   @keyframes rgbFlow { 0% { background-position: 0% 50%; } 100% { background-position: 300% 50%; } }
 
-  .wrap { max-width: 1460px; margin: 0 auto; padding: 14px 18px 28px; }
+  .wrap { max-width: 1620px; margin: 0 auto; padding: 14px 18px 28px; }
+
+  /* Left-Side Hardware Telemetry Dock + Main Cockpit Shell */
+  .hud-shell {
+    display: grid; grid-template-columns: 186px minmax(0, 1fr); gap: 14px; align-items: start;
+  }
+  .hud-main { min-width: 0; }
+  .sys-rail {
+    position: sticky; top: 12px; display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  }
+  @media (max-width: 980px) {
+    .hud-shell { grid-template-columns: minmax(0, 1fr); }
+    .sys-rail { position: static; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  }
+  .hw-card {
+    position: relative; overflow: hidden; border-radius: 13px; padding: 11px 12px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-left: 3px solid var(--hw-accent, var(--aqua));
+    min-width: 0;
+  }
+  .hw-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 6px;
+    font-family: var(--mono); font-size: 10px; letter-spacing: 0.09em; color: var(--muted);
+  }
+  .hw-pct {
+    font-family: var(--mono); font-size: 20px; font-weight: 800; line-height: 1.15;
+    color: var(--hw-accent, var(--aqua)); margin: 4px 0 4px;
+    text-shadow: 0 0 12px color-mix(in srgb, var(--hw-accent, var(--aqua)) 45%, transparent);
+  }
+  .hw-spark { width: 100%; height: 34px; display: block; margin: 2px 0 6px; }
+  .hw-bar { height: 5px; border-radius: 99px; background: rgba(148,163,184,0.14); overflow: hidden; margin: 5px 0 4px; }
+  .hw-bar-fill { height: 100%; border-radius: 99px; background: var(--hw-accent); box-shadow: 0 0 8px var(--hw-accent); transition: width 0.4s ease; }
+  .hw-sub { font-family: var(--mono); font-size: 9.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hw-foot { font-family: var(--mono); font-size: 9px; color: rgba(139,155,184,0.65); text-align: center; letter-spacing: 0.06em; }
+  @media (max-width: 980px) { .hw-foot { display: none; } }
 
   /* Top Command Header */
   .topbar {
@@ -885,48 +1062,70 @@ HUD_HTML = r"""<!DOCTYPE html>
     </div>
   </header>
 
-  <div class="sec-head">
-    <span>FRONTIER VENDOR ALLOCATIONS · LIVE POOLS &amp; HARDWARE</span>
-    <span id="allocHint">click CALIBRATE on any vendor card to anchor real UI % into alloc_watch</span>
+  <div class="hud-shell">
+    <aside class="sys-rail" id="sysRail" aria-label="Live CPU and GPU utilization">
+      <div class="hw-card" style="--hw-accent:var(--aqua)">
+        <div class="hw-head"><span>CPU LOAD</span><span id="cpuCores">--C</span></div>
+        <div class="hw-pct" id="cpuPct">--%</div>
+        <svg class="hw-spark" id="cpuSpark" viewBox="0 0 160 34" preserveAspectRatio="none"></svg>
+        <div class="hw-bar"><div class="hw-bar-fill" id="memBar" style="width:0%"></div></div>
+        <div class="hw-sub" id="memSub">RAM -- / -- GB</div>
+      </div>
+      <div class="hw-card" style="--hw-accent:var(--emerald)">
+        <div class="hw-head"><span>GPU LOAD</span><span id="gpuTemp">--°C</span></div>
+        <div class="hw-pct" id="gpuPct">--%</div>
+        <svg class="hw-spark" id="gpuSpark" viewBox="0 0 160 34" preserveAspectRatio="none"></svg>
+        <div class="hw-bar"><div class="hw-bar-fill" id="vramBar" style="width:0%"></div></div>
+        <div class="hw-sub" id="vramSub">VRAM -- / -- GB</div>
+      </div>
+      <div class="hw-foot">LIVE SYS · 0-DEP</div>
+    </aside>
+
+    <div class="hud-main">
+      <div class="sec-head" style="margin-top:0">
+        <span>FRONTIER VENDOR ALLOCATIONS · LIVE POOLS &amp; HARDWARE</span>
+        <span id="allocHint">1-tap 5h presets or CALIBRATE % for exact anchor</span>
+      </div>
+      <section class="frontier-grid" id="frontierGrid"></section>
+
+      <section class="mid-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <span>ACTIVE CAMPAIGNS &amp; FREEZES</span>
+            <span id="campCount" style="color:var(--teal)">--</span>
+          </div>
+          <div class="list-scroll" id="campaignList"></div>
+          <div class="hub-chips" id="hubChips"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <span>LIVE SEAT RADAR</span>
+            <span id="seatCount" style="color:var(--lavender)">--</span>
+          </div>
+          <div class="list-scroll" id="seatList"></div>
+        </div>
+      </section>
+
+      <section class="beast-drawer" id="beastDrawer">
+        <button class="beast-toggle" id="beastToggle" type="button">
+          <span>⚡ BEAST MODE // FREE-COMPUTE SUB-MODEL SWARM POOL</span>
+          <span id="beastSummary">-- / -- ARMED · CLICK TO EXPAND ▾</span>
+        </button>
+        <div class="beast-body">
+          <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-bottom:10px;">
+            Live vendor HTTP rate-limit headers (<code>HDR</code>) override estimated 24h free caps automatically after any <code>hzm-swarm</code> call (Ollama = unlimited local GPU).
+          </div>
+          <div class="free-grid" id="freeGrid"></div>
+        </div>
+      </section>
+
+      <footer class="pub-rail">
+        <span style="color:var(--muted)">PUBLISH CHANNELS</span>
+        <div class="pub-chips" id="pubChips"></div>
+        <span style="color:var(--muted)" id="pollInfo">3s loop · auto-paused when hidden</span>
+      </footer>
+    </div>
   </div>
-  <section class="frontier-grid" id="frontierGrid"></section>
-
-  <section class="mid-grid">
-    <div class="panel">
-      <div class="panel-head">
-        <span>ACTIVE CAMPAIGNS &amp; FREEZES</span>
-        <span id="campCount" style="color:var(--teal)">--</span>
-      </div>
-      <div class="list-scroll" id="campaignList"></div>
-      <div class="hub-chips" id="hubChips"></div>
-    </div>
-    <div class="panel">
-      <div class="panel-head">
-        <span>LIVE SEAT RADAR</span>
-        <span id="seatCount" style="color:var(--lavender)">--</span>
-      </div>
-      <div class="list-scroll" id="seatList"></div>
-    </div>
-  </section>
-
-  <section class="beast-drawer" id="beastDrawer">
-    <button class="beast-toggle" id="beastToggle" type="button">
-      <span>⚡ BEAST MODE // FREE-COMPUTE SUB-MODEL SWARM POOL</span>
-      <span id="beastSummary">-- / -- ARMED · CLICK TO EXPAND ▾</span>
-    </button>
-    <div class="beast-body">
-      <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-bottom:10px;">
-        Live vendor HTTP rate-limit headers (<code>HDR</code>) override estimated 24h free caps automatically after any <code>hzm-swarm</code> call (Ollama = unlimited local GPU).
-      </div>
-      <div class="free-grid" id="freeGrid"></div>
-    </div>
-  </section>
-
-  <footer class="pub-rail">
-    <span style="color:var(--muted)">PUBLISH CHANNELS</span>
-    <div class="pub-chips" id="pubChips"></div>
-    <span style="color:var(--muted)" id="pollInfo">3s loop · auto-paused when hidden</span>
-  </footer>
 </div>
 
 <div class="modal-bg" id="calModal">
@@ -1124,6 +1323,53 @@ function renderFreeSwarm(fs) {
   }).join("");
 }
 
+function renderSpark(svgId, values, color) {
+  const svg = document.getElementById(svgId);
+  if (!svg) return;
+  const pts = values.filter(v => typeof v === "number" && !Number.isNaN(v));
+  if (!pts.length) {
+    svg.innerHTML = `<line x1="0" y1="30" x2="160" y2="30" stroke="rgba(148,163,184,0.22)" stroke-width="1.2" stroke-dasharray="3 3"/>`;
+    return;
+  }
+  const arr = pts.length === 1 ? [pts[0], pts[0]] : pts;
+  const w = 160, h = 34, pad = 3;
+  const coords = arr.map((v, i) => {
+    const x = (i / (arr.length - 1)) * w;
+    const y = h - pad - (Math.max(0, Math.min(100, v)) / 100) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const area = `0,${h} ${coords.join(" ")} ${w},${h}`;
+  svg.innerHTML = `
+    <polygon points="${area}" fill="${color}" fill-opacity="0.14"/>
+    <polyline points="${coords.join(" ")}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+}
+
+function renderSystemRail(sys, gpu) {
+  const cpu = (sys && sys.cpu) || {};
+  const hist = (sys && sys.history) || [];
+  document.getElementById("cpuCores").textContent = cpu.cores ? `${cpu.cores}T` : "--";
+  document.getElementById("cpuPct").textContent = cpu.available ? `${Math.round(cpu.util_pct)}%` : "N/A";
+  if (typeof cpu.mem_pct === "number") {
+    document.getElementById("memBar").style.width = `${Math.max(0, Math.min(100, cpu.mem_pct))}%`;
+    document.getElementById("memSub").textContent = `RAM ${cpu.mem_used_gb}/${cpu.mem_total_gb} GB (${Math.round(cpu.mem_pct)}%)`;
+  } else {
+    document.getElementById("memSub").textContent = "RAM N/A";
+  }
+  renderSpark("cpuSpark", hist.map(h => h.cpu_pct), "#38bdf8");
+
+  if (gpu && gpu.available) {
+    document.getElementById("gpuTemp").textContent = `${gpu.temp_c}°C`;
+    document.getElementById("gpuPct").textContent = `${gpu.util_pct}%`;
+    document.getElementById("vramBar").style.width = `${Math.max(0, Math.min(100, gpu.vram_used_pct))}%`;
+    document.getElementById("vramSub").textContent = `VRAM ${(gpu.vram_used_mib/1024).toFixed(1)}/${(gpu.vram_total_mib/1024).toFixed(0)} GB`;
+  } else {
+    document.getElementById("gpuTemp").textContent = "N/A";
+    document.getElementById("gpuPct").textContent = "N/A";
+    document.getElementById("vramSub").textContent = "No NVIDIA GPU";
+  }
+  renderSpark("gpuSpark", hist.map(h => h.gpu_pct), "#22c55e");
+}
+
 function renderPublish(pub) {
   document.getElementById("pubChips").innerHTML = (pub.domains || []).map(d => {
     const lcls = d.status === "ready" ? "led-ready" : d.status === "intent_only" ? "led-intent_only" : "led-other";
@@ -1150,6 +1396,7 @@ async function refresh() {
     ip.textContent = `INBOX: ${inb.state || "N/A"}${inb.directive_count ? ` (${inb.directive_count} dir)` : ""}`;
     ip.className = "pill" + (inb.state === "PENDING" ? " warn" : "");
 
+    renderSystemRail(data.system || {}, data.gpu || {});
     renderFrontier(data.frontier || []);
     renderCampaigns(data);
     renderSeats(data.seats || []);
