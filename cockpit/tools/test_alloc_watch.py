@@ -177,3 +177,53 @@ def test_atomic_reservation_refresh_preservation_and_uncapped_24h_receipts(tmp_p
     assert st_205["platforms"]["openai"]["cost_usd_24h"] == 205.0
     assert st_205["platforms"]["google"]["cost_usd_24h"] is None  # missing cost distinct from 0.0
 
+
+def test_read_only_status_and_pickup_perform_zero_locks_and_zero_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+
+    def _forbid_lock(*args, **kwargs):
+        raise AssertionError("read_only path must not acquire file_lock")
+
+    # 1. Missing .hzm/ directory stays missing on read_only=True
+    monkeypatch.setattr(alloc_watch, "file_lock", _forbid_lock)
+    st_empty = alloc_watch.get_status(root, read_only=True)
+    assert st_empty["status"] == "PASS"
+    assert not (root / ".hzm").exists()
+    assert alloc_watch.pickup_alloc_summary(root) is None
+
+    # 2. Seed an expired reset window with last_receipt_scan_utc=None (normally triggers a write)
+    monkeypatch.undo()
+    past_utc = (datetime.now(UTC) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    alloc_watch.set_anchor(root, platform="google", remaining_pct=5.0, reset_utc=past_utc)
+    state_path = alloc_watch.alloc_state_path(root)
+    live_doc = alloc_watch.live_alloc_doc_path(root)
+    lock_guard = state_path.with_suffix(".lock.guard")
+    lock_guard.unlink(missing_ok=True)
+    before_state = state_path.read_bytes()
+    before_doc = live_doc.read_bytes()
+
+    # Forbid locks and verify get_status(read_only=True), pickup_alloc_summary(), and CLI --read-only
+    monkeypatch.setattr(alloc_watch, "file_lock", _forbid_lock)
+    st_ro = alloc_watch.get_status(root, read_only=True)
+    assert st_ro["platforms"]["google"]["status"] == "OK"
+    assert st_ro["platforms"]["google"]["est_remaining_pct"] == 100.0
+    assert state_path.read_bytes() == before_state
+    assert live_doc.read_bytes() == before_doc
+    assert not lock_guard.exists()
+
+    summary = alloc_watch.pickup_alloc_summary(root, brief=False)
+    assert summary is not None
+    assert "google=OK(~100%)" in summary["summary_line"]
+    assert state_path.read_bytes() == before_state
+    assert not lock_guard.exists()
+
+    rc = alloc_watch.main(["--root", str(root), "status", "--read-only", "--json"])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["platforms"]["google"]["est_remaining_pct"] == 100.0
+    assert state_path.read_bytes() == before_state
+    assert not lock_guard.exists()
+
+

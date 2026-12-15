@@ -677,3 +677,185 @@ def test_send_pin_anchors_validation_and_roundtrip(
     with pytest.raises(ValueError, match="Invalid anchors.head"):
         seat_bus.list_inbox(root, repo_arg="priv-proj", seat="mira")
 
+
+def test_inbox_brief_json_omits_body_and_preserves_metadata(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+    big_body = "Detailed diagnostic payload.\n" + ("x" * 20000)
+    sent = seat_bus.send_message(
+        root,
+        repo_arg="priv-proj",
+        from_seat="neon",
+        to_seats=["mira"],
+        kind="handoff",
+        priority="high",
+        subject="Large report",
+        body=big_body,
+        refs=["docs/report.md"],
+        pin_head="deadbee",
+        pin_artifact_sha="b" * 64,
+    )
+    msg = sent["message"]
+
+    # Full JSON includes raw body.
+    assert seat_bus.main(
+        ["--root", str(root), "inbox", "--repo", "priv-proj", "--seat", "mira", "--unread", "--json"]
+    ) == 0
+    full_out = capsys.readouterr().out
+    full_data = json.loads(full_out)
+    assert full_data["brief"] is False
+    assert full_data["messages"][0]["body"] == big_body
+
+    # Brief JSON omits raw body and cuts payload >10x while preserving required header metadata.
+    assert seat_bus.main(
+        ["--root", str(root), "inbox", "--repo", "priv-proj", "--seat", "mira", "--unread", "--brief", "--json"]
+    ) == 0
+    brief_out = capsys.readouterr().out
+    brief_data = json.loads(brief_out)
+    assert brief_data["brief"] is True
+    assert len(full_out) > 10 * len(brief_out)
+    brief_msg = brief_data["messages"][0]
+    assert "body" not in brief_msg
+    assert brief_msg["id"] == msg["id"]
+    assert brief_msg["channel"] == msg["channel"]
+    assert brief_msg["from_seat"] == "neon"
+    assert brief_msg["to_seats"] == ["mira"]
+    assert brief_msg["kind"] == "handoff"
+    assert brief_msg["priority"] == "high"
+    assert brief_msg["subject"] == "Large report"
+    assert brief_msg["created_utc"] == msg["created_utc"]
+    assert brief_msg["reply_to"] is None
+    assert brief_msg["anchors"] == {"head": "deadbee", "artifact_sha256": "b" * 64}
+    assert brief_msg["body_bytes"] == len(big_body.encode("utf-8"))
+    assert brief_msg["body_sha256"] == msg["body_sha256"]
+
+    # Full body still readable on demand at D2 via read --id.
+    read_back = seat_bus.read_message_or_thread(root, repo_arg="priv-proj", msg_id=msg["id"])
+    assert read_back["message"]["body"] == big_body
+
+    # Safety floor: tampered body on disk still fails SHA-256 verification even when brief=True.
+    p = Path(sent["path"])
+    bad = json.loads(p.read_text(encoding="utf-8"))
+    bad["body"] = "tampered"
+    p.write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        seat_bus.list_inbox(root, repo_arg="priv-proj", seat="mira", unread_only=True, brief=True)
+
+
+def test_pickup_unread_summary_include_global_and_cap_5(tmp_path: Path) -> None:
+    root = _make_workspace(tmp_path)
+    repo_path = root / "priv"
+
+    # Populate 7 unread _global messages for mira while priv-proj has NO repo channels dir yet.
+    for i in range(7):
+        seat_bus.send_message(
+            root,
+            repo_arg="_global",
+            from_seat="colin",
+            to_seats=["mira"],
+            channel="inbox--mira",
+            kind="directive",
+            subject=f"Directive {i}",
+            body=f"Body {i}",
+        )
+
+    # Backwards-compatible default (include_global=False) still returns None when repo has no channels.
+    assert seat_bus.pickup_unread_summary(root, "priv-proj", repo_path, "private", "mira") is None
+
+    # include_global=True surfaces _global unread headers capped at 5 even without repo channels.
+    with_global = seat_bus.pickup_unread_summary(
+        root, "priv-proj", repo_path, "private", "mira", include_global=True
+    )
+    assert with_global is not None
+    assert with_global["unread_total"] == 0
+    assert with_global["items"] == []
+    assert with_global["global_unread_total"] == 7
+    assert with_global["global_omitted"] == 2
+    assert len(with_global["global_items"]) == 5
+    assert with_global["global_items"][-1]["subject"] == "Directive 6"
+
+    # Adding a repo-local message populates both items and global_items independently.
+    seat_bus.send_message(
+        root, repo_arg="priv-proj", from_seat="neon", to_seats=["mira"], subject="Repo note", body="hi"
+    )
+    both = seat_bus.pickup_unread_summary(
+        root, "priv-proj", repo_path, "private", "mira", include_global=True
+    )
+    assert both is not None
+    assert both["unread_total"] == 1
+    assert [i["subject"] for i in both["items"]] == ["Repo note"]
+    assert both["global_unread_total"] == 7
+    assert len(both["global_items"]) == 5
+
+    # When repo_id is already _global, global_items is empty (no double-counting).
+    only_global = seat_bus.pickup_unread_summary(
+        root, "_global", root, "zone_only", "mira", include_global=True
+    )
+    assert only_global is not None
+    assert only_global["unread_total"] == 7
+    assert only_global["global_items"] == []
+
+
+def test_send_body_budget_warning_threshold(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+
+    # Exactly 8192 bytes -> no warning.
+    at_limit = seat_bus.send_message(
+        root, repo_arg="priv-proj", from_seat="neon", to_seats=["mira"], subject="Exact cap", body="a" * 8192
+    )
+    assert at_limit["status"] == "PASS"
+    assert "body_budget_warning" not in at_limit
+
+    # 8193 bytes -> non-blocking warning in return dict & CLI text output, never written into msg_*.json.
+    rc = seat_bus.main(
+        [
+            "--root",
+            str(root),
+            "send",
+            "--repo",
+            "priv-proj",
+            "--from",
+            "neon",
+            "--to",
+            "mira",
+            "--subject",
+            "Over cap",
+            "--body",
+            "b" * 8193,
+            "--json",
+        ]
+    )
+    assert rc == 0
+    over = json.loads(capsys.readouterr().out)
+    assert over["status"] == "PASS"
+    assert "--refs" in over["body_budget_warning"]
+    assert "--pin-artifact-sha" in over["body_budget_warning"]
+    on_disk = json.loads(Path(over["path"]).read_text(encoding="utf-8"))
+    assert "body_budget_warning" not in on_disk
+
+    # Text mode surfaces [WARN] cleanly without failing.
+    rc_txt = seat_bus.main(
+        [
+            "--root",
+            str(root),
+            "send",
+            "--repo",
+            "priv-proj",
+            "--from",
+            "neon",
+            "--to",
+            "mira",
+            "--subject",
+            "Over cap text",
+            "--body",
+            "c" * 9000,
+        ]
+    )
+    assert rc_txt == 0
+    txt = capsys.readouterr().out
+    assert "[SENT]" in txt and "[WARN]" in txt and "--pin-artifact-sha" in txt
+
+

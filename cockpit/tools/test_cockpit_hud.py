@@ -20,6 +20,7 @@ import alloc_watch
 import cockpit_hud
 import free_swarm
 import hzm_paths
+import matrix_freeze
 
 
 def _make_isolated_env(
@@ -82,15 +83,20 @@ def _make_isolated_env(
         encoding="utf-8",
     )
 
-    # Active matrix freeze
+    # Active matrix freeze (canonical harmonizer.matrix_freeze.v1 schema)
     leases = root / "audit_lane" / "matrix_freezes" / "leases"
     leases.mkdir(parents=True)
-    (leases / "lease1.json").write_text(
+    (leases / "mira__file-demo-proj-spec-md__abc123.json").write_text(
         json.dumps(
             {
+                "schema_version": matrix_freeze.SCHEMA_VERSION,
+                "lease_id": "mira__file-demo-proj-spec-md__abc123",
                 "seat": "mira",
-                "scope": "FILE:demo-proj/spec.md",
-                "expires_utc": "2099-01-01T00:00:00+00:00",
+                "scopes": ["FILE:demo-proj/spec.md"],
+                "resolved_files": ["demo-proj/spec.md"],
+                "created_utc": "2020-01-01T00:00:00Z",
+                "expires_utc": "2099-01-01T00:00:00Z",
+                "note": "spec review",
             }
         ),
         encoding="utf-8",
@@ -176,6 +182,8 @@ def test_collect_telemetry_shape_colors_and_zero_secret_leak(
     assert data["beast_active"] is True
     assert data["active_seat_count"] == 1
     assert len(data["freezes"]) == 1
+    assert data["freezes"][0]["scopes"] == ["FILE:demo-proj/spec.md"]
+    assert data["freezes"][0]["scope"] == "FILE:demo-proj/spec.md"
     assert len(data["campaigns"]["board_items"]) == 1
 
     # Strict secret non-leakage check
@@ -583,6 +591,170 @@ def test_host_header_blocks_dns_rebinding_on_get_and_post(
         conn_ok.close()
         assert resp_ok.status == 200
         assert "inst-host-check" in body_ok
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_scan_active_freezes_uses_matrix_freeze_scopes_and_excludes_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    fdir = root / "audit_lane" / "matrix_freezes"
+    # Clear fixture lease so we test real matrix_freeze-created active + recently expired leases
+    for p in (fdir / "leases").glob("*.json"):
+        p.unlink()
+
+    rc_ok = matrix_freeze.main(
+        [
+            "--root",
+            str(root),
+            "--freeze-dir",
+            str(fdir),
+            "freeze",
+            "--seat",
+            "claude",
+            "--scope",
+            "NEW:alpha",
+            "FILE:demo-proj/spec.md",
+            "--ttl",
+            "60",
+            "--note",
+            "active multi-scope",
+        ]
+    )
+    assert rc_ok == 0
+
+    # Create a lease that expired 2 minutes ago (must be excluded, never shown as a -5m ghost)
+    past_created = (datetime.now(UTC) - timedelta(minutes=12)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+    past_expired = (datetime.now(UTC) - timedelta(minutes=2)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (fdir / "leases" / "expired_lease.json").write_text(
+        json.dumps(
+            {
+                "schema_version": matrix_freeze.SCHEMA_VERSION,
+                "lease_id": "expired_lease",
+                "seat": "neon",
+                "scopes": ["NEW:ghost"],
+                "resolved_files": [],
+                "created_utc": past_created,
+                "expires_utc": past_expired,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    freezes = cockpit_hud._scan_active_freezes(root)
+    assert len(freezes) == 1
+    assert freezes[0]["seat"] == "claude"
+    assert freezes[0]["scopes"] == ["NEW:alpha", "FILE:demo-proj/spec.md"]
+    assert freezes[0]["scope"] == "NEW:alpha, FILE:demo-proj/spec.md"
+    assert freezes[0]["ttl_min"] >= 0.0
+
+
+def test_collect_telemetry_readonly_alloc_and_5s_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    cache = cockpit_hud._CacheBox()
+
+    counts = {"seats": 0, "freezes": 0, "campaigns": 0, "usage": 0}
+    orig_seats = cockpit_hud._scan_seat_flags
+    orig_freezes = cockpit_hud._scan_active_freezes
+    orig_campaigns = cockpit_hud._scan_campaigns
+    orig_usage = cockpit_hud._scan_free_swarm_usage
+    orig_get_status = alloc_watch.get_status
+    alloc_calls: list[dict[str, object]] = []
+
+    def _wrap_seats(r: Path) -> list[dict[str, object]]:
+        counts["seats"] += 1
+        return orig_seats(r)
+
+    def _wrap_freezes(r: Path) -> list[dict[str, object]]:
+        counts["freezes"] += 1
+        return orig_freezes(r)
+
+    def _wrap_campaigns(r: Path) -> dict[str, object]:
+        counts["campaigns"] += 1
+        return orig_campaigns(r)
+
+    def _wrap_usage(hours: float = 24.0) -> dict[str, dict[str, object]]:
+        counts["usage"] += 1
+        return orig_usage(hours)
+
+    def _wrap_get_status(r: Path, *args: object, **kwargs: object) -> dict[str, object]:
+        alloc_calls.append(dict(kwargs))
+        return orig_get_status(r, *args, **kwargs)
+
+    monkeypatch.setattr(cockpit_hud, "_scan_seat_flags", _wrap_seats)
+    monkeypatch.setattr(cockpit_hud, "_scan_active_freezes", _wrap_freezes)
+    monkeypatch.setattr(cockpit_hud, "_scan_campaigns", _wrap_campaigns)
+    monkeypatch.setattr(cockpit_hud, "_scan_free_swarm_usage", _wrap_usage)
+    monkeypatch.setattr(alloc_watch, "get_status", _wrap_get_status)
+
+    cockpit_hud.collect_telemetry(root, cache=cache)
+    cockpit_hud.collect_telemetry(root, cache=cache)
+
+    assert counts == {"seats": 1, "freezes": 1, "campaigns": 1, "usage": 1}
+    assert len(alloc_calls) == 2
+    assert all(call.get("refresh") is False for call in alloc_calls)
+    if "read_only" in inspect.signature(orig_get_status).parameters:
+        assert all(call.get("read_only") is True for call in alloc_calls)
+        assert not hzm_paths.alloc_state_path(root).exists()
+
+
+def test_replace_running_hud_cmdline_guards_and_graceful_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert cockpit_hud._is_cockpit_hud_cmdline("python -B C:/tools/cockpit_hud.py --foreground") is True
+    assert cockpit_hud._is_cockpit_hud_cmdline('"C:/Python313/pythonw.exe" -B "cockpit_hud.py"') is True
+    assert cockpit_hud._is_cockpit_hud_cmdline("python -m pytest cockpit/tools/test_cockpit_hud.py") is False
+    assert cockpit_hud._is_cockpit_hud_cmdline("node cockpit_hud.py") is False
+    assert cockpit_hud._is_cockpit_hud_cmdline("") is False
+
+    assert cockpit_hud._host_matches_bind_addr("localhost", "127.0.0.1") is True
+    assert cockpit_hud._host_matches_bind_addr("127.0.0.1", "0.0.0.0") is True
+    assert cockpit_hud._host_matches_bind_addr("127.0.0.1", "192.168.1.9") is False
+
+    # Graceful replacement of a live token-verified HUD instance closes it and removes PID file
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    instance_id = "inst-replace-001"
+    shutdown_token = "replace-secret-tok"
+    server_box: list[http.server.ThreadingHTTPServer] = []
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        cockpit_hud.make_handler(
+            root,
+            "csrf-tok",
+            cockpit_hud._CacheBox(),
+            instance_id=instance_id,
+            shutdown_token=shutdown_token,
+            shutdown_cb=lambda: server_box[0].shutdown(),
+        ),
+    )
+    server_box.append(server)
+    port = int(server.server_address[1])
+    cockpit_hud._write_pid_file(
+        root,
+        cockpit_hud.os.getpid(),
+        "127.0.0.1",
+        port,
+        instance_id=instance_id,
+        shutdown_token=shutdown_token,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        ok, stopped, err = cockpit_hud._replace_running_hud(root, "127.0.0.1", port, wait_timeout=3.0)
+        assert ok is True, err
+        assert cockpit_hud.os.getpid() in stopped
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        assert not cockpit_hud._pid_file(root).exists()
     finally:
         server.shutdown()
         server.server_close()

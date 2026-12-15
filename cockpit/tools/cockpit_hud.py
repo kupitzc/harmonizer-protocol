@@ -32,8 +32,10 @@ import hmac
 import http.server
 import json
 import os
+import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -52,6 +54,7 @@ import alloc_watch
 import campaign_inbox
 import free_swarm
 import hzm_paths
+import matrix_freeze
 import publish_gate
 
 DEFAULT_HOST = "127.0.0.1"
@@ -354,38 +357,25 @@ def _ts_epoch(iso: str) -> float:
 
 
 def _scan_active_freezes(root: Path) -> list[dict[str, Any]]:
-    lease_dir = root / "audit_lane" / "matrix_freezes" / "leases"
-    if not lease_dir.is_dir():
-        return []
+    """Read active matrix freezes directly via ``matrix_freeze.load_leases``."""
+    fdir = root / "audit_lane" / "matrix_freezes"
     now = datetime.now(UTC)
+    try:
+        active, _expired = matrix_freeze.load_leases(fdir, now)
+    except (OSError, ValueError):
+        return []
     leases: list[dict[str, Any]] = []
-    for p in sorted(lease_dir.glob("*.json")):
-        if p.is_symlink():
-            continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        exp_str = str(data.get("expires_utc") or "")
-        ttl_min: float | None = None
-        if exp_str:
-            try:
-                exp = datetime.fromisoformat(exp_str)
-                if exp.tzinfo is None:
-                    exp = exp.replace(tzinfo=UTC)
-                ttl_min = round((exp - now).total_seconds() / 60.0, 1)
-                if ttl_min < -5:
-                    continue
-            except ValueError:
-                pass
+    for p, data in active:
+        exp = matrix_freeze.parse_utc(str(data["expires_utc"]))
+        scopes = [str(s) for s in data.get("scopes", [])]
         leases.append(
             {
-                "seat": str(data.get("seat") or "unknown"),
-                "scope": str(data.get("scope") or p.stem),
-                "expires_utc": exp_str,
-                "ttl_min": ttl_min,
+                "lease_id": str(data.get("lease_id") or p.stem),
+                "seat": str(data["seat"]),
+                "scopes": scopes,
+                "scope": ", ".join(scopes),
+                "expires_utc": str(data["expires_utc"]),
+                "ttl_min": round(max(0.0, (exp - now).total_seconds() / 60.0), 1),
             }
         )
     return leases
@@ -514,13 +504,21 @@ def _scan_free_swarm_usage(hours: float = 24.0) -> dict[str, dict[str, Any]]:
     return by_vendor
 
 
+def _read_alloc_status_readonly(root: Path) -> dict[str, Any]:
+    """Read alloc_watch status without mutating disk state on 3-second HUD polls."""
+    try:
+        return alloc_watch.get_status(root, refresh=False, read_only=True)
+    except TypeError:
+        return alloc_watch.get_status(root, refresh=False)
+
+
 def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, Any]:
     """Assemble full real-time cockpit state (zero secrets, zero fabricated metrics)."""
     c = cache or _CacheBox()
     now_utc = hzm_paths.utc_now_str()
 
-    # 1. Frontier alloc status via alloc_watch
-    alloc_raw = alloc_watch.get_status(root, refresh=True)
+    # 1. Frontier alloc status via alloc_watch (strictly read-only on polling path)
+    alloc_raw = _read_alloc_status_readonly(root)
     platforms_raw = alloc_raw.get("platforms") or {}
 
     # 2. Live CPU & GPU telemetry (cached 2.5s; zero-dep native CPU + nvidia-smi)
@@ -535,10 +533,10 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         min_interval_sec=2.0,
     )
 
-    # 3. Seat flags & freezes
-    seats = _scan_seat_flags(root)
-    freezes = _scan_active_freezes(root)
-    campaigns = _scan_campaigns(root)
+    # 3. Seat flags, freezes & campaigns (cached 5s to keep 3s HUD polls low-mass)
+    seats = c.get_or_compute("seat_flags", 5.0, lambda: _scan_seat_flags(root))
+    freezes = c.get_or_compute("active_freezes", 5.0, lambda: _scan_active_freezes(root))
+    campaigns = c.get_or_compute("campaigns", 5.0, lambda: _scan_campaigns(root))
 
     active_by_family: dict[str, int] = {}
     for s in seats:
@@ -614,7 +612,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         return out
 
     free_base = c.get_or_compute("free_vendors", 12.0, _probe_free)
-    free_usage = _scan_free_swarm_usage(24.0)
+    free_usage = c.get_or_compute("free_swarm_usage", 5.0, lambda: _scan_free_swarm_usage(24.0))
     free_cards: list[dict[str, Any]] = []
     total_free_calls_24h = 0
     total_free_tokens_24h = 0
@@ -1820,6 +1818,342 @@ def _terminate_child(proc: subprocess.Popen[Any]) -> None:
             pass
 
 
+_HUD_SCRIPT_RE = re.compile(r"""(?:^|[\s"'\\/])cockpit_hud\.py(?:$|[\s"'])""", re.IGNORECASE)
+_PYTHON_EXE_RE = re.compile(r"^(?:pythonw?|py|uv)(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+
+
+def _is_cockpit_hud_cmdline(cmdline: str) -> bool:
+    """Return True only when an OS command line clearly runs ``cockpit_hud.py`` via Python."""
+    text = (cmdline or "").strip()
+    if not text or not _HUD_SCRIPT_RE.search(text):
+        return False
+    if text.startswith('"'):
+        end_quote = text.find('"', 1)
+        exe_token = text[1:end_quote] if end_quote > 1 else text.strip('"')
+        rest = text[end_quote + 1 :] if end_quote > 1 else ""
+    else:
+        parts = text.split(None, 1)
+        exe_token = parts[0]
+        rest = parts[1] if len(parts) > 1 else ""
+    exe_name = Path(exe_token).name
+    if not _PYTHON_EXE_RE.fullmatch(exe_name):
+        return False
+    return not re.search(r"(?:^|\s)-m\s+(?:pytest|unittest)(?:\s|$)", rest, re.IGNORECASE)
+
+
+def _get_process_cmdline(pid: int) -> str | None:
+    """Return the OS command line for ``pid`` (excluding self), or ``None`` if unavailable."""
+    if pid <= 0 or pid == os.getpid():
+        return None
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                creationflags=flags,
+                check=False,
+            )
+            if proc.returncode == 0:
+                out = (proc.stdout or "").strip()
+                return out or None
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return None
+    proc_cmdline = Path(f"/proc/{int(pid)}/cmdline")
+    try:
+        if proc_cmdline.is_file():
+            raw = proc_cmdline.read_bytes()
+            parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+            return " ".join(parts) if parts else None
+    except OSError:
+        pass
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "args="],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            out = (proc.stdout or "").strip()
+            return out or None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _is_verified_hud_process(pid: int) -> bool:
+    """Return True only if ``pid`` is a live OS process running ``cockpit_hud.py``."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    cmdline = _get_process_cmdline(pid)
+    return _is_cockpit_hud_cmdline(cmdline or "")
+
+
+def _host_matches_bind_addr(host: str, bind_addr: str) -> bool:
+    h = host.strip().lower().strip("[]")
+    b = bind_addr.strip().lower().strip("[]")
+    if b in ("0.0.0.0", "::", "*"):
+        return True
+    if h == "localhost":
+        return b in ("127.0.0.1", "::1", "localhost")
+    return b == h
+
+
+def _find_listening_pids(host: str, port: int) -> list[int]:
+    """Return non-self PIDs currently listening on ``(host, port)``."""
+    pids: list[int] = []
+    seen: set[int] = set()
+    self_pid = os.getpid()
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                ["netstat", "-ano"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                creationflags=flags,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    parts = line.split()
+                    if len(parts) < 5 or parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+                        continue
+                    local = parts[1]
+                    if ":" not in local:
+                        continue
+                    addr_part, port_part = local.rsplit(":", 1)
+                    if port_part != str(int(port)) or not _host_matches_bind_addr(host, addr_part):
+                        continue
+                    try:
+                        pid = int(parts[4])
+                    except ValueError:
+                        continue
+                    if pid > 0 and pid != self_pid and pid not in seen:
+                        seen.add(pid)
+                        pids.append(pid)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        return pids
+
+    try:
+        proc = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-t"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in (proc.stdout or "").splitlines():
+                try:
+                    pid = int(line.strip())
+                except ValueError:
+                    continue
+                if pid > 0 and pid != self_pid and pid not in seen:
+                    seen.add(pid)
+                    pids.append(pid)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return pids
+
+
+def _terminate_verified_hud_pid(pid: int, *, wait_timeout: float = 3.0) -> bool:
+    """Terminate ``pid`` by PID strictly after verifying it is a ``cockpit_hud.py`` process."""
+    if not _is_verified_hud_process(pid):
+        return False
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                creationflags=flags,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    else:
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        half = time.monotonic() + min(wait_timeout * 0.5, 1.5)
+        while time.monotonic() < half:
+            if _get_process_cmdline(pid) is None:
+                return True
+            time.sleep(0.08)
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + wait_timeout
+    while time.monotonic() < deadline:
+        if _get_process_cmdline(pid) is None:
+            return True
+        time.sleep(0.08)
+    return _get_process_cmdline(pid) is None
+
+
+def _wait_for_port_free(host: str, port: int, *, wait_timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + wait_timeout
+    while time.monotonic() < deadline:
+        if not _is_port_live(host, port, timeout=0.25):
+            return True
+        time.sleep(0.08)
+    return not _is_port_live(host, port, timeout=0.25)
+
+
+def _read_pid_file_info(root: Path) -> dict[str, Any]:
+    pf = _pid_file(root)
+    if not pf.is_file() or pf.is_symlink():
+        return {}
+    try:
+        raw = json.loads(pf.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _replace_running_hud(
+    root: Path,
+    host: str,
+    port: int,
+    *,
+    wait_timeout: float = 3.0,
+) -> tuple[bool, list[int], str]:
+    """Stop or terminate any verified running HUD instance so a fresh launch can replace it.
+
+    Returns ``(ok, stopped_pids, error_message)``. Refuses to terminate any non-HUD listener.
+    """
+    saved = _read_pid_file_info(root)
+    saved_pid = int(saved.get("pid") or 0) if str(saved.get("pid") or "").isdigit() else 0
+    saved_host = str(saved.get("host") or "").strip().lower()
+    saved_port = int(saved.get("port") or 0) if str(saved.get("port") or "").isdigit() else 0
+    saved_inst = str(saved.get("instance_id") or "").strip()
+    saved_token = str(saved.get("shutdown_token") or "").strip()
+    stopped_pids: list[int] = []
+
+    def _record(pid: int) -> None:
+        if pid > 0 and pid not in stopped_pids:
+            stopped_pids.append(pid)
+
+    def _clear_pid_file(expected_pid: int = 0, expected_inst: str = "") -> None:
+        pf = _pid_file(root)
+        if not pf.is_file() or pf.is_symlink():
+            return
+        try:
+            cur = json.loads(pf.read_text(encoding="utf-8"))
+            if not isinstance(cur, dict):
+                return
+            cur_pid_raw = str(cur.get("pid") or "")
+            cur_pid = int(cur_pid_raw) if cur_pid_raw.isdigit() else 0
+            if (expected_inst and str(cur.get("instance_id") or "") == expected_inst) or (
+                expected_pid and cur_pid == expected_pid
+            ):
+                pf.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    existing = _probe_hud_health(host, port, timeout=0.5)
+    if existing is not None:
+        existing_pid = int(existing.get("pid") or 0)
+        existing_inst = str(existing.get("instance_id") or "").strip()
+        graceful_done = False
+        if (
+            saved_token
+            and saved_inst
+            and saved_inst == existing_inst
+            and _request_hud_shutdown(host, port, saved_token, timeout=1.5)
+            and _wait_for_port_free(host, port, wait_timeout=min(wait_timeout, 2.0))
+        ):
+            graceful_done = True
+            _record(existing_pid)
+            _clear_pid_file(expected_pid=existing_pid, expected_inst=existing_inst)
+        if not graceful_done:
+            candidates: list[int] = []
+            if existing_pid > 0:
+                candidates.append(existing_pid)
+            for lpid in _find_listening_pids(host, port):
+                if lpid not in candidates:
+                    candidates.append(lpid)
+            for cpid in candidates:
+                if _terminate_verified_hud_pid(cpid, wait_timeout=wait_timeout):
+                    _record(cpid)
+                    _clear_pid_file(expected_pid=cpid, expected_inst=existing_inst)
+            if not _wait_for_port_free(host, port, wait_timeout=wait_timeout):
+                return (
+                    False,
+                    stopped_pids,
+                    f"error: running HUD on {host}:{port} (pid={existing_pid}) could not be stopped.",
+                )
+    elif _is_port_live(host, port, timeout=0.4):
+        candidates = list(_find_listening_pids(host, port))
+        if saved_pid > 0 and saved_port == port and saved_pid not in candidates:
+            candidates.append(saved_pid)
+        verified = [cpid for cpid in candidates if _is_verified_hud_process(cpid)]
+        if not verified:
+            return (
+                False,
+                [],
+                f"error: port {host}:{port} is already occupied by a non-HUD listener; refusing to launch.",
+            )
+        for cpid in verified:
+            if _terminate_verified_hud_pid(cpid, wait_timeout=wait_timeout):
+                _record(cpid)
+                _clear_pid_file(expected_pid=cpid)
+        if not _wait_for_port_free(host, port, wait_timeout=wait_timeout):
+            return (
+                False,
+                stopped_pids,
+                f"error: previous HUD on {host}:{port} did not release port within {wait_timeout:.1f}s.",
+            )
+
+    # Also stop any tracked verified HUD for this root running on another port or before port bind.
+    if saved_pid > 0 and saved_pid not in stopped_pids and _is_verified_hud_process(saved_pid):
+        stopped_other = False
+        if (
+            saved_host in ALLOWED_LOOPBACK_HOSTS
+            and saved_port > 0
+            and saved_inst
+            and saved_token
+        ):
+            other_health = _probe_hud_health(saved_host, saved_port, timeout=0.4)
+            if (
+                other_health is not None
+                and str(other_health.get("instance_id") or "") == saved_inst
+                and _request_hud_shutdown(saved_host, saved_port, saved_token, timeout=1.5)
+            ):
+                _wait_for_port_free(saved_host, saved_port, wait_timeout=min(wait_timeout, 2.0))
+                stopped_other = True
+        if not stopped_other:
+            stopped_other = _terminate_verified_hud_pid(saved_pid, wait_timeout=wait_timeout)
+        if stopped_other:
+            _record(saved_pid)
+            _clear_pid_file(expected_pid=saved_pid, expected_inst=saved_inst)
+
+    return True, stopped_pids, ""
+
+
 def _spawn_detached(
     root: Path,
     host: str,
@@ -1829,18 +2163,13 @@ def _spawn_detached(
     wait_timeout: float = 4.5,
 ) -> int:
     url = f"http://{_url_host(host)}:{port}/"
-    existing = _probe_hud_health(host, port, timeout=0.5)
-    if existing is not None:
-        print(f"Harmonizer Live Alloc HUD is already running at {url} (pid={existing.get('pid')})")
-        if open_browser:
-            webbrowser.open(url)
-        return 0
-    if _is_port_live(host, port, timeout=0.4):
-        print(
-            f"error: port {host}:{port} is already occupied by a non-HUD listener; refusing to launch.",
-            file=sys.stderr,
-        )
+    ok, stopped_pids, err_msg = _replace_running_hud(root, host, port, wait_timeout=min(wait_timeout, 3.0))
+    if not ok:
+        print(err_msg, file=sys.stderr)
         return 1
+    if stopped_pids:
+        pid_str = ", ".join(str(p) for p in stopped_pids)
+        print(f"Stopped previous Harmonizer Live Alloc HUD (pid={pid_str}).")
 
     instance_id = secrets.token_hex(12)
     shutdown_token = secrets.token_urlsafe(24)

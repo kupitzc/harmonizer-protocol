@@ -191,7 +191,7 @@ class TestQueries(CodeMapTestCase):
             "import helpers\nimport unittest\n\nunittest.load(1)\nhelpers.load(2)\n", encoding="utf-8"
         )
         self.index()
-        code, out, _ = self.run_cli("impact", "helpers.py")
+        _code, out, _ = self.run_cli("impact", "helpers.py")
         self.assertIn("cli.py:5  helpers.load()", out)
         self.assertNotIn("unittest.load", out)
 
@@ -241,7 +241,7 @@ class TestStaleness(CodeMapTestCase):
     def test_deleted_file_is_flagged_and_json_carries_reason(self) -> None:
         self.index()
         (self.repo / "app.py").unlink()
-        code, out, _ = self.run_cli("callers", "load", "--json")
+        _code, out, _ = self.run_cli("callers", "load", "--json")
         payload = json.loads(out)
         self.assertEqual(payload["call_sites"][0]["stale"], "file missing")
 
@@ -249,9 +249,151 @@ class TestStaleness(CodeMapTestCase):
         self.index()
         (self.repo / "app.py").write_text("\n" + APP, encoding="utf-8")
         self.index()
-        code, out, _ = self.run_cli("callers", "load")
+        _code, out, _ = self.run_cli("callers", "load")
         self.assertIn("app.py:7", out)
         self.assertNotIn("STALE", out)
+
+
+class TestPublicRepoFirewallAndCompaction(unittest.TestCase):
+    def test_public_repo_routes_map_to_zone_private_never_in_repo_hzm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            (ws / "audit_lane").mkdir()
+            pub_repo = ws / "public_pkg"
+            priv_repo = ws / "private_pkg"
+            pub_repo.mkdir()
+            priv_repo.mkdir()
+            (pub_repo / "mod.py").write_text("def greet(x):\n    return len(str(x))\n", encoding="utf-8")
+            (priv_repo / "mod.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+            (ws / "projects.json").write_text(
+                json.dumps({
+                    "projects": [
+                        {"id": "pub-pkg", "path": "public_pkg", "visibility": "public"},
+                        {"id": "priv-pkg", "path": "private_pkg", "visibility": "private"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc_pub = code_map.main(["--root", str(ws), "--repo", str(pub_repo), "index"])
+            self.assertEqual(rc_pub, 0, err.getvalue())
+            expected_pub_map = ws / "audit_lane" / "seat_flags" / "pub-pkg" / "code_map.json"
+            self.assertTrue(expected_pub_map.is_file())
+            self.assertFalse((pub_repo / ".hzm").exists())
+
+            # Querying by project ID finds the zone_private map cleanly
+            out2, err2 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out2), redirect_stderr(err2):
+                rc_q = code_map.main(["--root", str(ws), "--repo", "pub-pkg", "callees", "greet"])
+            self.assertEqual(rc_q, 0, err2.getvalue())
+            self.assertIn("greet", out2.getvalue())
+
+            # Private repo keeps in-repo .hzm/code_map.json via hzm_paths.hzm_state_dir
+            out3, err3 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out3), redirect_stderr(err3):
+                rc_priv = code_map.main(["--root", str(ws), "--repo", str(priv_repo), "index"])
+            self.assertEqual(rc_priv, 0, err3.getvalue())
+            self.assertTrue((priv_repo / ".hzm" / "code_map.json").is_file())
+
+    def test_compact_json_and_builtin_filtering_with_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            (repo / "sample.py").write_text(
+                "def compute(path, items):\n"
+                "    raw = open(path).read()\n"
+                "    return len(items) + path.open().tell() + int(raw)\n",
+                encoding="utf-8",
+            )
+            map_path = repo / "compact.json"
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = code_map.main(["--repo", str(repo), "--map", str(map_path), "index"])
+            self.assertEqual(rc, 0)
+            raw_json = map_path.read_text(encoding="utf-8")
+            # Compact single-line JSON (separators=(",", ":"))
+            self.assertEqual(len(raw_json.splitlines()), 1)
+            data = json.loads(raw_json)
+            self.assertFalse(data["include_builtins"])
+            callees = {c["callee"] for c in data["calls"]}
+            # Bare builtins omitted by default; dotted attribute calls preserved
+            self.assertNotIn("open", callees)
+            self.assertNotIn("len", callees)
+            self.assertNotIn("int", callees)
+            self.assertIn("path.open", callees)
+
+            # Opt-in --include-builtins restores bare builtins
+            out2 = io.StringIO()
+            with redirect_stdout(out2):
+                rc2 = code_map.main(["--repo", str(repo), "--map", str(map_path), "index", "--include-builtins"])
+            self.assertEqual(rc2, 0)
+            data2 = json.loads(map_path.read_text(encoding="utf-8"))
+            self.assertTrue(data2["include_builtins"])
+            callees2 = {c["callee"] for c in data2["calls"]}
+            self.assertIn("open", callees2)
+            self.assertIn("len", callees2)
+            self.assertIn("int", callees2)
+
+    def test_summary_and_limit_across_queries_preserve_staleness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            (repo / "helpers.py").write_text(HELPERS, encoding="utf-8")
+            (repo / "app.py").write_text(APP, encoding="utf-8")
+            (repo / "extra.py").write_text("import helpers\ndef g(x):\n    return helpers.dump(x)\n", encoding="utf-8")
+            map_path = repo / "m.json"
+
+            def _run(*argv: str) -> tuple[int, str, str]:
+                o, e = io.StringIO(), io.StringIO()
+                with redirect_stdout(o), redirect_stderr(e):
+                    rc = code_map.main(["--repo", str(repo), "--map", str(map_path), *argv])
+                return rc, o.getvalue(), e.getvalue()
+
+            self.assertEqual(_run("index")[0], 0)
+
+            # callers --limit 1 (text & json)
+            rc, out, _ = _run("callers", "dump", "--limit", "1")
+            self.assertEqual(rc, 0)
+            self.assertIn("showing 1 of 3", out)
+            rc, out, _ = _run("callers", "dump", "--limit", "1", "--json")
+            payload = json.loads(out)
+            self.assertEqual(len(payload["call_sites"]), 1)
+            self.assertEqual(payload["total_call_sites"], 3)
+            self.assertTrue(payload["truncated"])
+
+            # Modify app.py so staleness shows in --summary
+            (repo / "app.py").write_text("# edited\n" + APP, encoding="utf-8")
+            rc, out, _ = _run("callers", "dump", "--summary", "--json")
+            self.assertEqual(rc, 0)
+            s_payload = json.loads(out)
+            self.assertTrue(s_payload["summary"])
+            self.assertEqual(s_payload["total_call_sites"], 3)
+            by_file = {row["file"]: row for row in s_payload["by_file"]}
+            self.assertEqual(by_file["app.py"]["stale"], "changed since indexing")
+            self.assertIsNone(by_file["helpers.py"]["stale"])
+
+            # callees --summary and --limit
+            rc, out, _ = _run("callees", "run", "--summary", "--limit", "2", "--json")
+            self.assertEqual(rc, 0)
+            c_payload = json.loads(out)
+            self.assertTrue(c_payload["summary"])
+            self.assertEqual(len(c_payload["by_callee"]), 2)
+            self.assertTrue(c_payload["truncated"])
+
+            # impact --summary and --limit
+            rc, out, _ = _run("impact", "helpers.py", "--summary", "--limit", "1", "--json")
+            self.assertEqual(rc, 0)
+            i_payload = json.loads(out)
+            self.assertTrue(i_payload["summary"])
+            self.assertEqual(i_payload["total_importing_files"], 2)
+            self.assertEqual(len(i_payload["by_file"]), 1)
+            self.assertTrue(i_payload["truncated"])
+
+            # Invalid --limit 0 rejected cleanly
+            rc, _, err = _run("callers", "dump", "--limit", "0")
+            self.assertEqual(rc, code_map.EXIT_ERROR)
+            self.assertIn("positive integer", err)
 
 
 class TestRealTools(unittest.TestCase):

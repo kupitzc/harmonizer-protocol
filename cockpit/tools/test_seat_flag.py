@@ -1188,3 +1188,117 @@ def test_pickup_packet_minimal_lease_fallback_singleton_and_case_insensitive_sea
     assert [r["id"] for r in pkt["eligible_reviews"]] == ["rev-r35-t1"]
 
 
+def test_pickup_packet_my_run_my_items_role_warnings_delta_digest_and_global_unread(tmp_path, monkeypatch):
+    import campaign as cp
+    import seat_bus
+
+    _clear_role_env(monkeypatch)
+    monkeypatch.delenv("HZM_FREEZE_DIR", raising=False)
+    monkeypatch.delenv("HZM_MATRIX_COORDS", raising=False)
+    monkeypatch.delenv("HZM_ALLOC_FILE", raising=False)
+
+    repo = _workspace(tmp_path)
+    (repo / ".hzm").mkdir(exist_ok=True)
+    big_delta = (
+        "# Project Delta · sample\n\n"
+        "## What changed\n"
+        "- Shipped R38 packet exactness.\n"
+        + "".join(f"- Old bullet {i}: " + ("z" * 160) + "\n" for i in range(15))
+        + "\n## Carry forward\n"
+        "- Never drop menu decisions.\n"
+    )
+    (repo / ".hzm" / "PROJECT_DELTA.md").write_text(big_delta, encoding="utf-8")
+
+    # 1. Start an active run for neon -> my_run populated; also create a same-family auditor conflict.
+    _, neon_run = _run(
+        tmp_path, ["start", "--repo", "sample", "--seat", "neon", "--task", "Finish R38", "--coords", "R38·T1"]
+    )
+    _run(
+        tmp_path,
+        ["plant", "--repo", "sample", "--seat", "claude", "--knows", "Authored R34", "--role", "builder", "--coords", "R34·T3"],
+    )
+    _run(
+        tmp_path,
+        ["start", "--repo", "sample", "--seat", "claude-og", "--task", "Audit R34", "--role", "auditor", "--coords", "R34·T3"],
+    )
+
+    # 2. Campaign items: reserved for neon, owned in-progress by neon, claimed review by neon,
+    #    and neon's own handed-off review-needed item (must NOT appear in my_items).
+    def cp_run(*argv: str) -> None:
+        with redirect_stdout(io.StringIO()):
+            assert cp.main(["--root", str(tmp_path), "--json", *argv]) == 0
+
+    cp_run("add", "--repo", "sample", "--seat", "claude", "--coord", "NEW:reserved", "--title", "Reserved item", "--id", "res-neon", "--for", "neon")
+    cp_run("add", "--repo", "sample", "--seat", "neon", "--owner", "neon", "--coord", "NEW:active", "--title", "Active work", "--status", "in-progress", "--id", "act-neon")
+    cp_run("add", "--repo", "sample", "--seat", "claude", "--owner", "claude", "--coord", "NEW:claimed-rev", "--title", "Claimed rev", "--status", "in-progress", "--review", "--id", "rev-claimed")
+    cp_run("review", "rev-claimed", "--repo", "sample", "--seat", "claude")
+    cp_run("claim", "rev-claimed", "--repo", "sample", "--seat", "neon")
+    cp_run("add", "--repo", "sample", "--seat", "neon", "--owner", "neon", "--coord", "NEW:handed-off", "--title", "My handed off review", "--status", "in-progress", "--review", "--id", "own-handed-off")
+    cp_run("review", "own-handed-off", "--repo", "sample", "--seat", "neon")
+
+    # 3. 7 unread _global messages for neon (repo itself has ZERO channels!) -> capped at 5 + global_unread_omitted=2.
+    for i in range(7):
+        seat_bus.send_message(
+            tmp_path,
+            repo_arg="_global",
+            from_seat="colin",
+            to_seats=["neon"],
+            channel="inbox--neon",
+            kind="directive",
+            priority="high",
+            subject=f"Global directive {i}",
+            body=f"Detailed global directive body {i}",
+        )
+
+    code, pkt = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert code == 0
+    assert pkt["my_run"] is not None
+    assert pkt["my_run"]["run_id"] == neon_run["flag"]["run_id"]
+    assert pkt["my_run"]["phase"] == "active"
+    assert pkt["my_run"]["task"] == "Finish R38"
+
+    assert {i["id"] for i in pkt["my_items"]} == {"res-neon", "act-neon", "rev-claimed"}
+    assert "own-handed-off" not in {i["id"] for i in pkt["my_items"]}
+    assert "own-handed-off" not in {r["id"] for r in pkt["eligible_reviews"]}
+
+    assert len(pkt["role_warnings"]) == 1 and "claude-og" in pkt["role_warnings"][0]
+
+    assert pkt["delta_state"] == "unchanged" or pkt["delta_state"] in {"unseen", "updated"}
+    # neon started AFTER PROJECT_DELTA was created so delta_sha256 matches -> delta_digest is None.
+    assert pkt["delta_state"] == "unchanged" and pkt["delta_digest"] is None
+
+    assert pkt["unread_messages"] == []
+    assert len(pkt["global_unread"]) == 5
+    assert pkt["global_unread_omitted"] == 2
+    assert pkt["global_unread"][-1]["subject"] == "Global directive 6"
+    assert "body" not in pkt["global_unread"][0]
+
+    # Updating PROJECT_DELTA triggers bounded delta_digest in --packet.
+    (repo / ".hzm" / "PROJECT_DELTA.md").write_text(big_delta + "- Fresh rule.\n", encoding="utf-8")
+    code2, pkt2 = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert code2 == 0
+    assert pkt2["delta_state"] == "updated"
+    assert pkt2["delta_digest"] is not None and len(pkt2["delta_digest"]) <= 800
+    assert "Never drop menu decisions." in pkt2["delta_digest"]
+
+    # Text rendering includes all new sections cleanly.
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert sf.main(["--root", str(tmp_path), "pickup", "--repo", "sample", "--seat", "neon", "--packet"]) == 0
+    text = buf.getvalue()
+    assert "Your open run" in text and "Finish R38" in text
+    assert "[ROLE CHECK]" in text
+    assert "Global unread (5) (+2 more):" in text
+    assert "Your campaign items (3):" in text
+    assert "--- PROJECT_DELTA digest ---" in text
+
+    # Closing neon's run clears my_run back to None.
+    _run(
+        tmp_path,
+        ["stop", "--repo", "sample", "--seat", "neon", "--run-id", neon_run["flag"]["run_id"], "--knows", "Done"],
+    )
+    _, pkt3 = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert pkt3["my_run"] is None
+
+
+

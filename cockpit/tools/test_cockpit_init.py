@@ -156,6 +156,7 @@ def test_install_shims_windows_posix_and_idempotent_shell_rc(
     payload = json.loads(capsys.readouterr().out)
     assert "hzm-hud" in payload["shims"]["commands"]
     assert "hzm-swarm" in payload["shims"]["commands"]
+    assert "hzm-menu-check" in payload["shims"]["commands"]
     assert "env_persisted" not in payload
 
     # Explicit POSIX shim generation check
@@ -169,6 +170,7 @@ def test_install_shims_windows_posix_and_idempotent_shell_rc(
     assert posix_res["platform"] == "posix"
     hud_sh = (posix_bin / "hzm-hud").read_text(encoding="utf-8")
     assert "--detach" in hud_sh and "cockpit_hud.py" in hud_sh
+    assert "menu_check.py" in (posix_bin / "hzm-menu-check").read_text(encoding="utf-8")
 
     # Explicit Windows shim generation check
     win_res = cockpit_init.install_shims(
@@ -181,6 +183,7 @@ def test_install_shims_windows_posix_and_idempotent_shell_rc(
     assert win_res["platform"] == "windows"
     hud_cmd = (win_bin / "hzm-hud.cmd").read_text(encoding="utf-8")
     assert "--detach" in hud_cmd and "--stop" in hud_cmd
+    assert "menu_check.py" in (win_bin / "hzm-menu-check.cmd").read_text(encoding="utf-8")
 
     # Refuse bin-dir inside a Git repository
     bad_git = tmp_path / "git_bin"
@@ -202,3 +205,18 @@ def test_install_shims_windows_posix_and_idempotent_shell_rc(
     assert rc_text.count("# >>> harmonizer-cockpit >>>") == 1
     assert "alias ll='ls -la'" in rc_text
     assert str(root) in rc_text
+
+
+def test_lazy_imports_defer_publish_gate_and_cockpit_hud() -> None:
+    import subprocess
+
+    code = (
+        f"import sys; sys.path.insert(0, {str(TOOLS_DIR)!r}); "
+        "import cockpit_init; "
+        "assert 'publish_gate' not in sys.modules, 'publish_gate eagerly imported'; "
+        "assert 'cockpit_hud' not in sys.modules, 'cockpit_hud eagerly imported'; "
+        "assert ('hzm-menu-check', 'menu_check.py') in cockpit_init.SHIM_MAP; "
+        "print('LAZY_IMPORT_OK')"
+    )
+    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
+    assert "LAZY_IMPORT_OK" in proc.stdout

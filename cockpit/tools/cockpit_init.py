@@ -34,10 +34,8 @@ from pathlib import Path
 from typing import Any
 
 import campaign_inbox
-import cockpit_hud
 import free_swarm
 import hzm_paths
-import publish_gate
 
 SCHEMA_INIT = "harmonizer.cockpit_init.v1"
 
@@ -53,6 +51,7 @@ SHIM_MAP: tuple[tuple[str, str], ...] = (
     ("hzm-invoke", "cross_invoke.py"),
     ("hzm-swarm", "free_swarm.py"),
     ("hzm-lean-verify", "lean_verify.py"),
+    ("hzm-menu-check", "menu_check.py"),
     ("hzm-publish", "publish_gate.py"),
     ("hzm-inbox", "campaign_inbox.py"),
 )
@@ -195,6 +194,8 @@ def _probe_environment(root: Path, vault: Path) -> dict[str, Any]:
     for cmd, desc in CLI_CANDIDATES:
         found = shutil.which(cmd)
         clis[cmd] = {"installed": bool(found), "description": desc}
+
+    import cockpit_hud
 
     gpu = cockpit_hud._probe_nvidia_gpu()
     armed_free: list[str] = []
@@ -541,6 +542,8 @@ def bootstrap_workspace(
         )
 
     # Initialize locked auth vault outside HZM_ROOT and outside Git
+    import publish_gate
+
     with contextlib.redirect_stdout(io.StringIO()):
         publish_gate.main(
             [
@@ -739,6 +742,8 @@ def main(argv: list[str] | None = None) -> int:
             if not args.no_persist_env:
                 result["env_persisted"] = persist_user_env(root=root, vault=vault, bin_dir=bin_dir)
         if do_hud:
+            import cockpit_hud
+
             with contextlib.redirect_stdout(io.StringIO()):
                 rc_hud = cockpit_hud._spawn_detached(
                     root, cockpit_hud.DEFAULT_HOST, cockpit_hud.DEFAULT_PORT, open_browser=True

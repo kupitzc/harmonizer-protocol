@@ -79,6 +79,7 @@ SHA_HEX_RE = re.compile(r"\A[0-9a-f]{7,64}\Z")
 TIMEOUT_ESCALATION_RE = re.compile(r"\[TIMEOUT\b", re.IGNORECASE)
 MSG_FILENAME_TS_RE = re.compile(r"^msg_(\d{8}T\d{6}_\d{6}Z)_")
 RESOLVING_KINDS = frozenset({"reply", "audit_verdict"})
+BODY_BUDGET_WARN_BYTES = 8192
 
 
 def _body_sha256(body: str) -> str:
@@ -402,7 +403,7 @@ def send_message(
         payload["anchors"] = anchors
     msg_path = ch_dir / f"msg_{now_compact}_{sender}_{short_id}.json"
     create_exclusive_json(msg_path, payload)
-    return {
+    result: dict[str, Any] = {
         "schema_version": MSG_SCHEMA,
         "status": "PASS",
         "action": "send",
@@ -410,6 +411,41 @@ def send_message(
         "placement": placement,
         "message": payload,
     }
+    body_bytes = len(body.encode("utf-8"))
+    if body_bytes > BODY_BUDGET_WARN_BYTES:
+        result["body_budget_warning"] = (
+            f"Message body is {body_bytes} bytes (>{BODY_BUDGET_WARN_BYTES}); "
+            "prefer a compact summary with file --refs and --pin-artifact-sha."
+        )
+    return result
+
+
+def _brief_message(msg: dict[str, Any]) -> dict[str, Any]:
+    """Return a compact header-only message view omitting raw body text."""
+    body_str = str(msg.get("body") or "")
+    item: dict[str, Any] = {
+        "id": msg["id"],
+        "channel": msg["channel"],
+        "from_seat": msg["from_seat"],
+        "to_seats": list(msg["to_seats"]),
+        "kind": msg["kind"],
+        "priority": msg["priority"],
+        "subject": msg["subject"],
+        "created_utc": msg["created_utc"],
+        "reply_to": msg.get("reply_to"),
+        "anchors": msg.get("anchors"),
+        "body_bytes": len(body_str.encode("utf-8")),
+        "body_sha256": msg.get("body_sha256") or _body_sha256(body_str),
+        "unread": bool(msg.get("unread", False)),
+        "superseded": bool(msg.get("superseded", False)),
+    }
+    if msg.get("coords"):
+        item["coords"] = list(msg["coords"])
+    if msg.get("refs"):
+        item["refs"] = list(msg["refs"])
+    if msg.get("repo_id"):
+        item["repo_id"] = msg["repo_id"]
+    return item
 
 
 def list_inbox(
@@ -423,6 +459,7 @@ def list_inbox(
     include_self: bool = False,
     include_global: bool = False,
     include_superseded: bool = False,
+    brief: bool = False,
 ) -> dict[str, Any]:
     target = clean_seat(seat)
     repo_id, repo_path, vis = resolve_repo(root, repo_arg)
@@ -490,6 +527,8 @@ def list_inbox(
     sliced = matched[-limit:] if limit > 0 else matched
     for m in sliced:
         m.pop("_scope_repo", None)
+    if brief:
+        sliced = [_brief_message(m) for m in sliced]
     return {
         "schema_version": MSG_SCHEMA,
         "status": "PASS",
@@ -499,6 +538,7 @@ def list_inbox(
         "placement": placement,
         "unread_only": unread_only,
         "include_superseded": include_superseded,
+        "brief": brief,
         "unread_total": unread_total,
         "superseded_count": superseded_count,
         "matched_total": total_matched,
@@ -506,32 +546,9 @@ def list_inbox(
     }
 
 
-def pickup_unread_summary(
-    root: Path,
-    repo_id: str,
-    repo_path: Path,
-    visibility: str,
-    seat: str,
-    *,
-    brief: bool = False,
-) -> dict[str, Any] | None:
-    """Lightweight summary hook consumed by seat_flag.py pickup."""
-    ch_root, _ = channels_root(root, repo_id, repo_path, visibility)
-    if not ch_root.is_dir():
-        return None
-    res = list_inbox(
-        root,
-        repo_arg=repo_id,
-        seat=seat,
-        unread_only=True,
-        limit=5 if brief else 10,
-        include_self=False,
-        include_global=False,
-    )
-    if res["unread_total"] == 0:
-        return {"unread_total": 0, "superseded_count": res["superseded_count"], "items": []}
+def _compact_unread_items(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    for m in res["messages"]:
+    for m in messages:
         item: dict[str, Any] = {
             "id": m["id"],
             "channel": m["channel"],
@@ -545,14 +562,78 @@ def pickup_unread_summary(
         if m.get("anchors"):
             item["anchors"] = m["anchors"]
         items.append(item)
-    return {
+    return items
+
+
+def pickup_unread_summary(
+    root: Path,
+    repo_id: str,
+    repo_path: Path,
+    visibility: str,
+    seat: str,
+    *,
+    brief: bool = False,
+    include_global: bool = False,
+) -> dict[str, Any] | None:
+    """Lightweight summary hook consumed by seat_flag.py pickup."""
+    ch_root, _ = channels_root(root, repo_id, repo_path, visibility)
+    has_repo_channels = ch_root.is_dir()
+    g_root = (
+        channels_root(root, GLOBAL_REPO_ID, root, "zone_only")[0]
+        if include_global and repo_id != GLOBAL_REPO_ID
+        else None
+    )
+    has_global_channels = bool(g_root and g_root.is_dir())
+    if not has_repo_channels and not has_global_channels:
+        return None
+
+    if has_repo_channels:
+        res = list_inbox(
+            root,
+            repo_arg=repo_id,
+            seat=seat,
+            unread_only=True,
+            limit=5 if brief else 10,
+            include_self=False,
+            include_global=False,
+            brief=True,
+        )
+    else:
+        res = {"unread_total": 0, "superseded_count": 0, "messages": []}
+
+    items = _compact_unread_items(res["messages"])
+    out: dict[str, Any] = {
         "unread_total": res["unread_total"],
         "superseded_count": res["superseded_count"],
-        "shown": len(items),
-        "omitted": max(0, res["unread_total"] - len(items)),
         "items": items,
-        "command": f"python -B tools/seat_bus.py inbox --seat {seat} --repo {repo_id} --unread",
     }
+    if res["unread_total"] > 0:
+        out.update(
+            shown=len(items),
+            omitted=max(0, res["unread_total"] - len(items)),
+            command=f"python -B tools/seat_bus.py inbox --seat {seat} --repo {repo_id} --unread",
+        )
+    if include_global:
+        if has_global_channels:
+            g_res = list_inbox(
+                root,
+                repo_arg=GLOBAL_REPO_ID,
+                seat=seat,
+                unread_only=True,
+                limit=5,
+                include_self=False,
+                include_global=False,
+                brief=True,
+            )
+            g_items = _compact_unread_items(g_res["messages"])
+            out["global_unread_total"] = g_res["unread_total"]
+            out["global_omitted"] = max(0, g_res["unread_total"] - len(g_items))
+            out["global_items"] = g_items
+        else:
+            out["global_unread_total"] = 0
+            out["global_omitted"] = 0
+            out["global_items"] = []
+    return out
 
 
 def read_message_or_thread(
@@ -952,6 +1033,8 @@ def _emit(payload: dict[str, Any], as_json: bool, brief: bool = False, code: int
             f"[SENT] {m['id']} | {m['from_seat']} -> {','.join(m['to_seats'])} "
             f"[{m['channel']} · {m['kind']}] | {m['subject']}{anchors_note}"
         )
+        if payload.get("body_budget_warning"):
+            print(f"[WARN] {payload['body_budget_warning']}")
     elif action == "inbox":
         msgs = payload["messages"]
         sup = payload.get("superseded_count", 0)
@@ -972,7 +1055,8 @@ def _emit(payload: dict[str, Any], as_json: bool, brief: bool = False, code: int
                 f"{m['from_seat']} -> {','.join(m['to_seats'])}: {m['subject']}{sup_tag}"
             )
             if not brief:
-                preview = m["body"].strip().splitlines()[0] if m["body"].strip() else ""
+                body_text = str(m.get("body") or "")
+                preview = body_text.strip().splitlines()[0] if body_text.strip() else ""
                 if preview:
                     print(f"     {preview[:160]}")
     elif action == "read":
@@ -1146,6 +1230,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_self=args.include_self,
                 include_global=args.include_global,
                 include_superseded=args.include_superseded,
+                brief=args.brief,
             )
             return _emit(res, args.json, brief=args.brief)
         if args.cmd == "read":

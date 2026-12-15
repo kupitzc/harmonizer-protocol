@@ -18,12 +18,28 @@ def check(repo):
     roots = set(git(repo, "log", "--format=%T", "--all", "HEAD").splitlines())
     if not roots:
         raise ValueError("No commits were available to check.")
-    private = set()
-    for tree in roots:
-        paths = git(repo, "ls-tree", "-rz", "--name-only", tree.decode("ascii"))
-        for path in paths.split(b"\0"):
-            if PRIVATE_DIRECTORIES.intersection(path.lower().split(b"/")):
-                private.add(path)
+    # Single-pass history path scan across every reachable commit (including root commits
+    # and every parent diff of merge commits via -m). Unlike `rev-list --objects`, which
+    # deduplicates by blob/tree OID and can miss a forbidden path sharing identical content
+    # with a public path, `log -m --root --no-renames --name-only -z` emits every path
+    # introduced in any reachable tree in one subprocess.
+    raw_paths = git(
+        repo,
+        "log",
+        "--all",
+        "HEAD",
+        "-m",
+        "--root",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        "--format=",
+    )
+    private = {
+        path
+        for path in raw_paths.split(b"\0")
+        if path and PRIVATE_DIRECTORIES.intersection(path.lower().split(b"/"))
+    }
     return len(roots), len(private)
 
 

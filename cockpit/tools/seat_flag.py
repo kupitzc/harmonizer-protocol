@@ -774,13 +774,27 @@ def _campaign_summary(
 
 
 def _inbox_summary(
-    root: Path, repo_id: str, repo: Path, vis: str, seat: str, brief: bool
+    root: Path,
+    repo_id: str,
+    repo: Path,
+    vis: str,
+    seat: str,
+    brief: bool,
+    *,
+    include_global: bool = False,
 ) -> dict | None:
     try:
         import seat_bus
     except ImportError:
         return None
     try:
+        if include_global:
+            try:
+                return seat_bus.pickup_unread_summary(
+                    root, repo_id, repo, vis, seat, brief=brief, include_global=True
+                )
+            except TypeError:
+                return seat_bus.pickup_unread_summary(root, repo_id, repo, vis, seat, brief=brief)
         return seat_bus.pickup_unread_summary(root, repo_id, repo, vis, seat, brief=brief)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return {"error": str(exc)}
@@ -802,7 +816,10 @@ def _alloc_summary(root: Path, brief: bool) -> dict | None:
     except ImportError:
         return None
     try:
-        return alloc_watch.pickup_alloc_summary(root, brief=brief)
+        try:
+            return alloc_watch.pickup_alloc_summary(root, brief=brief, read_only=True)
+        except TypeError:
+            return alloc_watch.pickup_alloc_summary(root, brief=brief)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return {"error": str(exc)}
 
@@ -979,6 +996,20 @@ def _packet_alloc_summary(root: Path, seat: str, *, now: datetime) -> tuple[str 
         return None, str(exc)
 
 
+def _project_unread_item(item: dict) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "id": str(item.get("id") or ""),
+        "from": str(item.get("from_seat") or ""),
+        "channel": str(item.get("channel") or ""),
+        "kind": str(item.get("kind") or ""),
+        "priority": str(item.get("priority") or ""),
+        "subject": str(item.get("subject") or ""),
+    }
+    if item.get("anchors"):
+        entry["anchors"] = item["anchors"]
+    return entry
+
+
 def _packet_unread_messages(
     root: Path,
     repo_id: str,
@@ -987,26 +1018,18 @@ def _packet_unread_messages(
     seat: str,
     *,
     brief: bool,
-) -> tuple[list[dict], int, str | None]:
-    """Return compact unread seat_bus headers for this seat without message bodies."""
-    summary = _inbox_summary(root, repo_id, repo, vis, seat, brief)
+) -> tuple[list[dict], int, list[dict], int, str | None]:
+    """Return compact repo + _global unread seat_bus headers for this seat without message bodies."""
+    summary = _inbox_summary(root, repo_id, repo, vis, seat, brief, include_global=True)
     if not summary:
-        return [], 0, None
+        return [], 0, [], 0, None
     if summary.get("error"):
-        return [], 0, str(summary["error"])
-    items = [
-        {
-            "id": str(item.get("id") or ""),
-            "from": str(item.get("from_seat") or ""),
-            "channel": str(item.get("channel") or ""),
-            "kind": str(item.get("kind") or ""),
-            "priority": str(item.get("priority") or ""),
-            "subject": str(item.get("subject") or ""),
-        }
-        for item in (summary.get("items") or [])
-    ]
+        return [], 0, [], 0, str(summary["error"])
+    items = [_project_unread_item(item) for item in (summary.get("items") or [])]
     omitted = int(summary.get("omitted") or 0)
-    return items, omitted, None
+    global_items = [_project_unread_item(item) for item in (summary.get("global_items") or [])[:5]]
+    global_omitted = int(summary.get("global_omitted") or 0)
+    return items, omitted, global_items, global_omitted, None
 
 
 def _fallback_scope_conflict(a_raw: str, b_raw: str) -> bool:
@@ -1037,7 +1060,7 @@ def _fallback_scope_conflict(a_raw: str, b_raw: str) -> bool:
     return bool((ra or ta) and (rb or tb))
 
 
-def _packet_eligible_reviews(
+def _packet_campaign_slice(
     root: Path,
     repo_id: str,
     repo: Path,
@@ -1050,30 +1073,55 @@ def _packet_eligible_reviews(
     all_freezes: list[dict],
     filter_coords: list[str],
     limit: int,
-) -> tuple[list[dict], int, str | None]:
-    """Return unclaimed cross-family review-needed campaign items eligible for this seat."""
+) -> tuple[list[dict], int, list[dict], int, str | None]:
+    """Return (my_items, my_items_omitted, eligible_reviews, reviews_omitted, error)."""
     if not (state / "campaign").is_dir():
-        return [], 0, None
+        return [], 0, [], 0, None
     try:
         import campaign
     except ImportError:
-        return [], 0, None
+        return [], 0, [], 0, None
     try:
         ctx = campaign.context_for(root, repo_id, repo, vis, state, placement)
         items = campaign.load_items(ctx)
         seat_low = seat.lower()
+        my_items: list[dict] = []
         eligible: list[dict] = []
         for item in sorted(items.values(), key=campaign._sort_key):
-            if item["status"] != "review-needed" or item.get("reviewer"):
+            status = item["status"]
+            if status in ("done", "dropped"):
+                continue
+            if filter_coords and not any(
+                _coord_overlaps(sc, filter_coords) for sc in item["scopes"]
+            ):
+                continue
+
+            # Actionable items owned by, reserved for, or claimed for review by this seat.
+            # Excludes review-needed items this seat authored and handed off (not actionable).
+            is_my_work = status in ("planned", "claimed", "in-progress", "blocked") and (
+                item.get("owner") == seat
+                or (not item.get("owner") and item.get("for_seat") == seat)
+            )
+            is_my_review = status == "review-needed" and item.get("reviewer") == seat
+            if is_my_work or is_my_review:
+                my_entry: dict[str, object] = {
+                    "id": item["id"],
+                    "status": status,
+                    "scopes": list(item["scopes"]),
+                    "title": item["title"],
+                }
+                for opt_key in ("owner", "reviewer", "for_seat", "blocked_on", "next_step"):
+                    if item.get(opt_key):
+                        my_entry[opt_key] = item[opt_key]
+                my_items.append(my_entry)
+                continue
+
+            if status != "review-needed" or item.get("reviewer"):
                 continue
             if campaign._excluded(item, seat, root):
                 continue
             owner = item.get("owner") or ""
             if owner and independence_issue(root, owner, seat):
-                continue
-            if filter_coords and not any(
-                _coord_overlaps(sc, filter_coords) for sc in item["scopes"]
-            ):
                 continue
             try:
                 frozen = bool(campaign.freeze_conflicts(ctx.root, seat, item["scopes"], now))
@@ -1098,11 +1146,14 @@ def _packet_eligible_reviews(
             if item.get("next_step"):
                 entry["next_step"] = item["next_step"]
             eligible.append(entry)
-        capped = eligible[:limit] if limit > 0 else []
-        omitted = max(0, len(eligible) - len(capped))
-        return capped, omitted, None
+
+        capped_mine = my_items[:limit] if limit > 0 else []
+        omitted_mine = max(0, len(my_items) - len(capped_mine))
+        capped_rev = eligible[:limit] if limit > 0 else []
+        omitted_rev = max(0, len(eligible) - len(capped_rev))
+        return capped_mine, omitted_mine, capped_rev, omitted_rev, None
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        return [], 0, str(exc)
+        return [], 0, [], 0, str(exc)
 
 
 def _build_pickup_packet(
@@ -1121,7 +1172,10 @@ def _build_pickup_packet(
     commit_limit: int,
     delta_sha: str | None,
     delta_state: str,
+    delta_text: str | None,
+    mine: dict | None,
     flags: dict[str, dict],
+    warnings: list[str],
     all_freezes: list[dict],
     freezes: list[dict],
     filter_coords: list[str],
@@ -1130,6 +1184,22 @@ def _build_pickup_packet(
     now: datetime,
 ) -> dict:
     """Assemble one deterministic, coarsest-exact single-call boot packet for (seat, repo)."""
+    my_run: dict[str, object] | None = None
+    if mine and mine.get("phase") in {"active", "blocked"}:
+        my_run = {
+            "run_id": mine.get("run_id"),
+            "phase": mine.get("phase"),
+            "task": mine.get("task") or mine.get("last_action") or mine.get("knows_up_to") or "",
+            "started_utc": mine.get("started_utc"),
+            "repo_head": mine.get("repo_head"),
+            "touched_coords": list(mine.get("touched_coords") or []),
+            "open_threads": list(mine.get("open_threads") or []),
+        }
+        if mine.get("mode"):
+            my_run["mode"] = mine["mode"]
+        if mine.get("role"):
+            my_run["role"] = mine["role"]
+
     active_peers: list[dict] = []
     for peer_seat in sorted(flags):
         flag = flags[peer_seat]
@@ -1166,25 +1236,27 @@ def _build_pickup_packet(
     )
 
     errors: dict[str, str] = {}
-    unread_messages, unread_omitted, inbox_err = _packet_unread_messages(
-        root, repo_id, repo, vis, seat, brief=brief
+    unread_messages, unread_omitted, global_unread, global_omitted, inbox_err = (
+        _packet_unread_messages(root, repo_id, repo, vis, seat, brief=brief)
     )
     if inbox_err:
         errors["inbox"] = inbox_err
 
-    review_limit = 5 if brief else 10
-    eligible_reviews, reviews_omitted, review_err = _packet_eligible_reviews(
-        root,
-        repo_id,
-        repo,
-        vis,
-        state,
-        placement,
-        seat,
-        now=now,
-        all_freezes=all_freezes,
-        filter_coords=filter_coords,
-        limit=review_limit,
+    item_limit = 5 if brief else 10
+    my_items, my_items_omitted, eligible_reviews, reviews_omitted, review_err = (
+        _packet_campaign_slice(
+            root,
+            repo_id,
+            repo,
+            vis,
+            state,
+            placement,
+            seat,
+            now=now,
+            all_freezes=all_freezes,
+            filter_coords=filter_coords,
+            limit=item_limit,
+        )
     )
     if review_err:
         errors["campaign"] = review_err
@@ -1192,6 +1264,12 @@ def _build_pickup_packet(
     alloc_summary, alloc_err = _packet_alloc_summary(root, seat, now=now)
     if alloc_err:
         errors["alloc"] = alloc_err
+
+    packet_delta_digest = (
+        _delta_digest(delta_text)
+        if delta_text is not None and delta_state in {"unseen", "updated"}
+        else None
+    )
 
     core: dict[str, object] = {
         "schema_version": PACKET_SCHEMA,
@@ -1208,15 +1286,24 @@ def _build_pickup_packet(
         "commit_limit": commit_limit,
         "delta_sha256": delta_sha,
         "delta_state": delta_state,
+        "delta_digest": packet_delta_digest,
         "filter_coords": filter_coords,
+        "my_run": my_run,
         "active_peers": active_peers,
+        "role_warnings": warnings,
         "overlapping_freezes": overlapping_freezes,
         "unread_messages": unread_messages,
+        "global_unread": global_unread,
+        "my_items": my_items,
         "eligible_reviews": eligible_reviews,
         "alloc_summary": alloc_summary,
     }
     if unread_omitted:
         core["unread_omitted"] = unread_omitted
+    if global_omitted:
+        core["global_unread_omitted"] = global_omitted
+    if my_items_omitted:
+        core["my_items_omitted"] = my_items_omitted
     if reviews_omitted:
         core["eligible_reviews_omitted"] = reviews_omitted
     if errors:
@@ -1287,6 +1374,8 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
 
     task = (getattr(args, "task", None) or "").strip()
     relevance = {k: _next_relevance(v, task, filter_coords) for k, v in flags.items()}
+    every_flag = {**flags, **({seat: mine} if mine else {})}
+    warnings = role_warnings(root, every_flag)
     if packet_mode:
         packet = _build_pickup_packet(
             root=root,
@@ -1303,7 +1392,10 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
             commit_limit=commit_limit,
             delta_sha=delta_sha,
             delta_state=delta_state,
+            delta_text=delta_text,
+            mine=mine,
             flags=flags,
+            warnings=warnings,
             all_freezes=all_freezes,
             freezes=freezes,
             filter_coords=filter_coords,
@@ -1365,8 +1457,6 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
         else None
     )
 
-    every_flag = {**flags, **({seat: mine} if mine else {})}
-    warnings = role_warnings(root, every_flag)
     my_run = (mine or {}).get("run_id")
     under_you = sorted(k for k, v in flags.items() if my_run and v.get("parent_run") == my_run)
     camp_raw = _campaign_summary(root, repo_id, repo, vis, state, placement, seat, args.brief)
@@ -1544,11 +1634,30 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
         peers = payload.get("active_peers") or []
         freezes = payload.get("overlapping_freezes") or []
         unread = payload.get("unread_messages") or []
+        global_unread = payload.get("global_unread") or []
+        my_items = payload.get("my_items") or []
         reviews = payload.get("eligible_reviews") or []
+        extra_counts = ""
+        if global_unread:
+            extra_counts += f" global_unread={len(global_unread)}"
+        if my_items:
+            extra_counts += f" my_items={len(my_items)}"
         print(
             f"Counts: commits={len(commits)} peers={len(peers)} freezes={len(freezes)} "
-            f"unread={len(unread)} reviews={len(reviews)}"
+            f"unread={len(unread)} reviews={len(reviews)}{extra_counts}"
         )
+        my_run = payload.get("my_run")
+        if my_run:
+            tag = f" · {role_tag(my_run)}" if role_tag(my_run) else ""
+            opens = (
+                f" [open: {'; '.join(my_run['open_threads'])}]"
+                if my_run.get("open_threads")
+                else ""
+            )
+            print(
+                f"Your open run {my_run.get('run_id') or '-'} [{my_run.get('phase')}{tag}]: "
+                f"{my_run.get('task') or '-'}{opens}"
+            )
         if commits:
             trunc = (
                 " (truncated; pass --commit-limit N for more)"
@@ -1576,6 +1685,8 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                     f"  - {peer['seat']} [{peer.get('phase')}{tag}]"
                     f" ({peer.get('repo_head') or '-'}): {peer.get('task') or '-'}{coords}{opens}"
                 )
+        for w in payload.get("role_warnings") or []:
+            print(f"[ROLE CHECK] {w}")
         if freezes:
             print(f"Overlapping freezes ({len(freezes)}):")
             for fr in freezes:
@@ -1591,6 +1702,38 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                     f"  * {msg['id']} [{msg['channel']} · {kind_prio}] "
                     f"{msg['from']}: {msg['subject']}"
                 )
+        if global_unread:
+            more = (
+                f" (+{payload['global_unread_omitted']} more)"
+                if payload.get("global_unread_omitted")
+                else ""
+            )
+            print(f"Global unread ({len(global_unread)}){more}:")
+            for msg in global_unread:
+                kind_prio = (
+                    f"{msg['kind']}/{msg['priority']}" if msg.get("kind") else msg["priority"]
+                )
+                print(
+                    f"  * {msg['id']} [{msg['channel']} · {kind_prio}] "
+                    f"{msg['from']}: {msg['subject']}"
+                )
+        if my_items:
+            more = (
+                f" (+{payload['my_items_omitted']} more)" if payload.get("my_items_omitted") else ""
+            )
+            print(f"Your campaign items ({len(my_items)}){more}:")
+            for item in my_items:
+                tail = (
+                    f" — blocked: {item['blocked_on']}"
+                    if item.get("blocked_on")
+                    else f" — {item['next_step']}"
+                    if item.get("next_step")
+                    else ""
+                )
+                print(
+                    f"  * {item['id']} [{item['status']} · {' '.join(item['scopes'])}]: "
+                    f"{item['title']}{tail}"
+                )
         if reviews:
             more = (
                 f" (+{payload['eligible_reviews_omitted']} more)"
@@ -1602,6 +1745,9 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                 owner = f" (owner: {rev['owner']})" if rev.get("owner") else ""
                 nxt = f" — {rev['next_step']}" if rev.get("next_step") else ""
                 print(f"  * {rev['id']} [{' '.join(rev['scopes'])}]{owner}: {rev['title']}{nxt}")
+        if payload.get("delta_digest"):
+            print("--- PROJECT_DELTA digest ---")
+            print(payload["delta_digest"])
         for src, err in sorted((payload.get("errors") or {}).items()):
             print(f"[SUBTOOL WARN] {src}: {err}")
         print(f"Packet SHA-256: {payload['packet_sha256']}")

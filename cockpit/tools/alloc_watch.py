@@ -436,14 +436,25 @@ def get_status(
     *,
     refresh: bool = False,
     max_age_sec: int = DEFAULT_MAX_AGE_SEC,
+    read_only: bool = False,
 ) -> dict[str, Any]:
-    """Lock-safe status & TTL-cached receipt refresh (never overwrites intervening reservations)."""
+    """Lock-safe status & TTL-cached receipt refresh (never overwrites intervening reservations).
+
+    When ``read_only=True``, reads ``alloc_state.json`` and evaluates expired reset windows
+    strictly in memory with zero ``file_lock`` acquisition and zero writes to disk.
+    """
     path = alloc_state_path(root)
-    lock = path.with_suffix(".lock")
     now = datetime.now(UTC)
 
-    # Check under lock whenever we may mutate/refresh so concurrent reservations are never clobbered
-    if path.parent.exists() or refresh:
+    if read_only:
+        if path.is_symlink():
+            raise ValueError(f"Refusing symlink alloc state: {path.name}")
+        state = _load_state(path)
+        _apply_auto_resets(state, now)
+        if refresh:
+            _scan_recent_receipts(root, state, now)
+    elif path.parent.exists() or refresh:
+        lock = path.with_suffix(".lock")
         with file_lock(lock):
             state = _load_state(path)
             last_scan = _parse_utc(state.get("last_receipt_scan_utc"))
@@ -737,7 +748,7 @@ def preflight_check(
 ) -> dict[str, Any]:
     """Read-only pre-flight quota check (use reserve_run for atomic admission)."""
     plat = normalize_platform(platform)
-    st = get_status(root, refresh=False, max_age_sec=DEFAULT_MAX_AGE_SEC)
+    st = get_status(root, refresh=False, max_age_sec=DEFAULT_MAX_AGE_SEC, read_only=True)
     platforms = st["platforms"]
     info = platforms.get(plat) or evaluate_platform(_default_platform_entry(plat), {}, datetime.now(UTC))
     fallbacks = _rank_healthy_platforms(platforms, exclude=plat)
@@ -767,12 +778,14 @@ def preflight_check(
     }
 
 
-def pickup_alloc_summary(root: Path, *, brief: bool = False) -> dict[str, Any] | None:
+def pickup_alloc_summary(
+    root: Path, *, brief: bool = False, read_only: bool = True
+) -> dict[str, Any] | None:
     """Compact zero-bloat summary for seat_flag.py pickup."""
     path = alloc_state_path(root)
     if not path.is_file():
         return None
-    st = get_status(root, refresh=False, max_age_sec=DEFAULT_MAX_AGE_SEC)
+    st = get_status(root, refresh=False, max_age_sec=DEFAULT_MAX_AGE_SEC, read_only=read_only)
     alerts = st["alerts"]
     if brief and not alerts:
         return None
@@ -846,6 +859,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ps = sub.add_parser("status", parents=[common], help="Show per-platform allocation status")
     ps.add_argument("--refresh", action="store_true", help="Force immediate receipt rescan")
+    ps.add_argument("--read-only", action="store_true", help="Evaluate strictly in memory with zero locks or writes")
     ps.add_argument("--max-age", type=int, default=DEFAULT_MAX_AGE_SEC)
     ps.add_argument("--brief", action="store_true")
 
@@ -887,7 +901,11 @@ def main(argv: list[str] | None = None) -> int:
     root = discover_root(args.root)
     try:
         if args.cmd == "status":
-            return _emit(get_status(root, refresh=args.refresh, max_age_sec=args.max_age), args.json, brief=args.brief)
+            return _emit(
+                get_status(root, refresh=args.refresh, max_age_sec=args.max_age, read_only=args.read_only),
+                args.json,
+                brief=args.brief,
+            )
         if args.cmd == "set":
             return _emit(
                 set_anchor(

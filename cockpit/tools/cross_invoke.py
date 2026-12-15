@@ -36,9 +36,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -64,7 +66,6 @@ from hzm_paths import (
     discover_root,
     is_local_only_path,
     load_projects_index,
-    resolve_repo,
     runs_dir,
     use_utf8_output,
     utc_compact_str,
@@ -92,8 +93,18 @@ VALID_DRIVERS = (
 VALID_MODES = ("read-only", "workspace-write")
 VALID_ROLES = ("worker", "builder", "auditor", "third_man", "watchman", "advisor")
 VALID_HOSTINGS = ("cloud", "local", "manual")
-VALID_GUIDE_MODES = ("inline", "ref", "none")
+VALID_GUIDE_MODES = ("auto", "inline", "ref", "none")
 PROMPT_BUDGET_WARN_BYTES = 16384
+BUS_PROMPT_COMPACT_CHARS = 4096
+BUS_PROMPT_PREVIEW_CHARS = 1500
+DEFAULT_TIMEOUT_SEC = 300
+INCURSION_DEPTH_PROFILES: dict[str, dict[str, Any]] = {
+    "D0": {"timeout_sec": 60, "guide_mode": "none"},
+    "D1": {"timeout_sec": 120, "guide_mode": "ref"},
+    "D2": {"timeout_sec": 180, "guide_mode": "ref"},
+    "D3": {"timeout_sec": 300, "guide_mode": "auto"},
+}
+VALID_INCURSION_DEPTHS = tuple(INCURSION_DEPTH_PROFILES.keys())
 LOCAL_DISK_DRIVERS = frozenset(
     {"claude_cli", "codex_cli", "wsl_codex_cli", "agy_cli", "gemini_cli", "opencode_cli", "aider_cli"}
 )
@@ -102,6 +113,66 @@ ENFORCEABLE_READ_ONLY_DRIVERS = frozenset(
 )
 HARD_MAX_DEPTH = 4
 DEFAULT_MAX_DEPTH = 2
+
+BUILTIN_OPENAI_COMPAT_SEATS: tuple[tuple[str, str, str, str, str, str], ...] = (
+    ("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-reasoner", "deepseek",
+     "DeepSeek Direct API (read-only auditor; set DEEPSEEK_API_KEY)"),
+    ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "deepseek/deepseek-r1", "openrouter",
+     "OpenRouter multi-model gateway (read-only auditor; set OPENROUTER_API_KEY)"),
+    ("openrouter-free", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter/free", "openrouter",
+     "OpenRouter :free pool auto-router (set OPENROUTER_API_KEY)"),
+    ("grok", "https://api.x.ai/v1", "XAI_API_KEY", "grok-4", "xai",
+     "xAI Grok API (read-only auditor; set XAI_API_KEY)"),
+    ("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", "openai/gpt-oss-120b", "groq",
+     "Groq LPU free/fast inference API (set GROQ_API_KEY)"),
+    ("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "gpt-oss-120b", "cerebras",
+     "Cerebras wafer-scale free inference API (set CEREBRAS_API_KEY)"),
+    ("gemini-free", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-3.5-flash-lite", "google",
+     "Google AI Studio free tier (public-safe tasks only; set GEMINI_API_KEY)"),
+    ("nvidia-nim", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", "meta/llama-3.3-70b-instruct", "nvidia",
+     "NVIDIA NIM free developer prototyping API (set NVIDIA_API_KEY)"),
+    ("huggingface", "https://router.huggingface.co/v1", "HF_TOKEN", "Qwen/Qwen2.5-Coder-32B-Instruct", "huggingface",
+     "Hugging Face Inference Router free tier (set HF_TOKEN)"),
+    ("mistral-free", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "mistral-small-latest", "mistral",
+     "Mistral La Plateforme free Experiment tier (set MISTRAL_API_KEY)"),
+    ("cohere-free", "https://api.cohere.ai/compatibility/v1", "COHERE_API_KEY", "command-a-03-2025", "cohere",
+     "Cohere Trial OpenAI-compatible API (set COHERE_API_KEY)"),
+    ("sambanova", "https://api.sambanova.ai/v1", "SAMBANOVA_API_KEY", "Meta-Llama-3.3-70B-Instruct", "sambanova",
+     "SambaNova Cloud RDU inference API (set SAMBANOVA_API_KEY)"),
+)
+BUILTIN_OPENAI_COMPAT_BY_SEAT: dict[str, tuple[str, str, str, str, str, str]] = {
+    row[0]: row for row in BUILTIN_OPENAI_COMPAT_SEATS
+}
+
+
+def _resolve_guide_mode(guide_mode: str, driver: str) -> str:
+    if guide_mode == "auto":
+        return "ref" if driver in LOCAL_DISK_DRIVERS else "inline"
+    return guide_mode
+
+
+def _resolve_repo_cached(
+    root: Path,
+    repo_arg: str | None,
+    projects: dict[str, dict[str, Any]],
+) -> tuple[str, Path, str]:
+    """Resolve (repo_id, repo_path, visibility) using a preloaded projects index."""
+    if not repo_arg or repo_arg.strip().lower() == GLOBAL_REPO_ID:
+        return GLOBAL_REPO_ID, root.resolve(), "zone_only"
+    key = repo_arg.strip().lower()
+    candidate = (root / repo_arg).resolve()
+    if key not in projects:
+        key = next((pid for pid, row in projects.items() if Path(row["path"]) == candidate), "")
+    if key:
+        row = projects[key]
+        path = Path(row["path"])
+        return key, path, "local_only" if is_local_only_path(path, projects) else row["visibility"]
+    if not candidate.is_dir():
+        raise ValueError(f"Unknown project {repo_arg!r}. Check --root and projects.json.")
+    name = re.sub(r"[^a-z0-9._-]+", "-", candidate.name.lower()).strip("-.") or "workspace"
+    digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
+    visibility = "local_only" if is_local_only_path(candidate, projects) else "zone_only"
+    return f"{name[:48]}-{digest}", candidate, visibility
 
 
 def workspace_binding() -> Path:
@@ -120,8 +191,13 @@ def call_workspace(explicit: str | None) -> Path:
     return root
 
 
-def call_project(root: Path, explicit: str | None) -> str:
-    projects = load_projects_index(root)
+def call_project(
+    root: Path,
+    explicit: str | None,
+    *,
+    projects: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    idx = projects if projects is not None else load_projects_index(root)
     inherited = os.environ.get("HZM_PROJECT")
     if (os.environ.get("HZM_PARENT_RUN_ID") and inherited
             and (root != Path(os.environ["HZM_ROOT"]).resolve() or (explicit and explicit.lower() != inherited))):
@@ -129,12 +205,12 @@ def call_project(root: Path, explicit: str | None) -> str:
     selected = explicit or inherited
     if selected:
         key = selected.strip().lower()
-        if key not in projects:
+        if key not in idx:
             raise ValueError(f"Unregistered project {key!r}. Use a project ID from projects.json.")
         return key
     here = Path.cwd().resolve()
     for parent in (here, *here.parents):
-        matches = [key for key, row in projects.items() if Path(row["path"]) == parent]
+        matches = [key for key, row in idx.items() if Path(row["path"]) == parent]
         if len(matches) == 1:
             return matches[0]
         if matches:
@@ -280,7 +356,11 @@ def _probe_wsl_binary(binary_name: str = "codex") -> str | None:
     return None
 
 
-def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[str, Any]]:
+def auto_discover_adapters(
+    *,
+    check_versions: bool = False,
+    include_wsl: bool = True,
+) -> dict[str, dict[str, Any]]:
     """Dynamically detect available local AI CLIs and interfaces on this host without spending tokens."""
     home = Path.home()
     local_app = Path(os.environ.get("LOCALAPPDATA", "")) if os.environ.get("LOCALAPPDATA") else None
@@ -293,7 +373,7 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
     gemini_bin = _find_binary(["gemini", "gemini.exe"])
     codex_path_bin = _find_binary(["codex", "codex.exe"])
     codex_sandbox_bin, codex_helper_ok = _windows_codex_bin(home, local_app)
-    wsl_codex_bin = _probe_wsl_binary("codex")
+    wsl_codex_bin = _probe_wsl_binary("codex") if include_wsl else None
     ollama_extras = [local_app / "Programs" / "Ollama" / "ollama.exe"] if local_app else []
     ollama_bin = _find_binary(["ollama", "ollama.exe"], ollama_extras)
     opencode_extras = [home / ".opencode" / "bin" / "opencode.exe", home / ".opencode" / "bin" / "opencode", home / ".local" / "bin" / "opencode.exe"]
@@ -518,32 +598,7 @@ def auto_discover_adapters(*, check_versions: bool = False) -> dict[str, dict[st
             available=True,
             version_cmd=[aider_bin, "--version"],
         )
-    for api_seat, base_url, key_env, default_model, family, note in (
-        ("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-reasoner", "deepseek",
-         "DeepSeek Direct API (read-only auditor; set DEEPSEEK_API_KEY)"),
-        ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "deepseek/deepseek-r1", "openrouter",
-         "OpenRouter multi-model gateway (read-only auditor; set OPENROUTER_API_KEY)"),
-        ("openrouter-free", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter/free", "openrouter",
-         "OpenRouter :free pool auto-router (set OPENROUTER_API_KEY)"),
-        ("grok", "https://api.x.ai/v1", "XAI_API_KEY", "grok-4", "xai",
-         "xAI Grok API (read-only auditor; set XAI_API_KEY)"),
-        ("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", "openai/gpt-oss-120b", "groq",
-         "Groq LPU free/fast inference API (set GROQ_API_KEY)"),
-        ("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "gpt-oss-120b", "cerebras",
-         "Cerebras wafer-scale free inference API (set CEREBRAS_API_KEY)"),
-        ("gemini-free", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "gemini-3.5-flash-lite", "google",
-         "Google AI Studio free tier (public-safe tasks only; set GEMINI_API_KEY)"),
-        ("nvidia-nim", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", "meta/llama-3.3-70b-instruct", "nvidia",
-         "NVIDIA NIM free developer prototyping API (set NVIDIA_API_KEY)"),
-        ("huggingface", "https://router.huggingface.co/v1", "HF_TOKEN", "Qwen/Qwen2.5-Coder-32B-Instruct", "huggingface",
-         "Hugging Face Inference Router free tier (set HF_TOKEN)"),
-        ("mistral-free", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "mistral-small-latest", "mistral",
-         "Mistral La Plateforme free Experiment tier (set MISTRAL_API_KEY)"),
-        ("cohere-free", "https://api.cohere.ai/compatibility/v1", "COHERE_API_KEY", "command-a-03-2025", "cohere",
-         "Cohere Trial OpenAI-compatible API (set COHERE_API_KEY)"),
-        ("sambanova", "https://api.sambanova.ai/v1", "SAMBANOVA_API_KEY", "Meta-Llama-3.3-70B-Instruct", "sambanova",
-         "SambaNova Cloud RDU inference API (set SAMBANOVA_API_KEY)"),
-    ):
+    for api_seat, base_url, key_env, default_model, family, note in BUILTIN_OPENAI_COMPAT_SEATS:
         has_key = bool(_resolve_api_key(key_env))
         record(
             AdapterSpec(
@@ -643,44 +698,288 @@ def register_adapter(root: Path, spec: AdapterSpec) -> dict[str, Any]:
     }
 
 
-def resolve_adapter(root: Path, seat: str, *, driver_override: str | None = None, model_override: str | None = None) -> AdapterSpec:
+def _build_openai_compat_spec(target: str, canonical_seat: str) -> AdapterSpec:
+    _, base_url, key_env, default_model, family, note = BUILTIN_OPENAI_COMPAT_BY_SEAT[canonical_seat]
+    has_key = bool(_resolve_api_key(key_env))
+    return AdapterSpec(
+        seat=target,
+        driver="openai_compat_api",
+        base_url=base_url,
+        api_key_env=key_env,
+        model=default_model,
+        model_family=family,
+        hosting="cloud",
+        supports_write=False,
+        notes=note if has_key else f"{note} [env/vault {key_env} not set]",
+    )
+
+
+def _resolve_builtin_adapter(target: str, *, driver_override: str | None = None) -> AdapterSpec:
+    """Lazy per-seat probe: avoids spawning WSL or probing unrelated CLIs/keys."""
+    home = Path.home()
+    local_app = Path(os.environ.get("LOCALAPPDATA", "")) if os.environ.get("LOCALAPPDATA") else None
+
+    if target == "web-mira":
+        return AdapterSpec(
+            seat="web-mira",
+            driver="mailbox_bridge",
+            model_family="openai",
+            hosting="manual",
+            supports_write=False,
+            notes="Manual copy-paste packet bridge for ChatGPT Web / Desktop",
+        )
+    if target == "cloudflare-ai":
+        cf_acct = _resolve_api_key("CLOUDFLARE_ACCOUNT_ID")
+        cf_tok = _resolve_api_key("CLOUDFLARE_API_TOKEN")
+        return AdapterSpec(
+            seat="cloudflare-ai",
+            driver="openai_compat_api",
+            base_url=(
+                f"https://api.cloudflare.com/client/v4/accounts/{urllib.parse.quote(cf_acct, safe='')}/ai/v1"
+                if cf_acct
+                else "https://api.cloudflare.com/client/v4/accounts/UNSET/ai/v1"
+            ),
+            api_key_env="CLOUDFLARE_API_TOKEN",
+            model="@cf/openai/gpt-oss-20b",
+            model_family="cloudflare",
+            hosting="cloud",
+            supports_write=False,
+            notes=(
+                "Cloudflare Workers AI free tier (10k Neurons/day)"
+                if (cf_acct and cf_tok)
+                else "Cloudflare Workers AI free tier [set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN]"
+            ),
+        )
+    if target in BUILTIN_OPENAI_COMPAT_BY_SEAT:
+        return _build_openai_compat_spec(target, target)
+
+    if target == "neon-service" and os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"):
+        return AdapterSpec(
+            seat="neon-service",
+            driver="agy_service",
+            model_family="google",
+            hosting="cloud",
+            supports_write=True,
+            notes="Antigravity local ConversationService HTTP+JSON (async)",
+        )
+    if target == "mira-wsl":
+        wsl_codex_bin = _probe_wsl_binary("codex")
+        if wsl_codex_bin:
+            return AdapterSpec(
+                seat="mira-wsl",
+                driver="wsl_codex_cli",
+                binary=shutil.which("wsl"),
+                wsl_binary=wsl_codex_bin,
+                model_family="openai",
+                hosting="cloud",
+                supports_write=True,
+                notes="Codex CLI via WSL bridge (fallback if native Windows sandbox auth differs)",
+            )
+    if target.startswith("mira"):
+        if driver_override == "wsl_codex_cli":
+            wsl_codex_bin = _probe_wsl_binary("codex")
+            return AdapterSpec(
+                seat=target,
+                driver="wsl_codex_cli",
+                binary=shutil.which("wsl"),
+                wsl_binary=wsl_codex_bin,
+                model_family="openai",
+                hosting="cloud",
+                supports_write=True,
+                notes="Codex CLI via WSL bridge",
+            )
+        codex_path_bin = _find_binary(["codex", "codex.exe"])
+        if codex_path_bin:
+            return AdapterSpec(
+                seat=target,
+                driver="codex_cli",
+                binary=codex_path_bin,
+                model_family="openai",
+                hosting="cloud",
+                supports_write=True,
+                notes="Native Codex CLI on PATH",
+            )
+        codex_sandbox_bin, codex_helper_ok = _windows_codex_bin(home, local_app)
+        if codex_sandbox_bin:
+            return AdapterSpec(
+                seat=target,
+                driver="codex_cli",
+                binary=codex_sandbox_bin,
+                model_family="openai",
+                hosting="cloud",
+                supports_write=True,
+                notes="Native Windows Codex Desktop CLI"
+                + ("" if codex_helper_ok else f"; WARNING: {CODEX_HELPER} missing beside codex.exe, tool calls will fail"),
+            )
+        wsl_codex_bin = _probe_wsl_binary("codex")
+        if wsl_codex_bin:
+            return AdapterSpec(
+                seat=target,
+                driver="wsl_codex_cli",
+                binary=shutil.which("wsl"),
+                wsl_binary=wsl_codex_bin,
+                model_family="openai",
+                hosting="cloud",
+                supports_write=True,
+                notes="Codex CLI via WSL bridge",
+            )
+        return AdapterSpec(
+            seat=target,
+            driver="mailbox_bridge",
+            model_family="openai",
+            hosting="manual",
+            supports_write=False,
+            notes="Fallback to seat_bus copy-paste bridge",
+        )
+    if target.startswith("claude"):
+        claude_bin = _find_binary(
+            ["claude", "claude.exe"],
+            [home / ".local" / "bin" / "claude.exe", home / ".local" / "bin" / "claude"],
+        )
+        return AdapterSpec(
+            seat=target,
+            driver="claude_cli" if claude_bin else "mailbox_bridge",
+            binary=claude_bin,
+            model_family="anthropic",
+            hosting="cloud" if claude_bin else "manual",
+            supports_write=bool(claude_bin),
+            notes="Claude Code CLI" if claude_bin else "Fallback to seat_bus copy-paste bridge",
+        )
+    if target.startswith("neon"):
+        agy_extras = [home / ".local" / "bin" / "agy"]
+        if local_app:
+            agy_extras.insert(0, local_app / "agy" / "bin" / "agy.exe")
+        agy_bin = _find_binary(["agy", "agy.exe"], agy_extras)
+        if agy_bin:
+            agy_service_ready = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
+            return AdapterSpec(
+                seat=target,
+                driver="agy_cli",
+                binary=agy_bin,
+                model_family="google",
+                hosting="cloud",
+                supports_write=True,
+                notes="Antigravity CLI (agy -p)" + ("; agy_service also available in-session" if agy_service_ready else ""),
+            )
+        gemini_bin = _find_binary(["gemini", "gemini.exe"])
+        if gemini_bin:
+            return AdapterSpec(
+                seat=target,
+                driver="gemini_cli",
+                binary=gemini_bin,
+                model_family="google",
+                hosting="cloud",
+                supports_write=True,
+                notes="Gemini CLI",
+            )
+        return AdapterSpec(
+            seat=target,
+            driver="mailbox_bridge",
+            model_family="google",
+            hosting="manual",
+            supports_write=False,
+            notes="Fallback to seat_bus copy-paste bridge",
+        )
+    if target == "gemini":
+        gemini_bin = _find_binary(["gemini", "gemini.exe"])
+        if gemini_bin:
+            return AdapterSpec(
+                seat="gemini",
+                driver="gemini_cli",
+                binary=gemini_bin,
+                model_family="google",
+                hosting="cloud",
+                supports_write=True,
+                notes="Google Gemini CLI",
+            )
+    if target == "local-api":
+        ollama_extras = [local_app / "Programs" / "Ollama" / "ollama.exe"] if local_app else []
+        if _find_binary(["ollama", "ollama.exe"], ollama_extras):
+            return AdapterSpec(
+                seat="local-api",
+                driver="openai_compat_api",
+                base_url="http://127.0.0.1:11434/v1",
+                model="qwen2.5-coder:32b",
+                model_family="local_oss",
+                hosting="local",
+                supports_write=False,
+                notes="Local Ollama OpenAI-compatible HTTP API (safe for local_only shards & read-only audits)",
+            )
+    if target.startswith(("pip", "local")):
+        ollama_extras = [local_app / "Programs" / "Ollama" / "ollama.exe"] if local_app else []
+        ollama_bin = _find_binary(["ollama", "ollama.exe"], ollama_extras)
+        return AdapterSpec(
+            seat=target,
+            driver="ollama_cli" if ollama_bin else "mailbox_bridge",
+            binary=ollama_bin,
+            model="qwen3:8b",
+            model_family="local_oss",
+            hosting="local" if ollama_bin else "manual",
+            supports_write=False,
+            notes="100% local Ollama model (safe for local_only shards)" if ollama_bin else "Ollama not found",
+        )
+    if target.startswith("deepseek"):
+        return _build_openai_compat_spec(target, "deepseek")
+    if target.startswith("openrouter"):
+        return _build_openai_compat_spec(target, "openrouter")
+    if target.startswith(("grok", "xai")):
+        return _build_openai_compat_spec(target, "grok")
+    if target.startswith("groq"):
+        return _build_openai_compat_spec(target, "groq")
+    if target.startswith("opencode"):
+        opencode_extras = [
+            home / ".opencode" / "bin" / "opencode.exe",
+            home / ".opencode" / "bin" / "opencode",
+            home / ".local" / "bin" / "opencode.exe",
+        ]
+        opencode_bin = _find_binary(["opencode", "opencode.exe"], opencode_extras)
+        if opencode_bin:
+            return AdapterSpec(
+                seat=target,
+                driver="opencode_cli",
+                binary=opencode_bin,
+                model_family="multi_vendor",
+                hosting="cloud",
+                supports_write=True,
+                notes="OpenCode multi-provider CLI (use --model provider/model; needs --readonly-snapshot for auditor)",
+            )
+    if target.startswith("aider"):
+        aider_extras = [home / ".local" / "bin" / "aider.exe", home / ".local" / "bin" / "aider"]
+        aider_bin = _find_binary(["aider", "aider.exe"], aider_extras)
+        if aider_bin:
+            return AdapterSpec(
+                seat=target,
+                driver="aider_cli",
+                binary=aider_bin,
+                model_family="multi_vendor",
+                hosting="cloud",
+                supports_write=True,
+                notes="Aider Git-native CLI (set DEEPSEEK_API_KEY / OPENROUTER_API_KEY / XAI_API_KEY; --model <provider/model>)",
+            )
+    return AdapterSpec(
+        seat=target,
+        driver="mailbox_bridge",
+        model_family="unknown",
+        hosting="manual",
+        supports_write=False,
+        notes="Unregistered seat; using platform-agnostic mailbox_bridge",
+    )
+
+
+def resolve_adapter(
+    root: Path,
+    seat: str,
+    *,
+    driver_override: str | None = None,
+    model_override: str | None = None,
+    custom_adapters: dict[str, AdapterSpec] | None = None,
+) -> AdapterSpec:
     target = clean_seat(seat)
-    custom = load_custom_adapters(root)
+    custom = custom_adapters if custom_adapters is not None else load_custom_adapters(root)
     if target in custom:
         spec = custom[target]
     else:
-        probed = auto_discover_adapters(check_versions=False)
-        if target in probed:
-            spec = AdapterSpec.from_dict(probed[target])
-        elif target.startswith("mira"):
-            spec = AdapterSpec.from_dict({**probed["mira"], "seat": target})
-        elif target.startswith("claude"):
-            spec = AdapterSpec.from_dict({**probed["claude"], "seat": target})
-        elif target.startswith("neon"):
-            spec = AdapterSpec.from_dict({**probed["neon"], "seat": target})
-        elif target.startswith(("pip", "local")):
-            spec = AdapterSpec.from_dict({**probed["local"], "seat": target})
-        elif target.startswith("deepseek") and "deepseek" in probed:
-            spec = AdapterSpec.from_dict({**probed["deepseek"], "seat": target})
-        elif target.startswith("openrouter") and "openrouter" in probed:
-            spec = AdapterSpec.from_dict({**probed["openrouter"], "seat": target})
-        elif target.startswith(("grok", "xai")) and "grok" in probed:
-            spec = AdapterSpec.from_dict({**probed["grok"], "seat": target})
-        elif target.startswith("groq") and "groq" in probed:
-            spec = AdapterSpec.from_dict({**probed["groq"], "seat": target})
-        elif target.startswith("opencode") and "opencode" in probed:
-            spec = AdapterSpec.from_dict({**probed["opencode"], "seat": target})
-        elif target.startswith("aider") and "aider" in probed:
-            spec = AdapterSpec.from_dict({**probed["aider"], "seat": target})
-        else:
-            spec = AdapterSpec(
-                seat=target,
-                driver="mailbox_bridge",
-                model_family="unknown",
-                hosting="manual",
-                supports_write=False,
-                notes="Unregistered seat; using platform-agnostic mailbox_bridge",
-            )
+        spec = _resolve_builtin_adapter(target, driver_override=driver_override)
     if driver_override:
         if driver_override not in VALID_DRIVERS:
             raise ValueError(f"Unknown driver {driver_override!r}")
@@ -690,9 +989,14 @@ def resolve_adapter(root: Path, seat: str, *, driver_override: str | None = None
     return spec
 
 
-def _caller_model_family(root: Path, from_seat: str) -> str:
+def _caller_model_family(
+    root: Path,
+    from_seat: str,
+    *,
+    custom_adapters: dict[str, AdapterSpec] | None = None,
+) -> str:
     try:
-        return _effective_model_family(resolve_adapter(root, from_seat))
+        return _effective_model_family(resolve_adapter(root, from_seat, custom_adapters=custom_adapters))
     except (OSError, ValueError, TypeError, KeyError):
         return "unknown"
 
@@ -756,6 +1060,7 @@ def build_prompt_envelope(
     refs: list[str],
     guide: dict[str, Any] | None = None,
     guide_mode: str = "inline",
+    incursion_depth: str | None = None,
 ) -> str:
     """Compact structured header wrapping the task prompt so any interface/CLI gets exact context."""
     lines = [
@@ -763,6 +1068,8 @@ def build_prompt_envelope(
         f"from={from_seat} | to={to_seat} | role={role} | mode={mode} | repo={repo_id}",
         f"authorized_by={authorized_by} | channel={channel} | depth={depth}/{max_depth} | max_nested={max_nested}",
     ]
+    if incursion_depth:
+        lines.append(f"incursion_depth={incursion_depth}")
     if request_msg_id:
         lines.append(f"reply_to={request_msg_id}")
     if swarm_id:
@@ -1283,7 +1590,7 @@ def invoke_seat(
     model_override: str | None = None,
     cwd_override: Path | None = None,
     session_id: str | None = None,
-    timeout_sec: int = 300,
+    timeout_sec: int | None = None,
     swarm_id: str | None = None,
     parent_run_id: str | None = None,
     depth: int | None = None,
@@ -1296,7 +1603,9 @@ def invoke_seat(
     post_to_bus: bool = True,
     dry_run: bool = False,
     ignore_alloc: bool = False,
-    guide_mode: str = "inline",
+    guide_mode: str | None = None,
+    incursion_depth: str | None = None,
+    projects: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     caller = clean_seat(from_seat)
     target = clean_seat(to_seat)
@@ -1304,13 +1613,36 @@ def invoke_seat(
         raise ValueError(f"Invalid mode {mode!r}; expected one of {', '.join(VALID_MODES)}")
     if role not in VALID_ROLES:
         raise ValueError(f"Invalid role {role!r}; expected one of {', '.join(VALID_ROLES)}")
-    if guide_mode not in VALID_GUIDE_MODES:
-        raise ValueError(f"Invalid guide_mode {guide_mode!r}; expected one of {', '.join(VALID_GUIDE_MODES)}")
+
+    eff_incursion_depth: str | None = None
+    if incursion_depth is not None:
+        norm_depth = incursion_depth.strip().upper()
+        if norm_depth not in INCURSION_DEPTH_PROFILES:
+            raise ValueError(
+                f"Invalid incursion_depth {incursion_depth!r}; expected one of {', '.join(VALID_INCURSION_DEPTHS)}"
+            )
+        eff_incursion_depth = norm_depth
+    profile = INCURSION_DEPTH_PROFILES[eff_incursion_depth] if eff_incursion_depth else None
+    eff_timeout_sec = (
+        int(timeout_sec)
+        if timeout_sec is not None
+        else (int(profile["timeout_sec"]) if profile else DEFAULT_TIMEOUT_SEC)
+    )
+    if eff_timeout_sec <= 0:
+        raise ValueError(f"timeout_sec must be > 0, got {eff_timeout_sec}")
+    raw_guide_mode = (
+        guide_mode
+        if guide_mode is not None
+        else (str(profile["guide_mode"]) if profile else "auto")
+    )
+    if raw_guide_mode not in VALID_GUIDE_MODES:
+        raise ValueError(f"Invalid guide_mode {raw_guide_mode!r}; expected one of {', '.join(VALID_GUIDE_MODES)}")
     if not prompt.strip():
         raise ValueError("Invocation prompt must be non-empty")
 
-    # 1. Resolve repo visibility & privacy boundaries
-    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    # 1. Resolve repo visibility & privacy boundaries (load projects.json at most once)
+    projects_idx = projects if projects is not None else load_projects_index(root)
+    repo_id, repo_path, vis = _resolve_repo_cached(root, repo_arg, projects_idx)
     eff_cwd = cwd_override.resolve() if cwd_override else repo_path
     if not eff_cwd.is_dir():
         raise ValueError(f"Working directory does not exist: {eff_cwd}")
@@ -1330,8 +1662,16 @@ def invoke_seat(
             f"Call depth {eff_depth} exceeds max_depth={eff_max_depth} (anti-recursion circuit breaker)."
         )
 
-    # 3. Resolve adapter spec
-    spec = resolve_adapter(root, target, driver_override=driver_override, model_override=model_override)
+    # 3. Resolve adapter spec (load custom registry once, lazy per-seat probe)
+    custom_adapters = load_custom_adapters(root)
+    spec = resolve_adapter(
+        root,
+        target,
+        driver_override=driver_override,
+        model_override=model_override,
+        custom_adapters=custom_adapters,
+    )
+    eff_guide_mode = _resolve_guide_mode(raw_guide_mode, spec.driver)
 
     # 4. Human-direction authorization gate (mandatory for live non-mailbox runs)
     auth = (authorized_by or os.environ.get("HZM_AUTHORIZED_BY") or "").strip()
@@ -1342,7 +1682,7 @@ def invoke_seat(
     auth_label = auth or "(dry-run-unauthorized)"
 
     # 5. Privacy & local-only firewall
-    if vis != "local_only" and cwd_override is not None and is_local_only_path(eff_cwd, load_projects_index(root)):
+    if vis != "local_only" and cwd_override is not None and is_local_only_path(eff_cwd, projects_idx):
         raise PolicyRefusalError("A local_only working directory requires a local_only project for its receipts.")
     if vis == "local_only" and spec.hosting != "local":
         raise PolicyRefusalError(
@@ -1379,7 +1719,7 @@ def invoke_seat(
                 f"Cross-model audit disjointness requires a concrete provider model family for gateway/multi-vendor "
                 f"adapter {target!r}; pass --model <provider/model> (got {spec.model!r})."
             )
-        caller_family = _caller_model_family(root, caller)
+        caller_family = _caller_model_family(root, caller, custom_adapters=custom_adapters)
         if caller_family != "unknown" and eff_target_family not in AMBIGUOUS_FAMILIES and caller_family == eff_target_family:
             raise PolicyRefusalError(
                 f"Cross-model audit disjointness violated: caller {caller!r} and auditor {target!r} "
@@ -1391,6 +1731,7 @@ def invoke_seat(
 
     # 7. Prepare deterministic run ID, channel, and envelope
     run_id = f"run_{utc_compact_str()}_{caller}_to_{target}_{uuid.uuid4().hex[:8]}"
+    prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
     ch_name = clean_channel(channel) if channel else (
         f"swarm--{swarm_id}" if swarm_id else f"dm--{'--'.join(sorted((caller, target)))}"
@@ -1400,7 +1741,7 @@ def invoke_seat(
     coords_list = list(coords or [])
     refs_list = list(refs or [])
     guide = None
-    if guide_mode != "none" and repo_id != GLOBAL_REPO_ID and repo_id in load_projects_index(root):
+    if eff_guide_mode != "none" and repo_id != GLOBAL_REPO_ID and repo_id in projects_idx:
         guide = project_guide.load_project_guide(root, repo_id)
     guide_hashes = guide["sha256"] if guide else None
 
@@ -1431,7 +1772,7 @@ def invoke_seat(
             prompt_file=prompt_file,
             output_file=output_file,
             session_id=session_id,
-            timeout_sec=timeout_sec,
+            timeout_sec=eff_timeout_sec,
         )
 
     envelope_text = build_prompt_envelope(
@@ -1452,7 +1793,8 @@ def invoke_seat(
         coords=coords_list,
         refs=refs_list,
         guide=guide,
-        guide_mode=guide_mode,
+        guide_mode=eff_guide_mode,
+        incursion_depth=eff_incursion_depth,
     )
     prompt_bytes = len(envelope_text.encode("utf-8"))
     prompt_budget_warning: str | None = None
@@ -1481,12 +1823,15 @@ def invoke_seat(
             "depth": eff_depth,
             "max_depth": eff_max_depth,
             "max_nested": max_nested,
+            "incursion_depth": eff_incursion_depth,
+            "timeout_sec": eff_timeout_sec,
             "adapter": spec.to_dict(),
             "planned_cmd": cmd_preview,
             "planned_request": planned_request,
             "envelope_preview": envelope_text,
-            "guide_mode": guide_mode,
+            "guide_mode": eff_guide_mode,
             "prompt_bytes": prompt_bytes,
+            "prompt_sha256": prompt_sha256,
             "prompt_budget_warning": prompt_budget_warning,
             "project_guide_sha256": guide_hashes,
             "timestamp_utc": utc_now_str(),
@@ -1506,58 +1851,82 @@ def invoke_seat(
         request_msg_id: str | None = None
         if post_to_bus:
             req_kind = "audit_request" if role == "auditor" else "request"
+            bus_body = prompt
+            bus_refs = list(refs_list)
+            bus_pin_artifact: str | None = None
+            if spec.driver != "mailbox_bridge" and len(prompt) > BUS_PROMPT_COMPACT_CHARS:
+                prompt_raw_bytes = len(prompt.encode("utf-8"))
+                prompt_ref = f".hzm/runs/{run_id}/prompt.txt"
+                preview = prompt[:BUS_PROMPT_PREVIEW_CHARS].rstrip()
+                header_lines = [
+                    f"[COMPACT PROMPT SUMMARY — full prompt ({len(prompt)} chars / {prompt_raw_bytes} bytes) stored locally]",
+                    f"run_id={run_id} | driver={spec.driver} | prompt_sha256={prompt_sha256}",
+                ]
+                if vis != "public":
+                    header_lines.append(f"prompt_ref={prompt_ref}")
+                    if prompt_ref not in bus_refs:
+                        bus_refs.append(prompt_ref)
+                header_lines.extend(["--- PREVIEW (first 1500 chars) ---", preview, "... [truncated]"])
+                bus_body = "\n".join(header_lines)
+                bus_pin_artifact = prompt_sha256
             sent = seat_bus.send_message(
                 root,
                 repo_arg=repo_id,
                 from_seat=caller,
                 to_seats=[target],
                 subject=eff_subject,
-                body=prompt,
+                body=bus_body,
                 channel=ch_name,
                 kind=req_kind,
                 swarm_id=swarm_id,
                 parent_run_id=parent_run_id,
                 depth=eff_depth,
                 coords=coords_list,
-                refs=refs_list,
+                refs=bus_refs,
+                pin_artifact_sha=bus_pin_artifact,
                 allow_local_paths=(vis == "local_only"),
             )
             request_msg_id = sent["message"]["id"]
 
-        envelope_text = build_prompt_envelope(
-            from_seat=caller,
-            to_seat=target,
-            repo_id=repo_id,
-            role=role,
-            mode=mode,
-            authorized_by=auth_label,
-            prompt=prompt,
-            channel=ch_name,
-            request_msg_id=request_msg_id,
-            swarm_id=swarm_id,
-            depth=eff_depth,
-            max_depth=eff_max_depth,
-            max_nested=max_nested,
-            owned_files=owned_list,
-            coords=coords_list,
-            refs=refs_list,
-            guide=guide,
-            guide_mode=guide_mode,
-        )
-        prompt_bytes = len(envelope_text.encode("utf-8"))
-        prompt_budget_warning = (
-            f"Prompt envelope is {prompt_bytes} bytes (>{PROMPT_BUDGET_WARN_BYTES}) for disk-enabled "
-            f"driver {spec.driver!r}; consider file references or --guide-mode ref."
-            if prompt_bytes > PROMPT_BUDGET_WARN_BYTES and spec.driver in LOCAL_DISK_DRIVERS
-            else None
-        )
+        if request_msg_id is not None:
+            envelope_text = build_prompt_envelope(
+                from_seat=caller,
+                to_seat=target,
+                repo_id=repo_id,
+                role=role,
+                mode=mode,
+                authorized_by=auth_label,
+                prompt=prompt,
+                channel=ch_name,
+                request_msg_id=request_msg_id,
+                swarm_id=swarm_id,
+                depth=eff_depth,
+                max_depth=eff_max_depth,
+                max_nested=max_nested,
+                owned_files=owned_list,
+                coords=coords_list,
+                refs=refs_list,
+                guide=guide,
+                guide_mode=eff_guide_mode,
+                incursion_depth=eff_incursion_depth,
+            )
+            prompt_bytes = len(envelope_text.encode("utf-8"))
+            prompt_budget_warning = (
+                f"Prompt envelope is {prompt_bytes} bytes (>{PROMPT_BUDGET_WARN_BYTES}) for disk-enabled "
+                f"driver {spec.driver!r}; consider file references or --guide-mode ref."
+                if prompt_bytes > PROMPT_BUDGET_WARN_BYTES and spec.driver in LOCAL_DISK_DRIVERS
+                else None
+            )
 
         run_dir.mkdir(parents=True, exist_ok=True)
         prompt_file.write_text(envelope_text, encoding="utf-8", newline="\n")
         request_record = {
             "project_guide_sha256": guide_hashes,
-            "guide_mode": guide_mode,
+            "guide_mode": eff_guide_mode,
+            "incursion_depth": eff_incursion_depth,
+            "timeout_sec": eff_timeout_sec,
             "prompt_bytes": prompt_bytes,
+            "prompt_sha256": prompt_sha256,
             "prompt_budget_warning": prompt_budget_warning,
             "schema_version": RECEIPT_SCHEMA,
             "run_id": run_id,
@@ -1599,8 +1968,10 @@ def invoke_seat(
         status = "QUEUED_MANUAL"
         if request_msg_id:
             packet_text = seat_bus.export_packet(root, repo_arg=repo_id, msg_id=request_msg_id, channel=ch_name)
-            if guide:
+            if guide and eff_guide_mode == "inline":
                 packet_text += "\n\nProject reference (documentation only)\n" + guide["text"]
+            elif guide and eff_guide_mode == "ref":
+                packet_text += f"\n\nproject_guide_ref={repo_id} sha256={json.dumps(guide['sha256'], sort_keys=True)}"
         else:
             packet_text = envelope_text
         reply_text = f"Queued manual bridge packet for {target} on channel {ch_name}."
@@ -1614,7 +1985,7 @@ def invoke_seat(
             error_text = str(exc)
     elif spec.driver == "openai_compat_api":
         try:
-            reply_text, remote_session_id, driver_meta = _dispatch_openai_compat_api(envelope_text, spec, timeout_sec)
+            reply_text, remote_session_id, driver_meta = _dispatch_openai_compat_api(envelope_text, spec, eff_timeout_sec)
             if not reply_text:
                 status = "FAILED"
                 exit_code = 1
@@ -1644,6 +2015,8 @@ def invoke_seat(
                 "HZM_ROLE": role,
             }
         )
+        if eff_incursion_depth:
+            child_env["HZM_INCURSION_DEPTH"] = eff_incursion_depth
         if swarm_id:
             child_env["HZM_SWARM_ID"] = swarm_id
         if spec.driver == "wsl_codex_cli":
@@ -1651,7 +2024,7 @@ def invoke_seat(
             # cockpit path, and carry seat, project and nesting context into Linux.
             exports = ["HZM_ROOT/p", "HZM_PROJECT", "HZM_SEAT", "HZM_CALL_MODE", "HZM_CALL_DEPTH", "HZM_MAX_DEPTH",
                        "HZM_ALLOWED_NESTED", "HZM_PARENT_RUN_ID", "HZM_AUTHORIZED_BY", "HZM_SWARM_ID",
-                       "HZM_ROLE"]
+                       "HZM_ROLE", "HZM_INCURSION_DEPTH"]
             names = {item.split("/")[0] for item in exports}
             previous = [item for item in child_env.get("WSLENV", "").split(":")
                         if item and item.split("/")[0] not in names]
@@ -1669,7 +2042,7 @@ def invoke_seat(
                 env=child_env,
                 capture_output=True,
                 text=True,
-                timeout=timeout_sec,
+                timeout=eff_timeout_sec,
                 check=False,
                 encoding="utf-8",
                 errors="replace",
@@ -1711,9 +2084,9 @@ def invoke_seat(
             if salvaged:
                 driver_meta["partial_output"] = salvaged[-8000:]
                 reply_text = f"[PARTIAL OUTPUT BEFORE TIMEOUT]\n{salvaged[-8000:]}"
-                error_text = f"Timed out after {timeout_sec}s (salvaged {len(salvaged)} chars): {exc}"
+                error_text = f"Timed out after {eff_timeout_sec}s (salvaged {len(salvaged)} chars): {exc}"
             else:
-                error_text = f"Timed out after {timeout_sec}s: {exc}"
+                error_text = f"Timed out after {eff_timeout_sec}s: {exc}"
         except OSError as exc:
             status = "FAILED"
             exit_code = 1
@@ -1789,6 +2162,8 @@ def invoke_seat(
         "depth": eff_depth,
         "max_depth": eff_max_depth,
         "max_nested": max_nested,
+        "incursion_depth": eff_incursion_depth,
+        "timeout_sec": eff_timeout_sec,
         "driver": spec.driver,
         "model": spec.model,
         "model_family": spec.model_family,
@@ -1798,8 +2173,9 @@ def invoke_seat(
         "remote_session_id": remote_session_id,
         "provider_handle": remote_session_id,
         "driver_meta": driver_meta,
-        "guide_mode": guide_mode,
+        "guide_mode": eff_guide_mode,
         "prompt_bytes": prompt_bytes,
+        "prompt_sha256": prompt_sha256,
         "prompt_budget_warning": prompt_budget_warning,
         "partial_output": driver_meta.get("partial_output") or None,
         "alloc_warning": alloc_warning,
@@ -1814,8 +2190,6 @@ def invoke_seat(
 
 
 def _redact_for_channel(text: str) -> str:
-    import re
-
     cleaned = re.sub(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s]+", "<USER_HOME>", text, flags=re.IGNORECASE)
     cleaned = re.sub(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^/\s]+", "<USER_HOME>", cleaned)
     cleaned = re.sub(r"local_private", "<LOCAL_PRIVATE>", cleaned, flags=re.IGNORECASE)
@@ -1852,11 +2226,14 @@ def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:
         print(f"[REGISTERED] seat={a['seat']} driver={a['driver']} family={a['model_family']} -> {payload['path']}")
         return code
     st = payload.get("status")
+    inc = f", incursion={payload['incursion_depth']}" if payload.get("incursion_depth") else ""
     print(
         f"[{st}] {payload.get('run_id')} | {payload.get('from_seat')} -> {payload.get('to_seat')} "
         f"({payload.get('driver') or payload.get('adapter', {}).get('driver')}, mode={payload.get('mode')}, "
-        f"depth={payload.get('depth')}/{payload.get('max_depth')})"
+        f"depth={payload.get('depth')}/{payload.get('max_depth')}{inc})"
     )
+    if payload.get("prompt_budget_warning"):
+        print(f"  [PROMPT BUDGET WARN] {payload['prompt_budget_warning']}")
     if st == "DRY_RUN":
         if payload.get("planned_request"):
             print(f"  planned_request: {payload.get('planned_request')}")
@@ -1921,7 +2298,20 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--model")
     pi.add_argument("--cwd", type=Path)
     pi.add_argument("--session-id")
-    pi.add_argument("--timeout", type=int, default=300)
+    pi.add_argument(
+        "--depth",
+        dest="incursion_depth",
+        type=str.upper,
+        choices=VALID_INCURSION_DEPTHS,
+        default=None,
+        help="Dynamic incursion depth profile (D0=60s/none, D1=120s/ref, D2=180s/ref, D3=300s/auto)",
+    )
+    pi.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Timeout in seconds (defaults to 300, or calibrated by --depth)",
+    )
     pi.add_argument("--swarm", dest="swarm_id")
     pi.add_argument("--parent-run")
     pi.add_argument("--max-depth", type=int)
@@ -1935,9 +2325,9 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--ignore-alloc", action="store_true", help="Bypass per-platform allocation floor check")
     pi.add_argument(
         "--guide-mode",
-        default="inline",
+        default=None,
         choices=VALID_GUIDE_MODES,
-        help="Project guide delivery: inline (default), ref (compact SHA-256 reference), or none",
+        help="Project guide delivery: auto (default: ref for disk CLIs, inline otherwise), inline, ref, or none",
     )
     return p
 
@@ -1993,10 +2383,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             return _emit(register_adapter(root, spec), args.json)
         if args.cmd in ("invoke", "call"):
+            projects_idx = load_projects_index(root)
             project = args.repo or GLOBAL_REPO_ID
             if args.cmd == "call":
-                project = call_project(root, args.repo)
-                if args.cwd and args.cwd.resolve() != resolve_repo(root, project)[1]:
+                project = call_project(root, args.repo, projects=projects_idx)
+                if args.cwd and args.cwd.resolve() != _resolve_repo_cached(root, project, projects_idx)[1]:
                     raise ValueError("Project calls run in the selected checkout. Omit --cwd.")
                 if os.environ.get("HZM_PARENT_RUN_ID") and os.environ.get("HZM_CALL_MODE") == "read-only" and args.mode != "read-only":
                     raise PolicyRefusalError("Nested project calls inherit the parent's read-only mode.")
@@ -2035,6 +2426,8 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 ignore_alloc=args.ignore_alloc,
                 guide_mode=args.guide_mode,
+                incursion_depth=args.incursion_depth,
+                projects=projects_idx,
             )
             code = 0 if res["status"] in ("COMPLETED", "DRY_RUN", "QUEUED_MANUAL", "DISPATCHED_ASYNC") else 1
             if args.cmd == "call" and res["status"] in ("QUEUED_MANUAL", "DISPATCHED_ASYNC"):

@@ -870,3 +870,257 @@ def test_timeout_salvages_partial_stdout_into_receipt_and_bus(tmp_path: Path, mo
     assert "still thinking..." in (run_dir / "stderr.log").read_text(encoding="utf-8")
     inbox = seat_bus.list_inbox(root, repo_arg="priv-proj", seat="neon", unread_only=True)
     assert any("found bug in line 42" in m["body"] for m in inbox["messages"])
+
+
+def test_auto_guide_mode_incursion_depth_and_text_budget_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+    mirror = root / "guides"
+    subprocess.run(["git", "init", "-q", str(mirror)], check=True)
+    (root / "pub" / "README.md").write_text("SECRET_GUIDE_BODY " * 60, encoding="utf-8")
+    (root / "pub" / "USAGE.md").write_text("USAGE_GUIDE_BODY " * 30, encoding="utf-8")
+    project_guide.sync(root, "pub-proj", "README.md", "USAGE.md", mirror)
+
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(
+            seat="disk-cli",
+            driver="claude_cli",
+            binary="/bin/claude",
+            model="sonnet",
+            model_family="anthropic",
+            hosting="cloud",
+        ),
+    )
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(
+            seat="custom-cmd",
+            driver="command",
+            cmd_template=[sys.executable, "-c", "print('ok')"],
+            model_family="openai",
+            hosting="local",
+            enforceable_read_only=True,
+        ),
+    )
+
+    # Default guide_mode="auto": resolves to "ref" for LOCAL_DISK_DRIVERS, "inline" for command.
+    disk_auto = cross_invoke.invoke_seat(
+        root, from_seat="neon", to_seat="disk-cli", repo_arg="pub-proj", prompt="Check", dry_run=True
+    )
+    assert disk_auto["guide_mode"] == "ref"
+    assert "SECRET_GUIDE_BODY" not in disk_auto["envelope_preview"]
+    assert "project_guide_ref=pub-proj" in disk_auto["envelope_preview"]
+    assert disk_auto["timeout_sec"] == 300
+    assert disk_auto["incursion_depth"] is None
+
+    cmd_auto = cross_invoke.invoke_seat(
+        root, from_seat="neon", to_seat="custom-cmd", repo_arg="pub-proj", prompt="Check", dry_run=True
+    )
+    assert cmd_auto["guide_mode"] == "inline"
+    assert "SECRET_GUIDE_BODY" in cmd_auto["envelope_preview"]
+
+    # --depth D0/D1/D2/D3 profile calibration & explicit --timeout / --guide-mode overrides.
+    d0 = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="disk-cli",
+        repo_arg="pub-proj",
+        prompt="Pulse",
+        incursion_depth="D0",
+        dry_run=True,
+    )
+    assert d0["incursion_depth"] == "D0"
+    assert d0["timeout_sec"] == 60
+    assert d0["guide_mode"] == "none"
+    assert d0["project_guide_sha256"] is None
+    assert "incursion_depth=D0" in d0["envelope_preview"]
+
+    d1 = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="custom-cmd",
+        repo_arg="pub-proj",
+        prompt="Scoped slice",
+        incursion_depth="d1",
+        dry_run=True,
+    )
+    assert d1["incursion_depth"] == "D1"
+    assert d1["timeout_sec"] == 120
+    assert d1["guide_mode"] == "ref"
+
+    d2_override = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="disk-cli",
+        repo_arg="pub-proj",
+        prompt="Verify",
+        incursion_depth="D2",
+        timeout_sec=240,
+        guide_mode="inline",
+        dry_run=True,
+    )
+    assert d2_override["incursion_depth"] == "D2"
+    assert d2_override["timeout_sec"] == 240
+    assert d2_override["guide_mode"] == "inline"
+
+    d3_cmd = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="custom-cmd",
+        repo_arg="pub-proj",
+        prompt="Deep audit",
+        incursion_depth="D3",
+        dry_run=True,
+    )
+    assert d3_cmd["incursion_depth"] == "D3"
+    assert d3_cmd["timeout_sec"] == 300
+    assert d3_cmd["guide_mode"] == "inline"
+
+    # CLI text _emit surfaces prompt_budget_warning clearly.
+    rc = cross_invoke.main(
+        [
+            "--root",
+            str(root),
+            "invoke",
+            "--from",
+            "neon",
+            "--to",
+            "disk-cli",
+            "--repo",
+            "pub-proj",
+            "--depth",
+            "D1",
+            "--prompt",
+            "Z" * 17000,
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[PROMPT BUDGET WARN]" in out
+    assert "incursion=D1" in out
+
+
+def test_large_prompt_posts_compact_bus_summary_and_full_local_prompt(tmp_path: Path) -> None:
+    import hashlib
+
+    root = _make_workspace(tmp_path)
+    echo = _write_mock_cli(tmp_path, "echo_ok", "import sys; sys.stdin.read(); print('COMPACT_BUS_OK')\n")
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(
+            seat="local-worker",
+            driver="command",
+            cmd_template=["{python}", str(echo)],
+            model_family="openai",
+            hosting="local",
+            enforceable_read_only=True,
+        ),
+    )
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(seat="web-peer", driver="mailbox_bridge", hosting="manual"),
+    )
+
+    big_prompt = "HEAD_MARKER " + ("A" * 5000) + " TAIL_MARKER_ONLY_IN_PROMPT_TXT"
+    expected_sha = hashlib.sha256(big_prompt.encode("utf-8")).hexdigest()
+
+    # Private repo: compact bus message with prompt_sha256 + .hzm/runs/<run_id>/prompt.txt ref.
+    res_priv = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="local-worker",
+        repo_arg="priv-proj",
+        prompt=big_prompt,
+        authorized_by="colin",
+        incursion_depth="D1",
+        ignore_alloc=True,
+    )
+    assert res_priv["status"] == "COMPLETED"
+    assert res_priv["incursion_depth"] == "D1"
+    assert res_priv["prompt_sha256"] == expected_sha
+    prompt_txt = (Path(res_priv["receipt_path"]).parent / "prompt.txt").read_text(encoding="utf-8")
+    assert "TAIL_MARKER_ONLY_IN_PROMPT_TXT" in prompt_txt
+
+    bus_priv = seat_bus.read_message_or_thread(
+        root, repo_arg="priv-proj", msg_id=res_priv["request_msg_id"]
+    )["message"]
+    assert len(bus_priv["body"]) < 2500
+    assert "HEAD_MARKER" in bus_priv["body"]
+    assert "TAIL_MARKER_ONLY_IN_PROMPT_TXT" not in bus_priv["body"]
+    assert expected_sha in bus_priv["body"]
+    expected_ref = f".hzm/runs/{res_priv['run_id']}/prompt.txt"
+    assert expected_ref in bus_priv["refs"]
+    assert bus_priv["anchors"]["artifact_sha256"] == expected_sha
+
+    # Public repo: compact bus message omits .hzm/runs/<run_id>/prompt.txt ref.
+    res_pub = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="local-worker",
+        repo_arg="pub-proj",
+        prompt=big_prompt,
+        authorized_by="colin",
+        ignore_alloc=True,
+    )
+    bus_pub = seat_bus.read_message_or_thread(
+        root, repo_arg="pub-proj", msg_id=res_pub["request_msg_id"]
+    )["message"]
+    assert len(bus_pub["body"]) < 2500
+    assert expected_sha in bus_pub["body"]
+    assert ".hzm/runs/" not in bus_pub["body"]
+    assert not any(".hzm/runs/" in r for r in bus_pub["refs"])
+
+    # Mailbox bridge retains full prompt in bus so copy-paste packet stays complete.
+    res_web = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="web-peer",
+        repo_arg="priv-proj",
+        prompt=big_prompt,
+        authorized_by="colin",
+    )
+    bus_web = seat_bus.read_message_or_thread(
+        root, repo_arg="priv-proj", msg_id=res_web["request_msg_id"]
+    )["message"]
+    assert "TAIL_MARKER_ONLY_IN_PROMPT_TXT" in bus_web["body"]
+
+
+def test_lazy_adapter_probe_skips_wsl_and_caches_projects_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_workspace(tmp_path)
+
+    def _forbid_wsl(*args, **kwargs):
+        raise AssertionError("_probe_wsl_binary must not run for non-WSL seats")
+
+    monkeypatch.setattr(cross_invoke, "_probe_wsl_binary", _forbid_wsl)
+    monkeypatch.setattr(cross_invoke, "_find_binary", lambda names, extra=None: "/bin/mock-" + names[0])
+
+    load_calls = 0
+    real_load = cross_invoke.load_projects_index
+
+    def _counting_load(r: Path):
+        nonlocal load_calls
+        load_calls += 1
+        return real_load(r)
+
+    monkeypatch.setattr(cross_invoke, "load_projects_index", _counting_load)
+
+    dr = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="claude",
+        repo_arg="priv-proj",
+        prompt="Audit read-only",
+        role="auditor",
+        mode="read-only",
+        authorized_by="colin",
+        dry_run=True,
+    )
+    assert dr["status"] == "DRY_RUN"
+    assert dr["adapter"]["driver"] == "claude_cli"
+    assert load_calls == 1
+
