@@ -29,9 +29,11 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 import hzm_paths
 import seat_flag
@@ -97,27 +99,64 @@ def _locked_by_others(root: Path, repo: Path, files: list[str], seats: list[str]
         return [f"locks not checked: {exc}"]
 
 
-def _notify_goldwave_refresh(workspace: Path, repo: Path, files: list[str]) -> bool:
-    """Best-effort <5 ms targeted refresh ping to local Goldwave Memory Daemon (:8788)."""
+def _notify_goldwave_refresh(
+    workspace: Path,
+    repo: Path,
+    files: list[str],
+    *,
+    commit_sha: str | None = None,
+) -> dict[str, Any]:
+    """Best-effort versioned targeted refresh ping to local Goldwave Memory Daemon (:8788)."""
     if os.environ.get("HZM_DISABLE_GOLDWAVE_HOOK"):
-        return False
+        return {"ok": False, "status": "disabled"}
     try:
         base = repo.resolve().relative_to(workspace.resolve()).as_posix()
     except ValueError:
-        return False
+        return {"ok": False, "status": "outside_workspace"}
     ws_rels = [f if base == "." else f"{base}/{f}" for f in files]
-    payload = json.dumps({"files": ws_rels}).encode("utf-8")
+    body_obj: dict[str, Any] = {
+        "files": ws_rels,
+        "version_ns": time.time_ns(),
+    }
+    if commit_sha:
+        body_obj["commit_sha"] = commit_sha
+    gw_url = os.environ.get("HZM_GOLDWAVE_URL", "http://127.0.0.1:8788").rstrip("/")
+    payload = json.dumps(body_obj).encode("utf-8")
     req = urllib.request.Request(
-        "http://127.0.0.1:8788/api/refresh",
+        f"{gw_url}/api/refresh",
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=0.25):
-            return True
-    except (OSError, urllib.error.URLError):
-        return False
+        with urllib.request.urlopen(req, timeout=0.5) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            if not isinstance(data, dict):
+                return {"ok": False, "status": "malformed_response"}
+            changed = int(data.get("changed", 0) or 0)
+            deleted = int(data.get("deleted", 0) or 0)
+            applied_list = data.get("applied") if isinstance(data.get("applied"), list) else []
+            skipped_list = data.get("skipped") if isinstance(data.get("skipped"), list) else []
+            failed_list = data.get("failed") if isinstance(data.get("failed"), list) else []
+            applied_n = len(applied_list) if applied_list else (changed + deleted)
+            if failed_list:
+                status = "partial" if applied_n > 0 else "failed"
+            elif applied_n > 0:
+                status = "applied"
+            else:
+                status = "noop"
+            return {
+                "ok": applied_n > 0 and not failed_list,
+                "status": status,
+                "applied": applied_n,
+                "changed": changed,
+                "deleted": deleted,
+                "skipped": len(skipped_list),
+                "failed": len(failed_list),
+            }
+    except (OSError, ValueError, urllib.error.URLError):
+        return {"ok": False, "status": "unreachable"}
 
 
 def cmd_commit(args: argparse.Namespace, repo: Path) -> dict:
@@ -141,13 +180,19 @@ def cmd_commit(args: argparse.Namespace, repo: Path) -> dict:
         repo, "commit", "--only", "-F", "-", *(a for t in trailers for a in ("--trailer", t)), "--", *files,
         stdin=message.strip() + "\n",
     )
-    gw_refreshed = _notify_goldwave_refresh(args.workspace, repo, files)
-    return {
-        "commit": _git(repo, "rev-parse", "--short", "HEAD").strip(),
+    full_sha = _git(repo, "rev-parse", "HEAD").strip()
+    short_sha = _git(repo, "rev-parse", "--short", "HEAD").strip()
+    gw_info = _notify_goldwave_refresh(args.workspace, repo, files, commit_sha=full_sha)
+    out: dict[str, Any] = {
+        "commit": short_sha,
         "built": built, "committed": by, "audited": audited, "files": files, "left_alone": _changed(repo),
-        **({"goldwave_refreshed": True} if gw_refreshed else {}),
         "locked": locked,
     }
+    if gw_info.get("ok"):
+        out["goldwave_refreshed"] = True
+    if gw_info.get("status") not in {"disabled", "unreachable", "outside_workspace"}:
+        out["goldwave_refresh"] = gw_info
+    return out
 
 
 def _board(root: Path, repo_arg: str) -> tuple[list[dict], str | None]:

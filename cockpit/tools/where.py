@@ -71,15 +71,18 @@ SKIP_DIR_NAMES = frozenset({
     ".hzm",
 })
 
-try:
-    _TOOLS_DIR = Path(__file__).resolve().parent
-    if str(_TOOLS_DIR) not in sys.path:
-        sys.path.insert(0, str(_TOOLS_DIR))
-    import privacy_policy as _privacy_policy
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+import privacy_policy as _privacy_policy
 
-    SKIP_DIR_NAMES = frozenset(SKIP_DIR_NAMES | _privacy_policy.load_policy().forbidden_segments)
-except (ImportError, OSError):
-    SKIP_DIR_NAMES = frozenset(SKIP_DIR_NAMES)
+BASE_SKIP_DIR_NAMES = frozenset(SKIP_DIR_NAMES | _privacy_policy.BASE_FORBIDDEN_SEGMENTS)
+SKIP_DIR_NAMES = BASE_SKIP_DIR_NAMES
+
+
+def _workspace_policy(root: Path) -> tuple[frozenset[str], str]:
+    pol = _privacy_policy.load_policy(root)
+    return frozenset(BASE_SKIP_DIR_NAMES | pol.forbidden_segments), pol.policy_sha256
 
 SKIP_REL_PREFIXES = ("content/startercontent",)
 
@@ -111,9 +114,10 @@ def load_manifest(root: Path) -> list[dict[str, Any]]:
     return projects
 
 
-def _manifest_digest(manifest):
-    # Invalidate cached results immediately after a visibility change or project move.
-    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+def _manifest_digest(manifest, policy_sha256: str = ""):
+    # Invalidate cached results immediately after a visibility change, project move, or privacy policy update.
+    payload = {"manifest": manifest, "policy_sha256": policy_sha256}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def _blocked_paths(root: Path, manifest) -> frozenset[str]:
@@ -200,7 +204,12 @@ def _should_skip_rel(rel_posix_lower: str) -> bool:
     )
 
 
-def _scan_subtree(start_dir: str, base_len: int, blocked: frozenset[str]) -> list[str]:
+def _scan_subtree(
+    start_dir: str,
+    base_len: int,
+    blocked: frozenset[str],
+    skip_dirs: frozenset[str] = SKIP_DIR_NAMES,
+) -> list[str]:
     files: list[str] = []
     stack = [start_dir]
     while stack:
@@ -212,7 +221,7 @@ def _scan_subtree(start_dir: str, base_len: int, blocked: frozenset[str]) -> lis
                         continue
                     name_low = entry.name.lower()
                     if entry.is_dir(follow_symlinks=False):
-                        if name_low in SKIP_DIR_NAMES:
+                        if name_low in skip_dirs:
                             continue
                         rel_low = entry.path[base_len:].replace("\\", "/").lower()
                         if _should_skip_rel(rel_low):
@@ -230,6 +239,7 @@ def _scan_project_entry(
     proj: dict[str, Any],
     blocked: frozenset[str],
     executor: concurrent.futures.ThreadPoolExecutor,
+    skip_dirs: frozenset[str] = SKIP_DIR_NAMES,
 ) -> tuple[dict[str, Any], list[concurrent.futures.Future[list[str]]]]:
     pid = str(proj["id"])
     raw_path = str(proj["path"])
@@ -255,9 +265,9 @@ def _scan_project_entry(
                     continue
                 name_low = item.name.lower()
                 if item.is_dir(follow_symlinks=False):
-                    if name_low in SKIP_DIR_NAMES or _should_skip_rel(name_low):
+                    if name_low in skip_dirs or _should_skip_rel(name_low):
                         continue
-                    futs.append(executor.submit(_scan_subtree, item.path, base_len, blocked))
+                    futs.append(executor.submit(_scan_subtree, item.path, base_len, blocked, skip_dirs))
                 elif item.is_file(follow_symlinks=False):
                     files.append(item.name)
     except OSError:
@@ -273,8 +283,9 @@ def build_project_shard(
 ) -> dict[str, Any] | None:
     """Scan and persist ONLY a single project's shard without touching sibling projects."""
     root = root.resolve()
+    skip_dirs, pol_sha = _workspace_policy(root)
     manifest = manifest if manifest is not None else load_manifest(root)
-    digest = _manifest_digest(manifest)
+    digest = _manifest_digest(manifest, pol_sha)
     blocked = _blocked_paths(root, manifest)
     proj = next((p for p in manifest if str(p.get("id")) == project_id), None)
     if proj is None or is_local_only(proj) or _excluded(root / proj["path"], blocked):
@@ -282,18 +293,20 @@ def build_project_shard(
 
     max_workers = min(8, max(2, (os.cpu_count() or 4)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        entry, futs = _scan_project_entry(root, proj, blocked, executor)
+        entry, futs = _scan_project_entry(root, proj, blocked, executor, skip_dirs)
         for fut in futs:
             entry["files"].extend(fut.result())
     entry["files"].sort(key=str.lower)
 
     now = time.time()
-    if _manifest_digest(load_manifest(root)) != digest:
-        raise ValueError("Registry changed during indexing. Rerun the lookup.")
+    _, pol_sha_after = _workspace_policy(root)
+    if _manifest_digest(load_manifest(root), pol_sha_after) != digest:
+        raise ValueError("Registry or privacy policy changed during indexing. Rerun the lookup.")
 
     shard_payload: dict[str, Any] = {
         "version": INDEX_VERSION,
         "registry_digest": digest,
+        "policy_sha256": pol_sha,
         "built_at": now,
         "id": entry["id"],
         "visibility": entry["visibility"],
@@ -307,6 +320,7 @@ def build_project_shard(
 def build_index(root: Path) -> dict[str, Any]:
     t0 = time.perf_counter()
     root = root.resolve()
+    skip_dirs, pol_sha = _workspace_policy(root)
     manifest = load_manifest(root)
 
     # Privacy guardrail: exclude local-only projects before any filesystem touch.
@@ -322,7 +336,7 @@ def build_index(root: Path) -> dict[str, Any]:
     max_workers = min(12, max(4, (os.cpu_count() or 4)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         for proj in allowed_projects:
-            entry, futs = _scan_project_entry(root, proj, blocked, executor)
+            entry, futs = _scan_project_entry(root, proj, blocked, executor, skip_dirs)
             project_entries.append(entry)
             tasks.append((entry, futs))
         for entry, futs in tasks:
@@ -334,13 +348,14 @@ def build_index(root: Path) -> dict[str, Any]:
 
     now = time.time()
     elapsed = round(time.perf_counter() - t0, 4)
-    digest = _manifest_digest(manifest)
+    digest = _manifest_digest(manifest, pol_sha)
     total_files = sum(len(e["files"]) for e in project_entries)
 
     out_path = index_file_path(root)
     sdir = shard_dir_path(root)
-    if _manifest_digest(load_manifest(root)) != digest:
-        raise ValueError("Registry changed during indexing. Rerun the lookup.")
+    _, pol_sha_after = _workspace_policy(root)
+    if _manifest_digest(load_manifest(root), pol_sha_after) != digest:
+        raise ValueError("Registry or privacy policy changed during indexing. Rerun the lookup.")
 
     sdir.mkdir(parents=True, exist_ok=True)
     written_shards: set[str] = set()
@@ -353,6 +368,7 @@ def build_index(root: Path) -> dict[str, Any]:
             {
                 "version": INDEX_VERSION,
                 "registry_digest": digest,
+                "policy_sha256": pol_sha,
                 "built_at": now,
                 "id": entry["id"],
                 "visibility": entry["visibility"],
@@ -380,6 +396,7 @@ def build_index(root: Path) -> dict[str, Any]:
     manifest_data: dict[str, Any] = {
         "version": INDEX_VERSION,
         "registry_digest": digest,
+        "policy_sha256": pol_sha,
         "built_at": now,
         "built_at_iso": datetime.fromtimestamp(now, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "build_seconds": elapsed,
@@ -406,8 +423,9 @@ def load_or_build_project_index(
 ) -> dict[str, Any]:
     """Load or rebuild ONLY one project's shard (zero scandir on sibling projects)."""
     root = root.resolve()
+    _, pol_sha = _workspace_policy(root)
     manifest = load_manifest(root)
-    digest = _manifest_digest(manifest)
+    digest = _manifest_digest(manifest, pol_sha)
     now = time.time()
 
     if not refresh:
@@ -428,6 +446,7 @@ def load_or_build_project_index(
                     if (
                         shard.get("version") == INDEX_VERSION
                         and shard.get("registry_digest") == digest
+                        and shard.get("policy_sha256") == pol_sha
                         and shard.get("id") == project_id
                         and isinstance(shard.get("files"), list)
                         and (now - built_at) <= max_age_seconds
@@ -447,6 +466,7 @@ def load_or_build_index(
     max_age_seconds: int = CACHE_TTL_SECONDS,
 ) -> dict[str, Any]:
     root = root.resolve()
+    _, pol_sha = _workspace_policy(root)
     out_path = index_file_path(root)
     if not refresh and out_path.is_file():
         try:
@@ -454,10 +474,11 @@ def load_or_build_index(
             if (now - out_path.stat().st_mtime) <= max_age_seconds:
                 data = json.loads(out_path.read_text(encoding="utf-8"))
                 built_at = float(data.get("built_at", 0.0))
-                digest = _manifest_digest(load_manifest(root))
+                digest = _manifest_digest(load_manifest(root), pol_sha)
                 if (
                     data.get("version") == INDEX_VERSION
                     and data.get("registry_digest") == digest
+                    and data.get("policy_sha256") == pol_sha
                     and isinstance(data.get("projects"), list)
                     and (now - built_at) <= max_age_seconds
                 ):
@@ -473,6 +494,7 @@ def load_or_build_index(
                         if (
                             shard.get("version") != INDEX_VERSION
                             or shard.get("registry_digest") != digest
+                            or shard.get("policy_sha256") != pol_sha
                             or not isinstance(shard.get("files"), list)
                         ):
                             all_ok = False

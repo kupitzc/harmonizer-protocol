@@ -1047,18 +1047,12 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
 
     goldwave_fabric = c.get_or_compute("goldwave_fabric", 5.0, _probe_goldwave)
 
-    low_frontier_seats = [
-        f"{fc['platform']}:{fc['est_remaining_pct']}%"
-        for fc in frontier_cards
-        if fc["platform"] != "local_oss"
-        and isinstance(fc.get("est_remaining_pct"), (int, float))
-        and fc["est_remaining_pct"] < 25.0
-    ]
+    hint = alloc_watch.build_pro_conserve_hint(frontier_cards)
     pro_conserve = {
-        "active": bool(low_frontier_seats),
-        "threshold_pct": 25.0,
-        "low_seats": low_frontier_seats,
-        "tip": "Prefer free_swarm --recall with verify_cmd for leaf work",
+        "active": bool(hint),
+        "threshold_pct": alloc_watch.PRO_CONSERVE_THRESHOLD_PCT,
+        "low_seats": list(hint["low_seats"]) if hint else [],
+        "tip": hint["tip"] if hint else "Prefer free_swarm --recall with verify_cmd for leaf work",
     }
 
     return {
@@ -1854,7 +1848,7 @@ function renderGoldwaveFabric(gw) {
     `<span class="pchip"><span class="led led-ready"></span>COLD ${esc(t.d_cold_mb)} MB (${esc(t.d_free_gb)} GB free)</span>`,
     `<span class="pchip"><span class="led ${recLed}"></span>${esc(recTxt)}</span>`,
   ].join("");
-  const savedK = m.est_tokens_saved ? `${(m.est_tokens_saved / 1e6).toFixed(1)}M tok saved` : "0 tok saved";
+  const savedK = m.est_tokens_saved ? `~${(m.est_tokens_saved / 1e6).toFixed(1)}M corpus-size proxy` : "0 proxy";
   meta.textContent = `${gw.num_chunks || 0} chunks · ${m.queries_served || 0}q · avg ${m.avg_latency_ms || 0} ms · ${savedK}`;
 }
 

@@ -56,7 +56,7 @@ def _normalize_posix_rel(rel_str: str) -> PurePosixPath:
 
 def _is_forbidden(rel_path: Path | PurePosixPath, policy: privacy_policy.PrivacyPolicy | None = None) -> bool:
     """Return True if a repo-relative path touches any forbidden segment or secret file."""
-    pol = policy or privacy_policy.load_policy()
+    pol = policy if policy is not None else privacy_policy.load_policy()
     return pol.is_forbidden_path(rel_path)
 
 
@@ -164,6 +164,10 @@ def build_bundle(
     out_zip: Path,
     note: str = "",
     visibility: str = "public",
+    allow_private: str | None = None,
+    workspace_root: Path | None = None,
+    policy: privacy_policy.PrivacyPolicy | None = None,
+    no_overlay_ack: bool = False,
 ) -> dict[str, Any]:
     """Create a deterministic, SHA-256-verified audit bundle ZIP atomically from git objects."""
     if repo_dir.is_symlink():
@@ -172,6 +176,17 @@ def build_bundle(
         raise ValueError(f"{repo_dir} is not a git repository")
     if out_zip.is_symlink():
         raise ValueError(f"Refusing symlink output path: {out_zip}")
+
+    pol = (
+        policy
+        if policy is not None
+        else privacy_policy.load_policy(
+            workspace_root,
+            require_overlay=True,
+            allow_missing_overlay=no_overlay_ack,
+        )
+    )
+    pol.check_repo_bundle_allowed(repo_id, visibility, allow_private)
 
     head_sha = _run_git(["rev-parse", "--verify", f"{head_ref}^{{commit}}"], repo_dir).strip()
     branch = _run_git(["rev-parse", "--abbrev-ref", head_ref], repo_dir).strip()
@@ -192,7 +207,7 @@ def build_bundle(
     for rel_str in touched_files:
         pp = _normalize_posix_rel(rel_str)
         rel_posix = pp.as_posix()
-        if _is_forbidden(pp):
+        if _is_forbidden(pp, policy=pol):
             skipped_forbidden.append(rel_posix)
             continue
         blob = _read_blob_at_commit(repo_dir, head_sha, rel_posix)
@@ -212,7 +227,7 @@ def build_bundle(
     for ef in extra_files or ():
         pp = _normalize_posix_rel(ef)
         rel_posix = pp.as_posix()
-        if _is_forbidden(pp):
+        if _is_forbidden(pp, policy=pol):
             raise ValueError(f"Extra file contains forbidden path segment: {ef}")
         blob = _read_blob_at_commit(repo_dir, head_sha, rel_posix)
         if blob is None:
@@ -224,6 +239,8 @@ def build_bundle(
         "schema_version": SCHEMA_VERSION,
         "repo_id": repo_id,
         "visibility": visibility,
+        "policy_sha256": pol.policy_sha256,
+        "overlay_loaded": bool(pol.overlay_paths),
         "head_sha": head_sha,
         "branch": branch,
         "since_ref": resolved_since,
@@ -390,10 +407,17 @@ def _check_repo_policy(
     vis: str,
     allow_private: str | None,
     workspace_root: Path | None = None,
-) -> None:
-    """Enforce fail-closed project visibility & never-bundle rules via canonical privacy_policy."""
-    pol = privacy_policy.load_policy(workspace_root)
+    *,
+    no_overlay_ack: bool = False,
+) -> privacy_policy.PrivacyPolicy:
+    """Resolve and validate one workspace privacy policy and enforce repo visibility rules."""
+    pol = privacy_policy.load_policy(
+        workspace_root,
+        require_overlay=True,
+        allow_missing_overlay=no_overlay_ack,
+    )
     pol.check_repo_bundle_allowed(repo_id, vis, allow_private)
+    return pol
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -421,6 +445,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REPO_ID",
         help="Explicitly confirm packing a private (non-restricted) repo by naming its exact repo ID",
     )
+    pack.add_argument(
+        "--no-overlay-ack",
+        action="store_true",
+        help="Acknowledge running without an operator privacy_overlay.json (public-only/CI environments only)",
+    )
     pack.add_argument("--out", required=True, type=Path, help="Output ZIP file path")
 
     verify = sub.add_parser("verify", parents=[common], help="Verify an audit bundle ZIP")
@@ -442,7 +471,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "pack":
             root = discover_root(getattr(args, "root", None))
             repo_id, repo_dir, vis = resolve_repo(root, args.repo)
-            _check_repo_policy(repo_id, vis, getattr(args, "allow_private", None), workspace_root=root)
+            allow_priv = getattr(args, "allow_private", None)
+            no_ov_ack = bool(getattr(args, "no_overlay_ack", False))
+            pol = _check_repo_policy(
+                repo_id, vis, allow_priv, workspace_root=root, no_overlay_ack=no_ov_ack
+            )
             result = build_bundle(
                 repo_dir,
                 repo_id=repo_id,
@@ -452,6 +485,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_zip=args.out,
                 note=args.note,
                 visibility=vis,
+                allow_private=allow_priv,
+                workspace_root=root,
+                policy=pol,
+                no_overlay_ack=no_ov_ack,
             )
             if as_json:
                 print(json.dumps(result, indent=2, ensure_ascii=False))

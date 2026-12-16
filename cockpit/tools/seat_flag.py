@@ -857,64 +857,121 @@ def _send_command(repo_id: str, seat: str) -> str | None:
 
 
 def _alloc_routing_hint(alloc_summary: dict | None) -> dict | None:
-    """Compute compact PRO_CONSERVE routing hint when any frontier seat drops below 25%."""
+    """Compute compact PRO_CONSERVE routing hint using alloc_watch's shared threshold."""
     if not isinstance(alloc_summary, dict):
         return None
+    try:
+        import alloc_watch
+
+        return alloc_watch.build_pro_conserve_hint(alloc_summary.get("platforms"))
+    except ImportError:
+        pass
     low_seats: list[str] = []
     platforms = alloc_summary.get("platforms")
     if isinstance(platforms, dict):
         for name, info in sorted(platforms.items()):
-            if not isinstance(info, dict):
+            if name == "local_oss" or not isinstance(info, dict):
                 continue
-            rem = info.get("remaining_pct")
-            if isinstance(rem, (int, float)) and rem < 25.0:
-                low_seats.append(f"{name}:{round(rem, 1)}%")
-    elif isinstance(platforms, list):
-        for info in platforms:
-            if not isinstance(info, dict):
-                continue
-            rem = info.get("remaining_pct")
-            name = str(info.get("platform") or info.get("seat") or "")
-            if name and isinstance(rem, (int, float)) and rem < 25.0:
-                low_seats.append(f"{name}:{round(rem, 1)}%")
+            rem = info.get("est_remaining_pct")
+            if rem is None:
+                rem = info.get("remaining_pct")
+            if isinstance(rem, (int, float)) and not isinstance(rem, bool) and float(rem) < 25.0:
+                low_seats.append(f"{name}:{round(float(rem), 1)}%")
     if not low_seats:
         return None
     return {
         "mode": "PRO_CONSERVE",
+        "threshold_pct": 25.0,
         "low_seats": low_seats,
         "tip": "Prefer free_swarm --recall with verify_cmd for leaf work",
     }
 
 
-def _pickup_recall_pointers(query: str, *, vault_only: bool, top_k: int = 3) -> list[dict] | None:
-    """Optional ~15 ms local Goldwave :8788 lookup returning exact file:line pointers."""
+def _packet_typed_alloc_platforms(root: Path, now: datetime) -> dict[str, dict] | None:
+    """Read-only typed evaluation of all configured platforms for shared PRO_CONSERVE routing."""
+    try:
+        import alloc_watch
+    except ImportError:
+        return None
+    try:
+        path = alloc_watch.alloc_state_path(root)
+        if not path.is_file():
+            return None
+        state = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(state, dict):
+            return None
+        thresholds = state.get("thresholds") if isinstance(state.get("thresholds"), dict) else {}
+        raw_plats = state.get("platforms") if isinstance(state.get("platforms"), dict) else {}
+        evaluated: dict[str, dict] = {}
+        for pname, pentry in raw_plats.items():
+            if not isinstance(pentry, dict):
+                continue
+            entry = dict(pentry)
+            if not entry.get("unlimited"):
+                reset_dt = alloc_watch._parse_utc(entry.get("reset_utc"))
+                if reset_dt is not None and now >= reset_dt:
+                    entry["anchor_pct"] = 100.0
+                    entry["anchor_source"] = "auto_reset"
+                    entry["reset_utc"] = None
+                    entry["runs_since_anchor"] = 0
+                    entry["throttled"] = False
+            evaluated[str(pname)] = alloc_watch.evaluate_platform(entry, thresholds, now)
+        return evaluated
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def _pickup_recall_pointers(
+    query: str,
+    *,
+    vault_only: bool,
+    top_k: int = 3,
+) -> tuple[list[dict] | None, str | None]:
+    """Optional ~15 ms local Goldwave :8788 lookup returning validated exact file:line pointers."""
     q = query.strip()
     if not q:
-        return None
+        return None, None
     import urllib.error
     import urllib.parse
     import urllib.request
 
+    gw_url = os.environ.get("HZM_GOLDWAVE_URL", "http://127.0.0.1:8788").rstrip("/")
     qs = urllib.parse.urlencode(
         {"q": q[:220], "top": max(1, min(6, int(top_k))), "vault_only": "1" if vault_only else "0"}
     )
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:8788/api/recall?{qs}", timeout=0.35) as resp:
+        with urllib.request.urlopen(f"{gw_url}/api/recall?{qs}", timeout=0.35) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (OSError, ValueError, urllib.error.URLError):
-        return None
-    hits = []
-    for item in (data.get("results") or [])[:top_k]:
-        if vault_only and item.get("sensitivity") != "vault_ok":
+        return None, None
+    if not isinstance(data, dict):
+        return None, "malformed recall response (expected JSON object)"
+    raw_results = data.get("results")
+    if raw_results is None:
+        return None, None
+    if not isinstance(raw_results, list):
+        return None, "malformed recall response (expected results list)"
+    hits: list[dict] = []
+    for item in raw_results[:top_k]:
+        if not isinstance(item, dict):
             continue
+        if vault_only and (
+            item.get("sensitivity") != "vault_ok" or item.get("content_verified") is not True
+        ):
+            continue
+        rel_path = item.get("rel_path")
+        if not isinstance(rel_path, str) or not rel_path.strip():
+            continue
+        s_line = item.get("start_line", 1)
+        e_line = item.get("end_line", s_line)
         hits.append(
             {
-                "path": item.get("rel_path"),
-                "lines": f"{item.get('start_line', 1)}-{item.get('end_line', 1)}",
+                "path": rel_path,
+                "lines": f"{s_line}-{e_line}",
                 "score": item.get("score"),
             }
         )
-    return hits or None
+    return (hits or None), None
 
 
 def _alloc_summary(root: Path, brief: bool) -> dict | None:
@@ -1303,6 +1360,8 @@ def _build_pickup_packet(
     relevance: dict[str, list[str]],
     brief: bool,
     now: datetime,
+    with_recall: bool = False,
+    recall_task: str = "",
 ) -> dict:
     """Assemble one deterministic, coarsest-exact single-call boot packet for (seat, repo)."""
     my_run: dict[str, object] | None = None
@@ -1440,11 +1499,25 @@ def _build_pickup_packet(
         core["my_items_omitted"] = my_items_omitted
     if reviews_omitted:
         core["eligible_reviews_omitted"] = reviews_omitted
-    if errors:
-        core["errors"] = errors
-    routing_hint = _alloc_routing_hint(alloc_summary)
+    typed_plats = _packet_typed_alloc_platforms(root, now)
+    routing_hint = _alloc_routing_hint({"platforms": typed_plats} if typed_plats else None)
     if routing_hint:
         core["routing_hint"] = routing_hint
+
+    if with_recall:
+        q_parts = [recall_task] if recall_task else []
+        for m in (core.get("unread_messages") or [])[:2]:
+            if isinstance(m, dict) and m.get("subject"):
+                q_parts.append(str(m["subject"]))
+        recall_q = " ".join(q_parts).strip() or repo_id
+        ptrs, recall_err = _pickup_recall_pointers(recall_q, vault_only=(vis == "public"), top_k=3)
+        if recall_err:
+            errors["recall"] = recall_err
+        if ptrs:
+            core["recall_pointers"] = ptrs
+
+    if errors:
+        core["errors"] = errors
 
     return {
         **core,
@@ -1554,19 +1627,12 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
             relevance=relevance,
             brief=bool(args.brief),
             now=now,
+            with_recall=bool(getattr(args, "with_recall", False)) or os.environ.get("HZM_PICKUP_RECALL") == "1",
+            recall_task=task,
         )
         if _can_reuse_packet(packet, prior):
             receipt = {k: packet[k] for k in ("status", "seat", "repo_id", "packet_sha256")}
             return _emit({**receipt, "action": "packet_unchanged"}, args.json, 0)
-        if bool(getattr(args, "with_recall", False)) or os.environ.get("HZM_PICKUP_RECALL") == "1":
-            q_parts = [task] if task else []
-            for m in (packet.get("unread_messages") or [])[:2]:
-                if isinstance(m, dict) and m.get("subject"):
-                    q_parts.append(str(m["subject"]))
-            recall_q = " ".join(q_parts).strip() or repo_id
-            ptrs = _pickup_recall_pointers(recall_q, vault_only=(vis == "public"), top_k=3)
-            if ptrs:
-                packet = {**packet, "recall_pointers": ptrs}
         return _emit(packet, args.json, 0)
     others = flags
     if filter_coords:
@@ -1970,6 +2036,15 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                 owner = f" (owner: {rev['owner']})" if rev.get("owner") else ""
                 nxt = f" — {rev['next_step']}" if rev.get("next_step") else ""
                 print(f"  * {rev['id']} [{' '.join(rev['scopes'])}]{owner}: {rev['title']}{nxt}")
+        if payload.get("routing_hint"):
+            rh = payload["routing_hint"]
+            low = ", ".join(rh.get("low_seats") or [])
+            print(f"[ROUTING] {rh.get('mode', 'PRO_CONSERVE')} ({low}): {rh.get('tip', '')}")
+        if payload.get("recall_pointers"):
+            print(f"Recall pointers ({len(payload['recall_pointers'])}):")
+            for ptr in payload["recall_pointers"]:
+                sc = f" (score={ptr['score']})" if ptr.get("score") is not None else ""
+                print(f"  * {ptr['path']}:{ptr['lines']}{sc}")
         if payload.get("delta_digest"):
             print("--- PROJECT_DELTA digest ---")
             print(payload["delta_digest"])

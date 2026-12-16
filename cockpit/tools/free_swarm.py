@@ -1431,10 +1431,11 @@ def _fetch_goldwave_recall(
     *,
     top_k: int = 4,
     vault_only: bool = True,
-    base_url: str = "http://127.0.0.1:8788",
+    base_url: str | None = None,
     timeout_sec: float = 3.0,
 ) -> tuple[str, dict[str, Any]]:
-    """Query the local Goldwave Memory Daemon (:8788) for compact, privacy-gated context."""
+    """Query the local Goldwave Memory Daemon for compact, privacy-gated context."""
+    resolved_url = (base_url or os.environ.get("HZM_GOLDWAVE_URL") or "http://127.0.0.1:8788").rstrip("/")
     qs = urllib.parse.urlencode(
         {
             "q": query.strip(),
@@ -1442,28 +1443,48 @@ def _fetch_goldwave_recall(
             "vault_only": "1" if vault_only else "0",
         }
     )
-    url = f"{base_url.rstrip('/')}/api/recall?{qs}"
+    url = f"{resolved_url}/api/recall?{qs}"
     try:
         with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         raise RuntimeError(
-            f"Goldwave Memory Daemon unreachable at {base_url} ({exc}). "
-            "Start it with `hzm-up` or `python -B C:/mira/tools/gw_recall.py --start`."
+            f"Goldwave Memory Daemon unreachable at {resolved_url} ({exc}). "
+            "Start it with `hzm-up` or `python -B tools/gw_recall.py --start` "
+            "(override URL via HZM_GOLDWAVE_URL)."
         ) from exc
 
-    results = data.get("results") or []
+    if not isinstance(data, dict):
+        raise TypeError("Goldwave Memory Daemon returned a non-object recall payload.")
+    results = data.get("results")
+    if results is None:
+        results = []
+    if not isinstance(results, list):
+        raise TypeError("Goldwave Memory Daemon returned a malformed results list.")
+
     parts: list[str] = []
     for item in results:
-        if vault_only and item.get("sensitivity") != "vault_ok":
+        if not isinstance(item, dict):
             continue
+        if vault_only:
+            # Fail closed for external/cloud prompts: require explicit approved public inventory + content hash!
+            sha = item.get("content_sha256")
+            if (
+                item.get("sensitivity") != "vault_ok"
+                or item.get("content_verified") is not True
+                or item.get("approval_source") != "approved_public_inventory"
+                or not isinstance(sha, str)
+                or len(sha) != 64
+            ):
+                continue
         rel = str(item.get("rel_path") or "unknown")
         s_ln = item.get("start_line", 1)
         e_ln = item.get("end_line", s_ln)
         snip = str(item.get("snippet") or "").strip()
         if snip:
             parts.append(f"### RECALLED {rel}:{s_ln}-{e_ln}\n{snip}")
-    return ("\n\n".join(parts), data.get("stats") or {})
+    stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+    return ("\n\n".join(parts), stats)
 
 
 def cmd_run(args: argparse.Namespace) -> int:

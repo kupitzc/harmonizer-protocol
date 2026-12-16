@@ -26,6 +26,12 @@ class TestHandoffBundle(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.workspace = Path(self._tmp.name)
         self.repo_path = self.workspace / "demo"
+        self._prev_overlay_env = os.environ.pop("HZM_PRIVACY_OVERLAY", None)
+        (self.workspace / ".hzm").mkdir(parents=True, exist_ok=True)
+        (self.workspace / ".hzm" / "privacy_overlay.json").write_text(
+            json.dumps({"hard_banned_segments": [], "never_bundle_repos": []}),
+            encoding="utf-8",
+        )
         self.git_env = os.environ.copy()
         self.git_env["GIT_AUTHOR_NAME"] = "Test User"
         self.git_env["GIT_COMMITTER_NAME"] = "Test User"
@@ -33,6 +39,10 @@ class TestHandoffBundle(unittest.TestCase):
         self.git_env["GIT_COMMITTER_EMAIL"] = "test@example.com"
 
     def tearDown(self) -> None:
+        if self._prev_overlay_env is not None:
+            os.environ["HZM_PRIVACY_OVERLAY"] = self._prev_overlay_env
+        else:
+            os.environ.pop("HZM_PRIVACY_OVERLAY", None)
         self._tmp.cleanup()
 
     def _git(self, *args: str) -> str:
@@ -435,6 +445,106 @@ class TestHandoffBundle(unittest.TestCase):
         self.assertEqual(rc2, 0)
         with zipfile.ZipFile(zip_old, "r") as zf:
             self.assertEqual(zf.read("files/feature.py").decode("utf-8"), "VALUE = 42\n")
+
+    def test_c1_c2_k13_k14_overlay_required_quoting_deleted_cafe_and_library_gate(self) -> None:
+        """C1/C2/K13/K14: overlay ban applies from workspace root alone, quoting ON, add+delete café.md."""
+        base_sha = self._init_repo()
+        self._git("config", "core.quotepath", "true")
+
+        # Configure workspace-only overlay banning 'secret_overlay_dir' (NO HZM_PRIVACY_OVERLAY env!)
+        ov_path = self.workspace / ".hzm" / "privacy_overlay.json"
+        ov_path.write_text(
+            json.dumps({"hard_banned_segments": ["secret_overlay_dir"]}),
+            encoding="utf-8",
+        )
+
+        # Add then delete café.md under BOTH .hzm AND overlay-only banned directory within one pack range
+        (self.repo_path / ".hzm").mkdir(parents=True, exist_ok=True)
+        (self.repo_path / "secret_overlay_dir").mkdir(parents=True, exist_ok=True)
+        (self.repo_path / ".hzm" / "café.md").write_text("MARKER_HZM_CAFE_991\n", encoding="utf-8")
+        (self.repo_path / "secret_overlay_dir" / "café.md").write_text("MARKER_OVERLAY_CAFE_992\n", encoding="utf-8")
+        self._git("add", ".hzm/café.md", "secret_overlay_dir/café.md")
+        self._git("commit", "-q", "-m", "add both unicode secrets")
+
+        self._git("rm", "-q", ".hzm/café.md", "secret_overlay_dir/café.md")
+        self._git("commit", "-q", "-m", "delete both unicode secrets")
+
+        zip_path = self.workspace / "c2_both_gone.zip"
+        rc, out, err = self._run_cli(
+            [
+                "pack",
+                "--root",
+                str(self.workspace),
+                "--repo",
+                "demo",
+                "--since",
+                base_sha,
+                "--out",
+                str(zip_path),
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0, err)
+        res = json.loads(out)
+        self.assertEqual(res["skipped_forbidden_count"], 2)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            mbox = zf.read("PATCH.mbox").decode("utf-8")
+            self.assertNotIn("MARKER_HZM_CAFE_991", mbox)
+            self.assertNotIn("MARKER_OVERLAY_CAFE_992", mbox)
+            self.assertFalse(any("café" in n or "secret_overlay_dir" in n for n in zf.namelist()))
+
+        # C1: removing overlay MUST fail closed unless --no-overlay-ack is explicitly passed
+        ov_path.unlink()
+        zip_fail = self.workspace / "no_ov.zip"
+        rc_fail, _, err_fail = self._run_cli(
+            ["pack", "--root", str(self.workspace), "--repo", "demo", "--since", base_sha, "--out", str(zip_fail)]
+        )
+        self.assertEqual(rc_fail, 2)
+        self.assertIn("overlay", err_fail.lower())
+        self.assertFalse(zip_fail.exists())
+
+        rc_ack, _, _ = self._run_cli(
+            [
+                "pack",
+                "--root",
+                str(self.workspace),
+                "--repo",
+                "demo",
+                "--since",
+                base_sha,
+                "--no-overlay-ack",
+                "--out",
+                str(zip_fail),
+            ]
+        )
+        self.assertEqual(rc_ack, 0)
+
+        # K14: commercial / zone_only / unknown visibility AND direct library calls fail closed!
+        for vis in ("commercial", "zone_only", "unknown"):
+            self._write_projects(visibility=vis, repo_id="demo")
+            rc_v, _, _ = self._run_cli(
+                [
+                    "pack",
+                    "--root",
+                    str(self.workspace),
+                    "--repo",
+                    "demo",
+                    "--no-overlay-ack",
+                    "--out",
+                    str(self.workspace / f"vis_{vis}.zip"),
+                ]
+            )
+            self.assertEqual(rc_v, 2)
+
+        with self.assertRaises(ValueError):
+            handoff_bundle.build_bundle(
+                self.repo_path,
+                repo_id="demo",
+                since_ref=base_sha,
+                out_zip=self.workspace / "lib_priv.zip",
+                visibility="private",
+                no_overlay_ack=True,
+            )
 
 
 if __name__ == "__main__":

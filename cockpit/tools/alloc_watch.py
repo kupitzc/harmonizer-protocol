@@ -85,8 +85,48 @@ PLATFORM_ALIASES = {
 
 DEFAULT_PLATFORMS = ("anthropic", "openai", "google", "gemini_app", "local_oss")
 DEFAULT_WARN_PCT = 20.0
+PRO_CONSERVE_THRESHOLD_PCT = 25.0
 DEFAULT_CRITICAL_PCT = 8.0
 DEFAULT_HARD_FLOOR_PCT = 5.0
+
+
+def build_pro_conserve_hint(
+    platforms: dict[str, Any] | list[dict[str, Any]] | None,
+    *,
+    threshold_pct: float = PRO_CONSERVE_THRESHOLD_PCT,
+) -> dict[str, Any] | None:
+    """Compute a shared PRO_CONSERVE hint from typed platform allocation metrics."""
+    if not platforms:
+        return None
+    low_seats: list[str] = []
+    if isinstance(platforms, dict):
+        items = sorted(platforms.items())
+    elif isinstance(platforms, list):
+        items = [
+            (str(info.get("platform") or info.get("seat") or ""), info)
+            for info in platforms
+            if isinstance(info, dict)
+        ]
+    else:
+        return None
+    for name, info in items:
+        if not name or name == "local_oss" or not isinstance(info, dict):
+            continue
+        if info.get("unlimited") or str(info.get("status") or "").upper() in {"UNLIMITED", "LOCAL"}:
+            continue
+        rem = info.get("est_remaining_pct")
+        if rem is None:
+            rem = info.get("remaining_pct")
+        if isinstance(rem, (int, float)) and not isinstance(rem, bool) and float(rem) < threshold_pct:
+            low_seats.append(f"{name}:{round(float(rem), 1)}%")
+    if not low_seats:
+        return None
+    return {
+        "mode": "PRO_CONSERVE",
+        "threshold_pct": threshold_pct,
+        "low_seats": low_seats,
+        "tip": "Prefer free_swarm --recall with verify_cmd for leaf work",
+    }
 DEFAULT_PCT_PER_RUN = 1.5
 DEFAULT_MAX_AGE_SEC = 300
 MAX_SETTLED_HISTORY = 500
