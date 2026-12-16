@@ -1426,6 +1426,46 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fetch_goldwave_recall(
+    query: str,
+    *,
+    top_k: int = 4,
+    vault_only: bool = True,
+    base_url: str = "http://127.0.0.1:8788",
+    timeout_sec: float = 3.0,
+) -> tuple[str, dict[str, Any]]:
+    """Query the local Goldwave Memory Daemon (:8788) for compact, privacy-gated context."""
+    qs = urllib.parse.urlencode(
+        {
+            "q": query.strip(),
+            "top": max(1, min(12, int(top_k))),
+            "vault_only": "1" if vault_only else "0",
+        }
+    )
+    url = f"{base_url.rstrip('/')}/api/recall?{qs}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Goldwave Memory Daemon unreachable at {base_url} ({exc}). "
+            "Start it with `hzm-up` or `python -B C:/mira/tools/gw_recall.py --start`."
+        ) from exc
+
+    results = data.get("results") or []
+    parts: list[str] = []
+    for item in results:
+        if vault_only and item.get("sensitivity") != "vault_ok":
+            continue
+        rel = str(item.get("rel_path") or "unknown")
+        s_ln = item.get("start_line", 1)
+        e_ln = item.get("end_line", s_ln)
+        snip = str(item.get("snippet") or "").strip()
+        if snip:
+            parts.append(f"### RECALLED {rel}:{s_ln}-{e_ln}\n{snip}")
+    return ("\n\n".join(parts), data.get("stats") or {})
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     root = hzm_paths.discover_root(args.root)
     vault = resolve_vault_dir(root, args.vault)
@@ -1437,8 +1477,23 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not prompt.strip():
         raise ValueError("Provide --prompt or --prompt-file.")
 
+    ctx_blocks: list[str] = []
+    recall_stats: dict[str, Any] | None = None
+    recall_q = str(getattr(args, "recall", "") or "").strip()
+    if recall_q:
+        # Fail-closed privacy boundary: public_safe / cloud tasks ONLY ever pull vault_ok chunks!
+        recall_text, recall_stats = _fetch_goldwave_recall(
+            recall_q,
+            top_k=int(getattr(args, "recall_top", 4) or 4),
+            vault_only=(args.privacy != "local_only"),
+        )
+        if recall_text:
+            ctx_blocks.append(recall_text)
+
     ctx = _load_input_context(args.input_file or [], Path.cwd())
-    full_prompt = f"{ctx}\n\n{prompt}" if ctx else prompt
+    if ctx:
+        ctx_blocks.append(ctx)
+    full_prompt = ("\n\n".join(ctx_blocks) + "\n\n" + prompt) if ctx_blocks else prompt
 
     order = None if args.vendor == "auto" else [args.vendor]
     pool = resolve_armed_pool(
@@ -1465,6 +1520,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "role": args.role,
             "pool": [{"vendor": rv.spec.vendor_id, "model": rv.select_model(args.role, args.model)} for rv in pool],
             "prompt_chars": len(full_prompt),
+            "recall_stats": recall_stats,
             "output_file": str(out_path) if out_path else None,
         }
         print(json.dumps(preview, indent=2) if args.json else f"[DRY RUN] pool={[p['vendor'] for p in preview['pool']]}")
@@ -1857,6 +1913,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--prompt-file", default="")
     p_run.add_argument("--system", default="")
     p_run.add_argument("--input-file", action="append", default=[], help="Attach read-only file context (repeatable).")
+    p_run.add_argument("--recall", default="", help="Pre-fetch compact context from local Goldwave Memory Daemon (:8788) before calling model.")
+    p_run.add_argument("--recall-top", type=int, default=4, help="Max recalled chunks for --recall (1-12, default 4).")
     p_run.add_argument("--output-file", default="", help="Write output directly to file.")
     p_run.add_argument("--extract-code", action="store_true", help="Strip markdown code fences from output.")
     p_run.add_argument("--vendor", default="auto", help="Vendor ID or 'auto' (failover pool).")

@@ -445,3 +445,76 @@ def test_allow_lan_refuses_public_hosts_and_accepts_private_lan(
         lambda host, port, type=0: [(2, 1, 6, "", ("10.0.0.42", 0))],
     )
     assert free_swarm._validate_node_url("http://lan-gpu.local:8000/v1", allow_lan=True) == "http://lan-gpu.local:8000/v1"
+
+
+def test_recall_flag_enforces_vault_only_for_public_safe(tmp_path: Path, monkeypatch, capsys) -> None:
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "projects.json").write_text('{"projects": []}', encoding="utf-8")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / free_swarm.VAULT_FILENAME).write_text(
+        json.dumps({"vendors": {"groq": {"api_key": "gsk_test_dummy_key_1234567890"}}}),
+        encoding="utf-8",
+    )
+
+    seen_calls: list[dict] = []
+
+    def fake_recall(query: str, *, top_k: int = 4, vault_only: bool = True, **kwargs):
+        seen_calls.append({"query": query, "top_k": top_k, "vault_only": vault_only})
+        return ("### RECALLED demo.py:1-5\nVALUE = 42", {"total_ms": 12.0})
+
+    monkeypatch.setattr(free_swarm, "_fetch_goldwave_recall", fake_recall)
+    monkeypatch.setattr(free_swarm, "_ollama_installed_models", lambda *a, **kw: ["qwen2.5-coder:14b"])
+
+    # 1. public_safe MUST request vault_only=True
+    rc1 = free_swarm.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "run",
+            "--privacy",
+            "public_safe",
+            "--vendor",
+            "groq",
+            "--recall",
+            "demo value",
+            "--recall-top",
+            "3",
+            "--prompt",
+            "What is VALUE?",
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc1 == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert seen_calls[-1] == {"query": "demo value", "top_k": 3, "vault_only": True}
+    assert out1["recall_stats"]["total_ms"] == 12.0
+
+    # 2. local_only allows vault_only=False (full local workspace recall on Ollama)
+    rc2 = free_swarm.main(
+        [
+            "--root",
+            str(root),
+            "--vault",
+            str(vault),
+            "run",
+            "--privacy",
+            "local_only",
+            "--vendor",
+            "ollama",
+            "--recall",
+            "private notes",
+            "--prompt",
+            "Summarize",
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc2 == 0
+    _ = capsys.readouterr()
+    assert seen_calls[-1] == {"query": "private notes", "top_k": 4, "vault_only": False}
+
