@@ -1023,6 +1023,105 @@ def test_pickup_packet_sha256_determinism_and_sensitivity(tmp_path, monkeypatch)
     assert repo.is_dir()
 
 
+def test_packet_recovers_original_line_only_for_matching_tasks(tmp_path, capsys):
+    _workspace(tmp_path)
+    who = ["--repo", "sample", "--seat", "writer"]
+    line = "One faulty gauge could fool all three charts. Check with a second instrument."
+    _, start = _run(tmp_path, ["start", *who, "--task", "Inspect charts"])
+    code, closed = _run(tmp_path, [
+        "stop", *who, "--run-id", start["flag"]["run_id"], "--knows", "checked",
+        "--next", line, "--next-breadth", "R12", "--next-depth", "Extra working detail",
+    ])
+    assert code == 0
+    pick = ["pickup", "--repo", "sample", "--seat", "reader", "--packet"]
+    for opts in ([], ["--task", "Fix homepage"], ["--coord", "R13"]):
+        assert "related_handoffs" not in _run(tmp_path, [*pick, *opts])[1]
+    for opts in (["--task", "Calibrate gauge"], ["--coord", "R12"]):
+        _, packet = _run(tmp_path, [*pick, *opts])
+        assert not packet["active_peers"]
+        note, = packet["related_handoffs"]
+        assert note["step"] == line and note["seat"] == "writer"
+        assert note["repo_head"] == closed["flag"]["repo_head"] and note["matches"]
+        assert "Extra working detail" not in json.dumps(packet)
+        assert sf.main(["--root", str(tmp_path), *pick, *opts]) == 0
+        assert line in capsys.readouterr().out
+    _run(tmp_path, ["plant", *who, "--knows", "resolved", "--next", ""])
+    _, changed = _run(tmp_path, [*pick, *opts, "--if-changed", packet["packet_sha256"]])
+    assert changed["action"] == "pickup_packet" and "related_handoffs" not in changed
+
+
+def test_packet_saved_step_and_quiet_repeat(tmp_path, monkeypatch, capsys):
+    _clear_role_env(monkeypatch)
+    _workspace(tmp_path)
+    who = ["--repo", "sample", "--seat", "mira"]
+    pick = ["pickup", *who, "--packet"]
+    _, started = _run(tmp_path, ["start", *who, "--task", "Check proof"])
+    run = started["flag"]["run_id"]
+    code, _ = _run(tmp_path, [
+        "stop", *who, "--run-id", run, "--knows", "checked", "--last-action", "read",
+        "--next", "Check lemma", "--next-depth", "Second pass",
+    ])
+    assert code == 0
+    _, pkt = _run(tmp_path, pick)
+    assert pkt["my_run"] is None and pkt["saved_next"] == {"step": "Check lemma", "more": True}
+    repeat = [*pick, "--if-changed", pkt["packet_sha256"]]
+    _, receipt = _run(tmp_path, repeat)
+    assert receipt["action"] == "packet_unchanged"
+    assert receipt["packet_sha256"] == pkt["packet_sha256"]
+    assert "unread_messages" not in receipt
+    assert sf.main(["--root", str(tmp_path), *pick]) == 0
+    assert "Saved next step: Check lemma" in capsys.readouterr().out
+    assert _run(tmp_path, [*pick, "--if-changed", "bad"])[0] == 1
+    assert _run(tmp_path, ["pickup", *who, "--if-changed", pkt["packet_sha256"]])[0] == 1
+    _run(tmp_path, ["plant", *who, "--knows", "read", "--next", ""])
+    _, changed = _run(tmp_path, repeat)
+    assert changed["action"] == "pickup_packet" and "saved_next" not in changed
+    for key in ("errors", "my_items_omitted", "eligible_reviews_omitted", "unread_omitted"):
+        assert not sf._can_reuse_packet({**pkt, key: 1}, pkt["packet_sha256"])
+
+
+def test_packet_routes_older_exceptions_before_cap(tmp_path, monkeypatch, capsys):
+    import seat_bus
+
+    _clear_role_env(monkeypatch)
+    _workspace(tmp_path, visibility="public")
+    pick = ["pickup", "--repo", "sample", "--seat", "mira", "--packet", "--brief"]
+
+    def send(repo, **kw):
+        return seat_bus.send_message(
+            tmp_path, repo_arg=repo, from_seat="neon", to_seats=["mira"],
+            subject="Note", body="Body must stay private", **kw,
+        )
+
+    for scope in ("sample", "_global"):
+        old = send(scope, kind="escalation", priority="high", requires_human_clearance=True)
+        for i in range(5):
+            send(scope, requires_human_clearance=(i == 4))
+    _, pkt = _run(tmp_path, pick)
+    for prefix, key in (("", "unread_messages"), ("global_", "global_unread")):
+        assert len(pkt[key]) == 5 and pkt[key][-1]["requires_human_clearance"]
+        assert pkt[prefix + "unread_omitted"] == 1
+        tags = pkt[prefix + "unread_overflow"]["tags"]
+        assert set(tags) == {"high", "human_clearance", "escalation"}
+        assert all(t["count"] == 1 for t in tags.values())
+    assert "Body must stay private" not in json.dumps(pkt)
+    assert sf.main(["--root", str(tmp_path), *pick]) == 0
+    text = capsys.readouterr().out
+    assert text.count("[HUMAN CLEARANCE]") == 2 and old["message"]["id"] in text
+    repeat = [*pick, "--if-changed", pkt["packet_sha256"]]
+    assert _run(tmp_path, repeat)[1]["action"] == "packet_unchanged"
+    # Counterfactual fixture. Same timestamps, count, and newest five headers.
+    path = Path(old["path"])
+    path.write_text(json.dumps({**old["message"], "priority": "urgent"}), encoding="utf-8")
+    _, changed = _run(tmp_path, repeat)
+    assert changed["action"] == "pickup_packet" and changed["global_unread"] == pkt["global_unread"]
+    assert changed["global_unread_overflow"]["tags"]["urgent"]["latest_id"] == old["message"]["id"]
+    seat_bus.ack_all_channels(tmp_path, repo_arg="_global", seat="mira")
+    _, acked = _run(tmp_path, [*pick, "--if-changed", changed["packet_sha256"]])
+    assert acked["global_unread"] == [] and "global_unread_overflow" not in acked
+    assert acked["unread_messages"] == pkt["unread_messages"]
+
+
 def test_pickup_packet_zero_alloc_mutation_and_platform_resolution(tmp_path, monkeypatch):
     from datetime import UTC, datetime, timedelta
 

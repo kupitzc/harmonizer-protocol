@@ -445,6 +445,8 @@ def _brief_message(msg: dict[str, Any]) -> dict[str, Any]:
         item["refs"] = list(msg["refs"])
     if msg.get("repo_id"):
         item["repo_id"] = msg["repo_id"]
+    if msg.get("requires_human_clearance"):
+        item["requires_human_clearance"] = True
     return item
 
 
@@ -561,8 +563,28 @@ def _compact_unread_items(messages: list[dict[str, Any]]) -> list[dict[str, Any]
         }
         if m.get("anchors"):
             item["anchors"] = m["anchors"]
+        if m.get("requires_human_clearance"):
+            item["requires_human_clearance"] = True
         items.append(item)
     return items
+
+
+def _overflow(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize older unread headers before clipping. Tags may overlap."""
+    tags: dict[str, dict[str, Any]] = {}
+    for msg in messages:  # sorted oldest first
+        for tag, match in (
+            ("human_clearance", msg.get("requires_human_clearance")),
+            ("urgent", msg["priority"] == "urgent"),
+            ("high", msg["priority"] == "high"),
+            ("escalation", msg["kind"] == "escalation"),
+        ):
+            if match:
+                group = tags.setdefault(tag, {"count": 0})
+                group["count"] += 1
+                group["latest_id"] = msg["id"]
+    encoded = json.dumps(messages, sort_keys=True, separators=(",", ":")).encode()
+    return {"sha256": hashlib.sha256(encoded).hexdigest(), "tags": tags}
 
 
 def pickup_unread_summary(
@@ -587,13 +609,14 @@ def pickup_unread_summary(
     if not has_repo_channels and not has_global_channels:
         return None
 
+    cap = 5 if brief else 10
     if has_repo_channels:
         res = list_inbox(
             root,
             repo_arg=repo_id,
             seat=seat,
             unread_only=True,
-            limit=5 if brief else 10,
+            limit=0 if include_global else cap,
             include_self=False,
             include_global=False,
             brief=True,
@@ -601,7 +624,7 @@ def pickup_unread_summary(
     else:
         res = {"unread_total": 0, "superseded_count": 0, "messages": []}
 
-    items = _compact_unread_items(res["messages"])
+    items = _compact_unread_items(res["messages"][-cap:])
     out: dict[str, Any] = {
         "unread_total": res["unread_total"],
         "superseded_count": res["superseded_count"],
@@ -614,18 +637,22 @@ def pickup_unread_summary(
             command=f"python -B tools/seat_bus.py inbox --seat {seat} --repo {repo_id} --unread",
         )
     if include_global:
+        if len(res["messages"]) > cap:
+            out["overflow"] = _overflow(res["messages"][:-cap])
         if has_global_channels:
             g_res = list_inbox(
                 root,
                 repo_arg=GLOBAL_REPO_ID,
                 seat=seat,
                 unread_only=True,
-                limit=5,
+                limit=0,
                 include_self=False,
                 include_global=False,
                 brief=True,
             )
-            g_items = _compact_unread_items(g_res["messages"])
+            g_items = _compact_unread_items(g_res["messages"][-5:])
+            if len(g_res["messages"]) > 5:
+                out["global_overflow"] = _overflow(g_res["messages"][:-5])
             out["global_unread_total"] = g_res["unread_total"]
             out["global_omitted"] = max(0, g_res["unread_total"] - len(g_items))
             out["global_items"] = g_items

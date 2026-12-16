@@ -834,16 +834,13 @@ def _inbox_summary(
 ) -> dict | None:
     try:
         import seat_bus
-    except ImportError:
-        return None
+    except ImportError as exc:
+        return {"error": str(exc)} if include_global else None
     try:
         if include_global:
-            try:
-                return seat_bus.pickup_unread_summary(
-                    root, repo_id, repo, vis, seat, brief=brief, include_global=True
-                )
-            except TypeError:
-                return seat_bus.pickup_unread_summary(root, repo_id, repo, vis, seat, brief=brief)
+            return seat_bus.pickup_unread_summary(
+                root, repo_id, repo, vis, seat, brief=brief, include_global=True
+            )
         return seat_bus.pickup_unread_summary(root, repo_id, repo, vis, seat, brief=brief)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return {"error": str(exc)}
@@ -1056,6 +1053,8 @@ def _project_unread_item(item: dict) -> dict[str, object]:
     }
     if item.get("anchors"):
         entry["anchors"] = item["anchors"]
+    if item.get("requires_human_clearance"):
+        entry["requires_human_clearance"] = True
     return entry
 
 
@@ -1067,18 +1066,17 @@ def _packet_unread_messages(
     seat: str,
     *,
     brief: bool,
-) -> tuple[list[dict], int, list[dict], int, str | None]:
+) -> tuple[dict, str | None]:
     """Return compact repo + _global unread seat_bus headers for this seat without message bodies."""
-    summary = _inbox_summary(root, repo_id, repo, vis, seat, brief, include_global=True)
-    if not summary:
-        return [], 0, [], 0, None
-    if summary.get("error"):
-        return [], 0, [], 0, str(summary["error"])
-    items = [_project_unread_item(item) for item in (summary.get("items") or [])]
-    omitted = int(summary.get("omitted") or 0)
-    global_items = [_project_unread_item(item) for item in (summary.get("global_items") or [])[:5]]
-    global_omitted = int(summary.get("global_omitted") or 0)
-    return items, omitted, global_items, global_omitted, None
+    summary = _inbox_summary(root, repo_id, repo, vis, seat, brief, include_global=True) or {}
+    fields = {}
+    for prefix, key in (("", "unread_messages"), ("global_", "global_unread")):
+        fields[key] = [_project_unread_item(m) for m in summary.get(prefix + "items", [])]
+        if omitted := summary.get(prefix + "omitted"):
+            fields[prefix + "unread_omitted"] = omitted
+            if overflow := summary.get(prefix + "overflow"):
+                fields[prefix + "unread_overflow"] = overflow
+    return fields, summary.get("error")
 
 
 def _fallback_scope_conflict(a_raw: str, b_raw: str) -> bool:
@@ -1302,9 +1300,7 @@ def _build_pickup_packet(
     )
 
     errors: dict[str, str] = {}
-    unread_messages, unread_omitted, global_unread, global_omitted, inbox_err = (
-        _packet_unread_messages(root, repo_id, repo, vis, seat, brief=brief)
-    )
+    inbox, inbox_err = _packet_unread_messages(root, repo_id, repo, vis, seat, brief=brief)
     if inbox_err:
         errors["inbox"] = inbox_err
 
@@ -1358,16 +1354,27 @@ def _build_pickup_packet(
         "active_peers": active_peers,
         "role_warnings": warnings,
         "overlapping_freezes": overlapping_freezes,
-        "unread_messages": unread_messages,
-        "global_unread": global_unread,
+        **inbox,
         "my_items": my_items,
         "eligible_reviews": eligible_reviews,
         "alloc_summary": alloc_summary,
     }
-    if unread_omitted:
-        core["unread_omitted"] = unread_omitted
-    if global_omitted:
-        core["global_unread_omitted"] = global_omitted
+    if mine and mine.get("next"):
+        core["saved_next"] = _layer_next(mine, "step")
+    # Keep the originating seat's actual line, even after that seat stopped.
+    # A task or coordinate match is a retrieval cue, never a new assignment.
+    related = [
+        {
+            "seat": peer,
+            "step": flags[peer]["next"]["step"],
+            "repo_head": flags[peer].get("repo_head"),
+            "updated_utc": flags[peer].get("updated_utc"),
+            "matches": matches,
+        }
+        for peer, matches in sorted(relevance.items()) if matches
+    ]
+    if related:
+        core["related_handoffs"] = related
     if my_items_omitted:
         core["my_items_omitted"] = my_items_omitted
     if reviews_omitted:
@@ -1382,6 +1389,18 @@ def _build_pickup_packet(
     }
 
 
+def _can_reuse_packet(packet: dict, prior: str | None) -> bool:
+    """Compare only after a fresh read. Never silence errors or uncovered overflow."""
+    if prior != packet["packet_sha256"] or packet.get("errors"):
+        return False
+    if packet.get("my_items_omitted") or packet.get("eligible_reviews_omitted"):
+        return False
+    return all(
+        not packet.get(p + "unread_omitted") or packet.get(p + "unread_overflow")
+        for p in ("", "global_")
+    )
+
+
 def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
     seat = _seat(args.seat)
     repo_id, repo, vis = resolve_repo(root, args.repo)
@@ -1394,6 +1413,9 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
     mine = flags.pop(seat, None)
     previous = (mine or {}).get("repo_head")
     packet_mode = bool(getattr(args, "packet", False))
+    prior = getattr(args, "if_changed", None)
+    if prior is not None and (not packet_mode or not re.fullmatch(r"[0-9a-f]{64}", prior)):
+        raise ValueError("--if-changed needs --packet and its previous lowercase SHA-256")
     commit_limit = getattr(args, "commit_limit", None)
     if commit_limit is None:
         commit_limit = 5 if (args.brief or packet_mode) else 20
@@ -1469,6 +1491,9 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
             brief=bool(args.brief),
             now=now,
         )
+        if _can_reuse_packet(packet, prior):
+            receipt = {k: packet[k] for k in ("status", "seat", "repo_id", "packet_sha256")}
+            return _emit({**receipt, "action": "packet_unchanged"}, args.json, 0)
         return _emit(packet, args.json, 0)
     others = flags
     if filter_coords:
@@ -1720,6 +1745,10 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
         for aw in payload.get("alloc_warnings") or []:
             print(f"[ALLOC WARN] {aw}")
         return code
+    if action == "packet_unchanged":
+        print(f"Boot packet unchanged for {payload['seat']} @ {payload['repo_id']} "
+              f"({payload['packet_sha256']})")
+        return code
     if action == "pickup_packet":
         head = payload.get("repo_head") or "-"
         branch = payload.get("branch") or "-"
@@ -1754,6 +1783,13 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
             f"Counts: commits={len(commits)} peers={len(peers)} freezes={len(freezes)} "
             f"unread={len(unread)} reviews={len(reviews)}{extra_counts}"
         )
+        if saved := payload.get("saved_next"):
+            more = " (full pickup for details)" if saved.get("more") else ""
+            print(f"Saved next step: {saved['step']}{more}")
+        for note in payload.get("related_handoffs", []):
+            ref = note.get("repo_head") or note["updated_utc"] or "unknown revision"
+            print(f"Related handoff from {note['seat']} @ {ref} "
+                  f"[{', '.join(note['matches'])}]: {note['step']}")
         my_run = payload.get("my_run")
         if my_run:
             tag = f" · {role_tag(my_run)}" if role_tag(my_run) else ""
@@ -1799,6 +1835,11 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
             print(f"Overlapping freezes ({len(freezes)}):")
             for fr in freezes:
                 print(f"  * {fr['seat']}: {', '.join(fr['scopes'])} (until {fr['expires_utc']})")
+        for prefix, label in (("", "Project"), ("global_", "Global")):
+            tags = payload.get(prefix + "unread_overflow", {}).get("tags", {})
+            for tag, info in tags.items():
+                print(f"  * {label} outside window: {tag} x{info['count']} "
+                      f"(latest {info['latest_id']})")
         if unread:
             more = f" (+{payload['unread_omitted']} more)" if payload.get("unread_omitted") else ""
             print(f"Unread messages ({len(unread)}){more}:")
@@ -1808,6 +1849,7 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                 )
                 print(
                     f"  * {msg['id']} [{msg['channel']} · {kind_prio}] "
+                    f"{'[HUMAN CLEARANCE] ' if msg.get('requires_human_clearance') else ''}"
                     f"{msg['from']}: {msg['subject']}"
                 )
         if global_unread:
@@ -1823,6 +1865,7 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                 )
                 print(
                     f"  * {msg['id']} [{msg['channel']} · {kind_prio}] "
+                    f"{'[HUMAN CLEARANCE] ' if msg.get('requires_human_clearance') else ''}"
                     f"{msg['from']}: {msg['subject']}"
                 )
         if my_items:
@@ -2045,7 +2088,7 @@ def build_parser() -> argparse.ArgumentParser:
         pp.add_argument("--coords", nargs="*", help="Affected Matrix coordinates")
         pp.add_argument("--open", nargs="*", help="Remaining work. Pass without values to clear.")
         pp.add_argument("--untouched", nargs="*", help="Out-of-scope paths")
-        pp.add_argument("--next", help='Forward node: the one next step. Pass "" to clear.')
+        pp.add_argument("--next", help='One fact and the next step it changes. Pass "" to clear.')
         pp.add_argument("--next-depth", nargs="*", help="Ordered drill-down for that step: open, run, done-when")
         pp.add_argument("--next-breadth", nargs="*", help="What the step touches: coords, paths, seats, repos")
         pp.add_argument(
@@ -2113,6 +2156,11 @@ def build_parser() -> argparse.ArgumentParser:
             "active/blocked peers, active freezes, compact unread messages, eligible cross-family "
             "reviews, read-only alloc status, and deterministic packet_sha256"
         ),
+    )
+    pk.add_argument(
+        "--if-changed",
+        metavar="SHA256",
+        help="With --packet, return a short receipt if the previously retained packet still matches",
     )
     pk.add_argument(
         "--full-delta",

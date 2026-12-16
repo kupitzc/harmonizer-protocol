@@ -20,7 +20,19 @@ python -B tools/demo.py
 
 This makes a temporary project and discards it on exit. A writer and reviewer encounter two references to the same source. The writer leaves an unresolved question for the owner. The reviewer completes a separate check without clearing that question. The demo also checks private flag placement, a stale session and a failing command. No accounts or network are needed.
 
-## Inbound seat scale-up (dense vocabulary & single-call boot)
+## What should survive the handoff?
+
+Three charts agree. Could a single broken gauge fool all three?
+
+If every chart uses that gauge, a fourth chart built from the same readings adds no independent check. Now the gauge fails. What should the next reader recheck? Leave a sentence they can use even if something changes.
+
+> The original gauge fed charts 1, 2 and 3. Cross off any chart that switches sources. Recalculate the rest.
+
+Put that line in `--next` when you stop. Put the source path or coordinate in `--next-breadth` and any longer procedure in `--next-depth`. A later `hzm boot --repo manual --seat reader --task "Calibrate gauge"` can recover the writer's own line, even after the writer stops. A matching `--coord` works too. Boot shows who left it and what matched. Use full pickup for the supporting detail.
+
+Try changing one fact. Chart 3 has been rebuilt entirely from an independent, accurate instrument. Which charts need correcting now? Just 1 and 2. If all three switch, the answer becomes zero. The useful part of the handoff is the rule that still gives the right answer when the old number is wrong.
+
+## Start a session
 
 Every fresh thread or model seat starts cold. Align once on the operational vocabulary in [Harmonizer Lexicon](https://github.com/kupitzc/harmonizer-lexicon) (`python -B tools/lexicon.py brief --terse`) so `seat`, `delta`, `kappa`, `flag`, `freeze`, `audit`, `receipt`, `claim_closure`, and `forward_node` carry identical meaning across every model family.
 
@@ -32,7 +44,11 @@ hzm boot --repo manual --seat writer
 python -B tools/seat_flag.py pickup --repo manual --seat writer --packet
 ```
 
-One packet returns repo `HEAD`/branch, commits since your last flag, `PROJECT_DELTA` state/digest, your open run, active/blocked peers (with declared incursion depth `D0`–`D4`), overlapping freezes, unread repo + global bus headers, your campaign items, eligible cross-family reviews, read-only alloc summary, and a deterministic `packet_sha256`. Clear handled inbox headers in one call via `hzm bus ack --seat writer --repo manual --all`.
+One packet returns repo `HEAD`/branch, commits since your last flag, `PROJECT_DELTA` state/digest, your saved next step and open run, active/blocked peers (with declared incursion depth `D0`–`D4`), overlapping freezes, unread repo + global bus headers, your campaign items, eligible cross-family reviews, read-only alloc summary, and a deterministic `packet_sha256`.
+
+Boot keeps the latest ten project headers (five with `--brief`) and five global headers. For older unread messages it reports a digest, counts and the latest ID for each of human clearance, urgent, high and escalation. Tags can overlap. Read the full queue with `hzm bus inbox --seat writer --repo manual --unread --limit 0` and repeat with `--repo _global` for global messages. A saved step is a handoff, never approval. Use `ack --all` only when you have handled the entire relevant queue.
+
+On a repeat in the same context, pass `--if-changed SHA256` to `hzm boot` with the digest of the full packet you still have. Boot rereads state, including expiring freezes. An identical packet can return `packet_unchanged` without repeating the contents. Errors and truncated campaign lists force full output. This checks the packet only. It never acknowledges mail or certifies that every file is unchanged. Omit the option on a cold start.
 
 ## Select the workspace
 
@@ -83,7 +99,7 @@ python -B tools/seat_flag.py stop --repo manual --seat writer --run-id RUN_ID --
 If blocked, release any reservation you acquired and use this ending instead.
 
 ```sh
-python -B tools/seat_flag.py stop --repo manual --seat writer --run-id RUN_ID --knows "Date unresolved" --blocked --open "Owner to confirm the release date"
+python -B tools/seat_flag.py stop --repo manual --seat writer --run-id RUN_ID --knows "Date unresolved" --blocked --open "Owner to confirm the release date" --next "Both pages copy the same brief. Check the release date against the owner's calendar." --next-breadth manual/brief.md
 ```
 
 Brief pickup shows active and blocked peers. Full pickup includes completed flags and the project delta. In private or commercial repositories, flags live under `.hzm/seats/`. Public and unclassified targets use `audit_lane/seat_flags/` in the private workspace. Never put secrets or sensitive personal data in these records. Keep unrelated private projects outside the workspace. Nothing here grants publication authority or performs a push.
