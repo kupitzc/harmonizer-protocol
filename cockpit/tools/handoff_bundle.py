@@ -2,18 +2,20 @@
 """Self-contained, SHA-256-verified audit bundle packer and verifier (handoff_bundle.py).
 
 Eliminates manual ZIP / git format-patch friction when handing off unpushed local commits
-to cloud or non-filesystem AI seats. Fails closed on local-only/unclassified boundaries,
-forbidden paths, symlinks, zip-slip paths, and tampered members.
+to cloud or non-filesystem AI seats. Fails closed on never-bundle / local-only / unclassified
+/ unapproved-private projects, per-commit forbidden paths (including add-then-delete and
+non-ASCII paths), symlinks, zip-slip paths, and tampered archives.
 
 Commands:
   python -B tools/handoff_bundle.py pack --repo harmonizer-protocol --since origin/main --out audit.zip
-  python -B tools/handoff_bundle.py verify audit.zip --json
+  python -B tools/handoff_bundle.py verify audit.zip --expected-sha256 <hex> --json
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import subprocess
@@ -43,14 +45,44 @@ FORBIDDEN_SEGMENTS = frozenset(
         "audit_lane",
         ".env",
         "__pycache__",
+        "dir-c",
+        "colinize",
+        "positive-skepticism",
+        "knowledge-map",
+        "pearce_v_kupitz_25-10dc-0204",
     }
 )
 ALLOWED_ENV_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
 FORBIDDEN_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
 FORBIDDEN_VISIBILITIES = frozenset({"local-only", "local_only", "unclassified"})
+NEVER_BUNDLE_REPOS = frozenset(
+    {
+        "colinize",
+        "positive-skepticism",
+        "knowledge-map",
+        "local-private",
+        "local_private",
+        "custody-case",
+        "midas-pro",
+        "midas-commercial",
+        "functionalism",
+        "mira-bouncer",
+    }
+)
 
 
-def _is_forbidden(rel_path: Path) -> bool:
+def _normalize_posix_rel(rel_str: str) -> PurePosixPath:
+    """Parse and validate a repo-relative POSIX path without touching the filesystem."""
+    if "\x00" in rel_str:
+        raise ValueError(f"NUL byte in path: {rel_str!r}")
+    norm = rel_str.replace("\\", "/")
+    pp = PurePosixPath(norm)
+    if pp.is_absolute() or ".." in pp.parts or norm.startswith("/"):
+        raise ValueError(f"Path must stay inside repository: {rel_str!r}")
+    return pp
+
+
+def _is_forbidden(rel_path: Path | PurePosixPath) -> bool:
     """Return True if a repo-relative path touches any forbidden segment or secret file."""
     if rel_path.is_absolute() or ".." in rel_path.parts:
         return True
@@ -63,40 +95,24 @@ def _is_forbidden(rel_path: Path) -> bool:
     return rel_path.suffix.lower() in FORBIDDEN_SUFFIXES
 
 
-def _reject_symlink_path(base: Path, rel_path: Path) -> Path:
-    """Verify neither base nor any component of rel_path is a symlink or escapes base."""
-    if base.is_symlink():
-        raise ValueError(f"Refusing symlink repository root: {base}")
-    if rel_path.is_absolute() or ".." in rel_path.parts:
-        raise ValueError(f"Path must stay inside repository: {rel_path}")
-    cur = base
-    for part in rel_path.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise ValueError(f"Symlink not allowed in audit bundle: {rel_path.as_posix()}")
-    resolved_base = base.resolve()
-    resolved_target = cur.resolve()
-    if not resolved_target.is_relative_to(resolved_base):
-        raise ValueError(f"Path escapes repository boundary: {rel_path.as_posix()}")
-    return resolved_target
-
-
-def _run_git(args: Sequence[str], cwd: Path) -> str:
-    """Run git safely and return decoded stdout."""
+def _run_git_bytes(args: Sequence[str], cwd: Path) -> bytes:
+    """Run git safely and return raw stdout bytes (preserves exact binary & NUL-delimited UTF-8)."""
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd),
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip()
+        err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
         raise ValueError(f"git {' '.join(args)} failed: {err}")
     return proc.stdout
+
+
+def _run_git(args: Sequence[str], cwd: Path) -> str:
+    """Run git safely and return decoded UTF-8 stdout."""
+    return _run_git_bytes(args, cwd).decode("utf-8", errors="replace")
 
 
 def _resolve_since_ref(repo_dir: Path, head_ref: str, since_ref: str | None) -> tuple[str | None, bool]:
@@ -111,6 +127,58 @@ def _resolve_since_ref(repo_dir: Path, head_ref: str, since_ref: str | None) -> 
         except ValueError:
             continue
     return None, True
+
+
+def _collect_commit_range_paths(repo_dir: Path, head_sha: str, resolved_since: str | None, root_mode: bool) -> list[str]:
+    """
+    Enumerate EVERY path touched in EVERY commit across the range (including files added and
+    later deleted in intermediate commits, and unquoted non-ASCII paths via `-z`!).
+    """
+    cmd = ["log", "--no-renames", "--name-only", "-z", "--format="]
+    cmd.append(head_sha if root_mode else f"{resolved_since}..{head_sha}")
+    raw = _run_git_bytes(cmd, repo_dir)
+    seen: set[str] = set()
+    paths: list[str] = []
+    for token in raw.split(b"\x00"):
+        # git log --format= emits empty lines between commits; strip leading/trailing newlines only
+        cleaned = token.strip(b"\r\n")
+        if not cleaned:
+            continue
+        rel = cleaned.decode("utf-8")
+        if rel not in seen:
+            seen.add(rel)
+            paths.append(rel)
+    return paths
+
+
+def _read_blob_at_commit(repo_dir: Path, head_sha: str, rel_posix: str) -> bytes | None:
+    """
+    Read exact committed file bytes at `head_sha` (NEVER from the live working tree!).
+    Returns None if the path does not exist in `head_sha` (e.g., deleted in the commit range).
+    Refuses symlinks (git mode 120000) and skips gitlinks/submodules (mode 160000).
+    """
+    tree_raw = _run_git_bytes(
+        ["--literal-pathspecs", "ls-tree", "-z", head_sha, "--", rel_posix],
+        repo_dir,
+    )
+    entries = [e for e in tree_raw.split(b"\x00") if e]
+    if not entries:
+        return None
+    # Format: "<mode> <type> <object>\t<path>"
+    for entry in entries:
+        meta_b, _, path_b = entry.partition(b"\t")
+        if path_b.decode("utf-8") != rel_posix:
+            continue
+        meta_parts = meta_b.decode("ascii", errors="replace").split()
+        if len(meta_parts) < 3:
+            continue
+        mode, obj_type = meta_parts[0], meta_parts[1]
+        if mode == "120000":
+            raise ValueError(f"Symlink not allowed in audit bundle: {rel_posix}")
+        if mode == "160000" or obj_type != "blob":
+            return None
+        return _run_git_bytes(["cat-file", "blob", f"{head_sha}:{rel_posix}"], repo_dir)
+    return None
 
 
 def _write_zip_member(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
@@ -130,8 +198,9 @@ def build_bundle(
     extra_files: Sequence[str] | None = None,
     out_zip: Path,
     note: str = "",
+    visibility: str = "public",
 ) -> dict[str, Any]:
-    """Create a deterministic, SHA-256-verified audit bundle ZIP atomically."""
+    """Create a deterministic, SHA-256-verified audit bundle ZIP atomically from git objects."""
     if repo_dir.is_symlink():
         raise ValueError(f"Refusing symlink repository directory: {repo_dir}")
     if not (repo_dir / ".git").exists():
@@ -145,61 +214,57 @@ def build_bundle(
 
     if root_mode:
         log_out = _run_git(["log", "--oneline", head_sha], repo_dir)
-        changed_out = _run_git(["diff", "--name-only", EMPTY_TREE_SHA, head_sha], repo_dir)
     else:
-        rev_range = f"{resolved_since}..{head_sha}"
-        log_out = _run_git(["log", "--oneline", rev_range], repo_dir)
-        changed_out = _run_git(["diff", "--name-only", rev_range], repo_dir)
+        log_out = _run_git(["log", "--oneline", f"{resolved_since}..{head_sha}"], repo_dir)
 
     commits = [line.strip() for line in log_out.splitlines() if line.strip()]
-    changed_files = [line.strip() for line in changed_out.splitlines() if line.strip()]
+    touched_files = _collect_commit_range_paths(repo_dir, head_sha, resolved_since, root_mode)
 
-    # Collect file snapshots deduplicated by normalized POSIX relative path.
+    # Collect committed file snapshots directly from `head_sha` (NEVER from the working tree!).
     snapshots: dict[str, bytes] = {}
     skipped_forbidden: list[str] = []
 
-    for rel_str in changed_files:
-        rel_path = Path(rel_str)
-        if _is_forbidden(rel_path):
-            skipped_forbidden.append(rel_path.as_posix())
+    for rel_str in touched_files:
+        pp = _normalize_posix_rel(rel_str)
+        rel_posix = pp.as_posix()
+        if _is_forbidden(pp):
+            skipped_forbidden.append(rel_posix)
             continue
-        raw_path = repo_dir / rel_path
-        if raw_path.is_symlink():
-            raise ValueError(f"Symlink not allowed in audit bundle: {rel_path.as_posix()}")
-        if not raw_path.exists():
-            # File deleted in commit range; recorded in PATCH.mbox / DIFFSTAT.txt.
-            continue
-        target = _reject_symlink_path(repo_dir, rel_path)
-        if target.is_file():
-            snapshots[rel_path.as_posix()] = target.read_bytes()
+        blob = _read_blob_at_commit(repo_dir, head_sha, rel_posix)
+        if blob is not None:
+            snapshots[rel_posix] = blob
 
-    pathspec = ["--", ".", *(f":(exclude){rel}" for rel in sorted(set(skipped_forbidden)))] if skipped_forbidden else []
+    uniq_skipped = sorted(set(skipped_forbidden))
+    pathspec = ["--", ".", *(f":(literal,exclude){rel}" for rel in uniq_skipped)] if uniq_skipped else []
     if root_mode:
-        patch_text = _run_git(["format-patch", "--root", "--stdout", head_sha, *pathspec], repo_dir)
-        diffstat_text = _run_git(["diff", "--stat", EMPTY_TREE_SHA, head_sha, *pathspec], repo_dir)
+        patch_text = _run_git(["-c", "core.quotepath=false", "format-patch", "--root", "--stdout", head_sha, *pathspec], repo_dir)
+        diffstat_text = _run_git(["-c", "core.quotepath=false", "diff", "--stat", EMPTY_TREE_SHA, head_sha, *pathspec], repo_dir)
     else:
-        patch_text = _run_git(["format-patch", "--stdout", f"{resolved_since}..{head_sha}", *pathspec], repo_dir)
-        diffstat_text = _run_git(["diff", "--stat", f"{resolved_since}..{head_sha}", *pathspec], repo_dir)
+        rev_range = f"{resolved_since}..{head_sha}"
+        patch_text = _run_git(["-c", "core.quotepath=false", "format-patch", "--stdout", rev_range, *pathspec], repo_dir)
+        diffstat_text = _run_git(["-c", "core.quotepath=false", "diff", "--stat", rev_range, *pathspec], repo_dir)
 
     for ef in extra_files or ():
-        rel_path = Path(ef)
-        if _is_forbidden(rel_path):
+        pp = _normalize_posix_rel(ef)
+        rel_posix = pp.as_posix()
+        if _is_forbidden(pp):
             raise ValueError(f"Extra file contains forbidden path segment: {ef}")
-        target = _reject_symlink_path(repo_dir, rel_path)
-        if not target.is_file():
-            raise ValueError(f"Extra file not found: {ef}")
-        snapshots[rel_path.as_posix()] = target.read_bytes()
+        blob = _read_blob_at_commit(repo_dir, head_sha, rel_posix)
+        if blob is None:
+            raise ValueError(f"Extra file not found at commit {head_sha[:10]}: {ef}")
+        snapshots[rel_posix] = blob
 
     sorted_rel_files = sorted(snapshots)
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "repo_id": repo_id,
+        "visibility": visibility,
         "head_sha": head_sha,
         "branch": branch,
         "since_ref": resolved_since,
         "commits": commits,
         "files": sorted_rel_files,
-        "skipped_forbidden": sorted(set(skipped_forbidden)),
+        "skipped_forbidden": uniq_skipped,
         "note": note,
         "utc": utc_now_str(),
     }
@@ -244,17 +309,18 @@ def build_bundle(
         "bundle_path": str(out_zip),
         "bundle_sha256": bundle_sha,
         "repo_id": repo_id,
+        "visibility": visibility,
         "head_sha": head_sha,
         "since_ref": resolved_since,
         "commit_count": len(commits),
         "file_count": len(sorted_rel_files),
-        "skipped_forbidden_count": len(set(skipped_forbidden)),
+        "skipped_forbidden_count": len(uniq_skipped),
         "member_count": len(members),
     }
 
 
-def verify_bundle(zip_path: Path) -> dict[str, Any]:
-    """Verify SHA-256 sums, member inventory, and manifest integrity of a bundle ZIP."""
+def verify_bundle(zip_path: Path, expected_sha256: str | None = None) -> dict[str, Any]:
+    """Verify whole-bundle SHA-256 (if supplied), internal SHA256SUMS, and manifest integrity."""
     if zip_path.is_symlink():
         raise ValueError(f"Refusing symlink bundle path: {zip_path}")
     if not zip_path.is_file():
@@ -263,6 +329,16 @@ def verify_bundle(zip_path: Path) -> dict[str, Any]:
     errors: list[str] = []
     checked = 0
     manifest_info: dict[str, Any] = {}
+    actual_bundle_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+
+    if expected_sha256 is not None:
+        exp_norm = expected_sha256.strip().lower()
+        if len(exp_norm) != 64 or any(c not in "0123456789abcdef" for c in exp_norm):
+            errors.append(f"Invalid --expected-sha256 format: {expected_sha256!r}")
+        elif not hmac.compare_digest(actual_bundle_sha, exp_norm):
+            errors.append(
+                f"Bundle SHA-256 mismatch: expected {exp_norm}, got {actual_bundle_sha}"
+            )
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         namelist = zf.namelist()
@@ -276,7 +352,13 @@ def verify_bundle(zip_path: Path) -> dict[str, Any]:
         name_set = set(namelist)
         if "SHA256SUMS" not in name_set:
             errors.append("SHA256SUMS missing from bundle")
-            return {"ok": False, "status": "FAIL", "checked": 0, "errors": errors}
+            return {
+                "ok": False,
+                "status": "FAIL",
+                "bundle_sha256": actual_bundle_sha,
+                "checked": 0,
+                "errors": errors,
+            }
 
         expected: dict[str, str] = {}
         for lineno, line in enumerate(
@@ -318,6 +400,7 @@ def verify_bundle(zip_path: Path) -> dict[str, Any]:
                 else:
                     manifest_info = {
                         "repo_id": manifest.get("repo_id"),
+                        "visibility": manifest.get("visibility"),
                         "head_sha": manifest.get("head_sha"),
                         "since_ref": manifest.get("since_ref"),
                         "commit_count": len(manifest.get("commits") or []),
@@ -330,10 +413,29 @@ def verify_bundle(zip_path: Path) -> dict[str, Any]:
     return {
         "ok": ok,
         "status": "PASS" if ok else "FAIL",
+        "bundle_sha256": actual_bundle_sha,
         "checked": checked,
         **manifest_info,
         "errors": errors,
     }
+
+
+def _check_repo_policy(repo_id: str, vis: str, allow_private: str | None) -> None:
+    """Enforce fail-closed project visibility & never-bundle rules."""
+    repo_low = repo_id.strip().lower()
+    if repo_low in NEVER_BUNDLE_REPOS:
+        raise ValueError(
+            f"Refusing to pack never-bundle project {repo_id!r} into an audit bundle."
+        )
+    if vis in FORBIDDEN_VISIBILITIES:
+        raise ValueError(
+            f"Refusing to pack {vis!r} project {repo_id!r} into a shareable audit bundle."
+        )
+    if vis == "private" and (not allow_private or allow_private.strip().lower() != repo_low):
+        raise ValueError(
+            f"Refusing to pack private project {repo_id!r} without explicit "
+            f"--allow-private {repo_id}"
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -353,12 +455,23 @@ def build_parser() -> argparse.ArgumentParser:
     pack.add_argument("--repo", required=True, help="Project ID from projects.json or repo path")
     pack.add_argument("--since", default=None, help="Base commit/ref (default: @{u}, origin/main, or HEAD~1)")
     pack.add_argument("--head", default="HEAD", help="Head commit/ref to pack (default: HEAD)")
-    pack.add_argument("--extra", nargs="*", default=[], help="Additional repo-relative files to snapshot")
+    pack.add_argument("--extra", nargs="*", default=[], help="Additional repo-relative files to snapshot at --head")
     pack.add_argument("--note", default="", help="Optional audit note recorded in MANIFEST.json")
+    pack.add_argument(
+        "--allow-private",
+        default=None,
+        metavar="REPO_ID",
+        help="Explicitly confirm packing a private (non-restricted) repo by naming its exact repo ID",
+    )
     pack.add_argument("--out", required=True, type=Path, help="Output ZIP file path")
 
     verify = sub.add_parser("verify", parents=[common], help="Verify an audit bundle ZIP")
     verify.add_argument("zip_path", type=Path, help="Path to bundle ZIP")
+    verify.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Out-of-band expected SHA-256 hex digest of the whole bundle ZIP",
+    )
     return parser
 
 
@@ -371,10 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "pack":
             root = discover_root(getattr(args, "root", None))
             repo_id, repo_dir, vis = resolve_repo(root, args.repo)
-            if vis in FORBIDDEN_VISIBILITIES:
-                raise ValueError(
-                    f"Refusing to pack {vis!r} project {repo_id!r} into a shareable audit bundle."
-                )
+            _check_repo_policy(repo_id, vis, getattr(args, "allow_private", None))
             result = build_bundle(
                 repo_dir,
                 repo_id=repo_id,
@@ -383,6 +493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 extra_files=args.extra,
                 out_zip=args.out,
                 note=args.note,
+                visibility=vis,
             )
             if as_json:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -396,7 +507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.cmd == "verify":
-            result = verify_bundle(args.zip_path)
+            result = verify_bundle(args.zip_path, expected_sha256=args.expected_sha256)
             if as_json:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
             else:
