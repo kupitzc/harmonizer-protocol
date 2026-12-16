@@ -856,6 +856,67 @@ def _send_command(repo_id: str, seat: str) -> str | None:
     )
 
 
+def _alloc_routing_hint(alloc_summary: dict | None) -> dict | None:
+    """Compute compact PRO_CONSERVE routing hint when any frontier seat drops below 25%."""
+    if not isinstance(alloc_summary, dict):
+        return None
+    low_seats: list[str] = []
+    platforms = alloc_summary.get("platforms")
+    if isinstance(platforms, dict):
+        for name, info in sorted(platforms.items()):
+            if not isinstance(info, dict):
+                continue
+            rem = info.get("remaining_pct")
+            if isinstance(rem, (int, float)) and rem < 25.0:
+                low_seats.append(f"{name}:{round(rem, 1)}%")
+    elif isinstance(platforms, list):
+        for info in platforms:
+            if not isinstance(info, dict):
+                continue
+            rem = info.get("remaining_pct")
+            name = str(info.get("platform") or info.get("seat") or "")
+            if name and isinstance(rem, (int, float)) and rem < 25.0:
+                low_seats.append(f"{name}:{round(rem, 1)}%")
+    if not low_seats:
+        return None
+    return {
+        "mode": "PRO_CONSERVE",
+        "low_seats": low_seats,
+        "tip": "Prefer free_swarm --recall with verify_cmd for leaf work",
+    }
+
+
+def _pickup_recall_pointers(query: str, *, vault_only: bool, top_k: int = 3) -> list[dict] | None:
+    """Optional ~15 ms local Goldwave :8788 lookup returning exact file:line pointers."""
+    q = query.strip()
+    if not q:
+        return None
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    qs = urllib.parse.urlencode(
+        {"q": q[:220], "top": max(1, min(6, int(top_k))), "vault_only": "1" if vault_only else "0"}
+    )
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:8788/api/recall?{qs}", timeout=0.35) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+    hits = []
+    for item in (data.get("results") or [])[:top_k]:
+        if vault_only and item.get("sensitivity") != "vault_ok":
+            continue
+        hits.append(
+            {
+                "path": item.get("rel_path"),
+                "lines": f"{item.get('start_line', 1)}-{item.get('end_line', 1)}",
+                "score": item.get("score"),
+            }
+        )
+    return hits or None
+
+
 def _alloc_summary(root: Path, brief: bool) -> dict | None:
     try:
         import alloc_watch
@@ -1381,6 +1442,9 @@ def _build_pickup_packet(
         core["eligible_reviews_omitted"] = reviews_omitted
     if errors:
         core["errors"] = errors
+    routing_hint = _alloc_routing_hint(alloc_summary)
+    if routing_hint:
+        core["routing_hint"] = routing_hint
 
     return {
         **core,
@@ -1494,6 +1558,15 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
         if _can_reuse_packet(packet, prior):
             receipt = {k: packet[k] for k in ("status", "seat", "repo_id", "packet_sha256")}
             return _emit({**receipt, "action": "packet_unchanged"}, args.json, 0)
+        if bool(getattr(args, "with_recall", False)) or os.environ.get("HZM_PICKUP_RECALL") == "1":
+            q_parts = [task] if task else []
+            for m in (packet.get("unread_messages") or [])[:2]:
+                if isinstance(m, dict) and m.get("subject"):
+                    q_parts.append(str(m["subject"]))
+            recall_q = " ".join(q_parts).strip() or repo_id
+            ptrs = _pickup_recall_pointers(recall_q, vault_only=(vis == "public"), top_k=3)
+            if ptrs:
+                packet = {**packet, "recall_pointers": ptrs}
         return _emit(packet, args.json, 0)
     others = flags
     if filter_coords:
@@ -2156,6 +2229,11 @@ def build_parser() -> argparse.ArgumentParser:
             "active/blocked peers, active freezes, compact unread messages, eligible cross-family "
             "reviews, read-only alloc status, and deterministic packet_sha256"
         ),
+    )
+    pk.add_argument(
+        "--with-recall",
+        action="store_true",
+        help="With --packet, attach top-3 file:line pointers from local Goldwave daemon (:8788)",
     )
     pk.add_argument(
         "--if-changed",

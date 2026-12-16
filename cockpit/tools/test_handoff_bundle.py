@@ -196,12 +196,12 @@ class TestHandoffBundle(unittest.TestCase):
         self.assertFalse(zip_path.exists())
 
         # 2. private project refused by default, allowed ONLY when --allow-private names it exactly
-        self._write_projects(visibility="private", repo_id="npg-project")
+        self._write_projects(visibility="private", repo_id="research-priv")
         rc_p1, _, err_p1 = self._run_cli(
-            ["pack", "--root", str(self.workspace), "--repo", "npg-project", "--out", str(zip_path)]
+            ["pack", "--root", str(self.workspace), "--repo", "research-priv", "--out", str(zip_path)]
         )
         self.assertEqual(rc_p1, 2)
-        self.assertIn("--allow-private npg-project", err_p1)
+        self.assertIn("--allow-private research-priv", err_p1)
         self.assertFalse(zip_path.exists())
 
         rc_p2, _, _ = self._run_cli(
@@ -210,7 +210,7 @@ class TestHandoffBundle(unittest.TestCase):
                 "--root",
                 str(self.workspace),
                 "--repo",
-                "npg-project",
+                "research-priv",
                 "--allow-private",
                 "wrong-name",
                 "--out",
@@ -225,9 +225,9 @@ class TestHandoffBundle(unittest.TestCase):
                 "--root",
                 str(self.workspace),
                 "--repo",
-                "npg-project",
+                "research-priv",
                 "--allow-private",
-                "npg-project",
+                "research-priv",
                 "--out",
                 str(zip_path),
                 "--json",
@@ -236,18 +236,23 @@ class TestHandoffBundle(unittest.TestCase):
         self.assertEqual(rc_p3, 0)
         self.assertEqual(json.loads(out_p3)["visibility"], "private")
 
-        # 3. NEVER_BUNDLE_REPOS (e.g. colinize) ALWAYS refused even with --allow-private colinize!
-        self._write_projects(visibility="private", repo_id="colinize")
-        zip_col = self.workspace / "colinize.zip"
+        # 3. NEVER_BUNDLE_REPOS from operator overlay ALWAYS refused even with --allow-private!
+        (self.workspace / ".hzm").mkdir(parents=True, exist_ok=True)
+        (self.workspace / ".hzm" / "privacy_overlay.json").write_text(
+            json.dumps({"never_bundle_repos": ["restricted-voice"]}),
+            encoding="utf-8",
+        )
+        self._write_projects(visibility="private", repo_id="restricted-voice")
+        zip_col = self.workspace / "restricted.zip"
         rc_c, _, err_c = self._run_cli(
             [
                 "pack",
                 "--root",
                 str(self.workspace),
                 "--repo",
-                "colinize",
+                "restricted-voice",
                 "--allow-private",
-                "colinize",
+                "restricted-voice",
                 "--out",
                 str(zip_col),
             ]

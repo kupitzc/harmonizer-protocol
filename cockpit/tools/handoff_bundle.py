@@ -30,45 +30,17 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import privacy_policy
 from hzm_paths import discover_root, resolve_repo, utc_now_str
 
 SCHEMA_VERSION = "harmonizer.handoff_bundle.v1"
 DETERMINISTIC_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-FORBIDDEN_SEGMENTS = frozenset(
-    {
-        ".git",
-        ".hzm",
-        ".human-ai-cockpit",
-        "local_private",
-        "audit_lane",
-        ".env",
-        "__pycache__",
-        "dir-c",
-        "colinize",
-        "positive-skepticism",
-        "knowledge-map",
-        "pearce_v_kupitz_25-10dc-0204",
-    }
-)
-ALLOWED_ENV_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
-FORBIDDEN_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
-FORBIDDEN_VISIBILITIES = frozenset({"local-only", "local_only", "unclassified"})
-NEVER_BUNDLE_REPOS = frozenset(
-    {
-        "colinize",
-        "positive-skepticism",
-        "knowledge-map",
-        "local-private",
-        "local_private",
-        "custody-case",
-        "midas-pro",
-        "midas-commercial",
-        "functionalism",
-        "mira-bouncer",
-    }
-)
+FORBIDDEN_SEGMENTS = privacy_policy.BASE_FORBIDDEN_SEGMENTS
+ALLOWED_ENV_NAMES = privacy_policy.ALLOWED_ENV_NAMES
+FORBIDDEN_SUFFIXES = privacy_policy.FORBIDDEN_SUFFIXES
+FORBIDDEN_VISIBILITIES = privacy_policy.FORBIDDEN_VISIBILITIES
 
 
 def _normalize_posix_rel(rel_str: str) -> PurePosixPath:
@@ -82,17 +54,10 @@ def _normalize_posix_rel(rel_str: str) -> PurePosixPath:
     return pp
 
 
-def _is_forbidden(rel_path: Path | PurePosixPath) -> bool:
+def _is_forbidden(rel_path: Path | PurePosixPath, policy: privacy_policy.PrivacyPolicy | None = None) -> bool:
     """Return True if a repo-relative path touches any forbidden segment or secret file."""
-    if rel_path.is_absolute() or ".." in rel_path.parts:
-        return True
-    for part in rel_path.parts:
-        low = part.lower()
-        if part in FORBIDDEN_SEGMENTS or low in FORBIDDEN_SEGMENTS:
-            return True
-        if low.startswith(".env.") and low not in ALLOWED_ENV_NAMES:
-            return True
-    return rel_path.suffix.lower() in FORBIDDEN_SUFFIXES
+    pol = policy or privacy_policy.load_policy()
+    return pol.is_forbidden_path(rel_path)
 
 
 def _run_git_bytes(args: Sequence[str], cwd: Path) -> bytes:
@@ -420,22 +385,15 @@ def verify_bundle(zip_path: Path, expected_sha256: str | None = None) -> dict[st
     }
 
 
-def _check_repo_policy(repo_id: str, vis: str, allow_private: str | None) -> None:
-    """Enforce fail-closed project visibility & never-bundle rules."""
-    repo_low = repo_id.strip().lower()
-    if repo_low in NEVER_BUNDLE_REPOS:
-        raise ValueError(
-            f"Refusing to pack never-bundle project {repo_id!r} into an audit bundle."
-        )
-    if vis in FORBIDDEN_VISIBILITIES:
-        raise ValueError(
-            f"Refusing to pack {vis!r} project {repo_id!r} into a shareable audit bundle."
-        )
-    if vis == "private" and (not allow_private or allow_private.strip().lower() != repo_low):
-        raise ValueError(
-            f"Refusing to pack private project {repo_id!r} without explicit "
-            f"--allow-private {repo_id}"
-        )
+def _check_repo_policy(
+    repo_id: str,
+    vis: str,
+    allow_private: str | None,
+    workspace_root: Path | None = None,
+) -> None:
+    """Enforce fail-closed project visibility & never-bundle rules via canonical privacy_policy."""
+    pol = privacy_policy.load_policy(workspace_root)
+    pol.check_repo_bundle_allowed(repo_id, vis, allow_private)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -484,7 +442,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "pack":
             root = discover_root(getattr(args, "root", None))
             repo_id, repo_dir, vis = resolve_repo(root, args.repo)
-            _check_repo_policy(repo_id, vis, getattr(args, "allow_private", None))
+            _check_repo_policy(repo_id, vis, getattr(args, "allow_private", None), workspace_root=root)
             result = build_bundle(
                 repo_dir,
                 repo_id=repo_id,

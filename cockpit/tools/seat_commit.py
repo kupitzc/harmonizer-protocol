@@ -26,8 +26,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import hzm_paths
@@ -94,6 +97,29 @@ def _locked_by_others(root: Path, repo: Path, files: list[str], seats: list[str]
         return [f"locks not checked: {exc}"]
 
 
+def _notify_goldwave_refresh(workspace: Path, repo: Path, files: list[str]) -> bool:
+    """Best-effort <5 ms targeted refresh ping to local Goldwave Memory Daemon (:8788)."""
+    if os.environ.get("HZM_DISABLE_GOLDWAVE_HOOK"):
+        return False
+    try:
+        base = repo.resolve().relative_to(workspace.resolve()).as_posix()
+    except ValueError:
+        return False
+    ws_rels = [f if base == "." else f"{base}/{f}" for f in files]
+    payload = json.dumps({"files": ws_rels}).encode("utf-8")
+    req = urllib.request.Request(
+        "http://127.0.0.1:8788/api/refresh",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=0.25):
+            return True
+    except (OSError, urllib.error.URLError):
+        return False
+
+
 def cmd_commit(args: argparse.Namespace, repo: Path) -> dict:
     by = hzm_paths.clean_seat(args.by)
     built, audited = _seats(args.built), _seats(args.audited)
@@ -115,9 +141,11 @@ def cmd_commit(args: argparse.Namespace, repo: Path) -> dict:
         repo, "commit", "--only", "-F", "-", *(a for t in trailers for a in ("--trailer", t)), "--", *files,
         stdin=message.strip() + "\n",
     )
+    gw_refreshed = _notify_goldwave_refresh(args.workspace, repo, files)
     return {
         "commit": _git(repo, "rev-parse", "--short", "HEAD").strip(),
         "built": built, "committed": by, "audited": audited, "files": files, "left_alone": _changed(repo),
+        **({"goldwave_refreshed": True} if gw_refreshed else {}),
         "locked": locked,
     }
 

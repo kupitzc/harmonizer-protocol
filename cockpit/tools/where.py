@@ -71,6 +71,16 @@ SKIP_DIR_NAMES = frozenset({
     ".hzm",
 })
 
+try:
+    _TOOLS_DIR = Path(__file__).resolve().parent
+    if str(_TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(_TOOLS_DIR))
+    import privacy_policy as _privacy_policy
+
+    SKIP_DIR_NAMES = frozenset(SKIP_DIR_NAMES | _privacy_policy.load_policy().forbidden_segments)
+except (ImportError, OSError):
+    SKIP_DIR_NAMES = frozenset(SKIP_DIR_NAMES)
+
 SKIP_REL_PREFIXES = ("content/startercontent",)
 
 

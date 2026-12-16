@@ -1037,10 +1037,35 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
     bus_stats = c.get_or_compute("bus_interchange", 5.0, lambda: _scan_bus_interchange(root, datetime.now(UTC)))
     signal_graph = _build_signal_graph(root, seats, freezes, campaigns, free_cards, bus_stats)
 
+    def _probe_goldwave() -> dict[str, Any]:
+        gw_url = os.environ.get("HZM_GOLDWAVE_URL", "http://127.0.0.1:8788").rstrip("/")
+        try:
+            with urllib.request.urlopen(f"{gw_url}/api/status", timeout=0.15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (OSError, urllib.error.URLError, ValueError, TimeoutError):
+            return {"online": False}
+
+    goldwave_fabric = c.get_or_compute("goldwave_fabric", 5.0, _probe_goldwave)
+
+    low_frontier_seats = [
+        f"{fc['platform']}:{fc['est_remaining_pct']}%"
+        for fc in frontier_cards
+        if fc["platform"] != "local_oss"
+        and isinstance(fc.get("est_remaining_pct"), (int, float))
+        and fc["est_remaining_pct"] < 25.0
+    ]
+    pro_conserve = {
+        "active": bool(low_frontier_seats),
+        "threshold_pct": 25.0,
+        "low_seats": low_frontier_seats,
+        "tip": "Prefer free_swarm --recall with verify_cmd for leaf work",
+    }
+
     return {
         "utc": now_utc,
         "workspace_name": root.name,
         "beast_active": beast_active,
+        "pro_conserve": pro_conserve,
         "active_seat_count": sum(1 for s in seats if s["phase"] == "active"),
         "blocked_seat_count": sum(1 for s in seats if s["phase"] == "blocked"),
         "frontier": frontier_cards,
@@ -1055,6 +1080,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         "freezes": freezes,
         "campaigns": campaigns,
         "signal_graph": signal_graph,
+        "goldwave_fabric": goldwave_fabric,
         "publish": {
             "approval_mode": pub_probe.get("approval_mode", "cooperative_hash"),
             "domains": publish_rail,
@@ -1440,6 +1466,7 @@ HUD_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="controls">
+      <span class="pill warn" id="conservePill" style="display:none;" title="Frontier seat below 25% — prefer free_swarm --recall with verify_cmd">PRO_CONSERVE</span>
       <span class="pill live" id="activePill">0 ACTIVE SEATS</span>
       <span class="pill" id="gpuPill">GPU: --</span>
       <span class="pill" id="inboxPill">INBOX: --</span>
@@ -1509,6 +1536,12 @@ HUD_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="list-scroll" id="seatList"></div>
         </div>
+      </section>
+
+      <section class="pub-rail" id="goldwaveBar" style="margin-top:12px;border-color:rgba(20,241,217,0.28);">
+        <span style="color:var(--teal);font-weight:700;">🌊 GOLDWAVE FABRIC // 6-TIER MEMORY</span>
+        <div class="pub-chips" id="gwChips"><span class="pchip"><span class="led led-other"></span>OFFLINE</span></div>
+        <span style="color:var(--muted)" id="gwMeta">gw_recall.py --start</span>
       </section>
 
       <section class="beast-drawer" id="beastDrawer">
@@ -1801,6 +1834,30 @@ function renderPublish(pub) {
   }).join("");
 }
 
+function renderGoldwaveFabric(gw) {
+  const chips = document.getElementById("gwChips");
+  const meta = document.getElementById("gwMeta");
+  if (!chips || !meta) return;
+  if (!gw || !gw.online) {
+    chips.innerHTML = `<span class="pchip"><span class="led led-other"></span>OFFLINE (127.0.0.1:8788)</span>`;
+    meta.textContent = "python -B tools/gw_recall.py --start";
+    return;
+  }
+  const t = gw.tiers || {};
+  const m = gw.metrics || {};
+  const rec = t.gdrive_receptor || {};
+  const recLed = rec.state === "synced" || rec.state === "active" ? "led-ready" : "led-intent_only";
+  const recTxt = rec.state ? `CLOUD ${String(rec.state).toUpperCase()}${rec.blobs_synced ? ` (${rec.blobs_synced})` : ""}` : "CLOUD STANDBY";
+  chips.innerHTML = [
+    `<span class="pchip"><span class="led led-ready"></span>L3 WAVE ${esc(t.l3_wave_kb)} KB</span>`,
+    `<span class="pchip"><span class="led led-ready"></span>HOT NVMe ${esc(t.c_nvme_mb)} MB / ${esc(t.c_nvme_cap_gb)} GB</span>`,
+    `<span class="pchip"><span class="led led-ready"></span>COLD ${esc(t.d_cold_mb)} MB (${esc(t.d_free_gb)} GB free)</span>`,
+    `<span class="pchip"><span class="led ${recLed}"></span>${esc(recTxt)}</span>`,
+  ].join("");
+  const savedK = m.est_tokens_saved ? `${(m.est_tokens_saved / 1e6).toFixed(1)}M tok saved` : "0 tok saved";
+  meta.textContent = `${gw.num_chunks || 0} chunks · ${m.queries_served || 0}q · avg ${m.avg_latency_ms || 0} ms · ${savedK}`;
+}
+
 async function refresh() {
   if (document.hidden) return;
   try {
@@ -1809,6 +1866,18 @@ async function refresh() {
     const data = await resp.json();
     document.getElementById("metaLine").textContent =
       `workspace=${data.workspace_name} · utc=${data.utc} · approval=${data.publish.approval_mode}`;
+    const cp = document.getElementById("conservePill");
+    const pc = data.pro_conserve || {};
+    if (cp) {
+      if (pc.active) {
+        cp.style.display = "inline-flex";
+        const low = (pc.low_seats || []).join(", ");
+        cp.textContent = `PRO_CONSERVE (${low})`;
+        cp.title = `${pc.tip || "Prefer free_swarm --recall"} · low: ${low}`;
+      } else {
+        cp.style.display = "none";
+      }
+    }
     const ap = document.getElementById("activePill");
     ap.textContent = `${data.active_seat_count} ACTIVE · ${data.blocked_seat_count} BLOCKED`;
     const gp = document.getElementById("gpuPill");
@@ -1830,6 +1899,7 @@ async function refresh() {
     updateFlowGraph(data.signal_graph || null);
     renderCampaigns(data);
     renderSeats(data.seats || []);
+    renderGoldwaveFabric(data.goldwave_fabric || {});
     renderFreeSwarm(data.free_swarm || {});
     renderPublish(data.publish || {});
   } catch (_) {}
