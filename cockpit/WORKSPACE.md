@@ -1,6 +1,16 @@
 # Use Human AI Cockpit locally
 
-Run commands from the distribution folder with Python 3.11 or newer. The local tools use only the standard library. For a single source, start with the [first handoff](FIRST_RUN.md) before setting up a workspace. For optional personal notes see [personal setup](ONBOARDING.md). Git enables local history checks. Without a usable checkout or checkpoint, inspect changes directly before trusting a handoff. The commands below use a POSIX shell.
+Run commands from the distribution folder with Python 3.11 or newer, or via the unified `hzm <verb>` CLI (`hzm boot`, `hzm flag`, `hzm bus`, `hzm commit`, `hzm bundle`, `hzm sync`, `hzm hud`, `hzm swarm`). The local tools use only the standard library. Git enables local history checks. Without a usable checkout or checkpoint, inspect changes directly before trusting a handoff. The commands below use a POSIX shell.
+
+## Cold-boot reading router (open one doc for your task)
+
+| If you are... | Read first | First command |
+|---|---|---|
+| Trying a 60-second synthetic handoff | [FIRST_RUN.md](FIRST_RUN.md) | `python -B tools/demo.py` |
+| Standing up a new local cockpit workspace | [GETTING_STARTED.md](GETTING_STARTED.md) | `python -B tools/cockpit_init.py` |
+| Starting a fresh AI seat turn on an existing repo | Workspace `START_HERE.md` | `hzm boot --repo <id> --seat <seat>` |
+| Calibrating personal cognition / knowledge map (private only) | [ONBOARDING.md](ONBOARDING.md) | Private session only (never in a public repo) |
+| Auditing static & disk boundaries (read-only) | [SPEC.md](../SPEC.md) | `hzm check harmonizer.workspace.json --json` |
 
 ## Test a handoff first
 
@@ -10,9 +20,19 @@ python -B tools/demo.py
 
 This makes a temporary project and discards it on exit. A writer and reviewer encounter two references to the same source. The writer leaves an unresolved question for the owner. The reviewer completes a separate check without clearing that question. The demo also checks private flag placement, a stale session and a failing command. No accounts or network are needed.
 
-## Inbound seat scale-up (dense vocabulary & boot)
+## Inbound seat scale-up (dense vocabulary & single-call boot)
 
-Every fresh thread or model seat starts cold. Before editing any shared target, align on the exact operational vocabulary in [Harmonizer Lexicon](https://github.com/kupitzc/harmonizer-lexicon) (`python -B tools/lexicon.py brief`) so `seat`, `delta`, `kappa`, `flag`, `freeze`, `audit`, `receipt`, `claim_closure`, and `forward_node` carry identical meaning across every model family. Minimal boot loop: read lexicon brief -> read project `START_HERE.md` -> `seat_flag.py pickup --brief` -> `where.py find` -> `seat_flag.py start --mode ... --role ...` (+ `matrix_freeze.py freeze` for shared writes) -> execute & test -> `thaw` + `seat_flag.py stop --knows ... --next ...`.
+Every fresh thread or model seat starts cold. Align once on the operational vocabulary in [Harmonizer Lexicon](https://github.com/kupitzc/harmonizer-lexicon) (`python -B tools/lexicon.py brief --terse`) so `seat`, `delta`, `kappa`, `flag`, `freeze`, `audit`, `receipt`, `claim_closure`, and `forward_node` carry identical meaning across every model family.
+
+Start every turn with **one** read-only call (`hzm boot`, alias for `seat_flag.py pickup --packet`):
+
+```sh
+hzm boot --repo manual --seat writer
+# Equivalent direct tool invocation:
+python -B tools/seat_flag.py pickup --repo manual --seat writer --packet
+```
+
+One packet returns repo `HEAD`/branch, commits since your last flag, `PROJECT_DELTA` state/digest, your open run, active/blocked peers (with declared incursion depth `D0`–`D4`), overlapping freezes, unread repo + global bus headers, your campaign items, eligible cross-family reviews, read-only alloc summary, and a deterministic `packet_sha256`. Clear handled inbox headers in one call via `hzm bus ack --seat writer --repo manual --all`.
 
 ## Select the workspace
 
@@ -38,21 +58,22 @@ python -B tools/seat_flag.py pickup --repo manual --seat writer
 
 The first command after setup lists projects without a scan. Lookup caches file names across all registered private, commercial and public projects in `.cache/dir_index.json`, even when filtering results to one project. Add `--refresh` to rebuild. Local only and unclassified directories are excluded from discovery. Keep the registry, cache, private flags, recipes and command output private. The visibility label controls storage and discovery. Use operating system permissions to separate people who should have different access.
 
-## Own a piece of work (prompt start and stop)
+## Own a piece of work (calibrated incursion depth `D0`–`D4`)
 
-Run this checkpoint pair on **every prompt** that inspects or edits a project (including solo/fast turns):
+Match checkpoint ceremony to the actual incursion depth so routine turns stay wave-light while shared writes, audits, and multi-seat campaigns plant explicit particles:
 
-Give each worker a distinct ID. At prompt start, run `pickup --brief` (or full `pickup` on catchup), check the actual files, the owner’s instructions and the revision, then start your own run and save the returned `flag.run_id`. Stop on any error. A reservation conflict returns exit code 4. Leave the file alone in that case.
+- **`D0`–`D1` (read-only lookup or routine solo `gsd` edit on uncontested files):** run `hzm boot --repo manual --seat writer`, inspect real files, make and test the edit, and commit via `hzm commit`. Skip `start`/`freeze`/`stop` ceremony unless another seat is active on the same repo or you are handing off mid-task.
+- **`D2`–`D4` (multi-file build, shared files, `do-it-right` audit, `beast` campaign, or release prep):** declare your run and depth (`--depth 0..4` or `D0..D4`, also honored via `HZM_DEPTH`), freeze shared files/coordinates, save the returned `flag.run_id`, and close the run on exit. Stop on any error; a reservation conflict returns exit code 4 (leave the file alone).
 
 ```sh
-python -B tools/seat_flag.py start --repo manual --seat writer --task "Verify the date in the brief" --mode gsd --role builder --json
+python -B tools/seat_flag.py start --repo manual --seat writer --task "Verify the date in the brief" --mode gsd --role builder --depth D2 --json
 python -B tools/matrix_freeze.py freeze --seat writer --scope FILE:manual/brief.md --ttl 60
 python -B tools/matrix_freeze.py status
 ```
 
-`--mode` (`gsd`, `do-it-right` or `beast`) and `--role` (such as `builder`, `auditor` or `orchestrator`) tell other seats what kind of run this is. A seat called through `hzm call` inherits its role and parent run, so pickup lists it under the run that started it. Pickup marks an auditor checking work by its own seat or model family.
+`--mode` (`gsd`, `do-it-right` or `beast`), `--role` (such as `builder`, `auditor` or `orchestrator`), and `--depth` (`0..4` / `D0..D4`) tell peers and the live HUD what kind of run and measurement depth are active. A seat called through `hzm call` inherits its role and parent run, so pickup lists it under the run that started it. Pickup marks an auditor checking work by its own seat or model family.
 
-Perform the authorized work, release only your complete reservation, then replace RUN_ID with the saved value before your final reply. Record what you observed. Choose one ending (or use `seat_flag.py plant` after a read-only catchup prompt with no active run).
+Perform the authorized work, release only your complete reservation, then replace RUN_ID with the saved value before your final reply (omitting `--depth` on `stop` preserves the run's declared depth). Record what you observed. Choose one ending (or use `seat_flag.py plant` after a read-only catchup prompt with no active run).
 
 ```sh
 python -B tools/matrix_freeze.py thaw --seat writer --scope FILE:manual/brief.md
@@ -155,6 +176,22 @@ python -B tools/cockpit_hud.py --once
 ```
 
 Loopback-only by default, CSRF-protected for inline `alloc_watch.py` anchor + burn-budget calibration, zero external CDN calls, and auto-paused whenever the browser tab is hidden. Every HUD calibration click and every big-task `seat_flag.py start`/`stop` (`--mode beast`, `--mode do-it-right`, or explicit `--alloc-track`/`--alloc-pct` — silent by default on routine `gsd` turns to avoid token churn) updates both `alloc_state.json` and `audit_lane/LIVE_ALLOC.md` (also served at `/api/alloc.md`).
+
+## Cloud audit bundles and tool sync (`handoff_bundle.py`, `sync_tools.py`)
+
+When an independent auditor runs in a cloud/non-filesystem session and needs to inspect unpushed local commits without manual patch assembly, pack a deterministic, SHA-256-verified ZIP (`MANIFEST.json`, `PATCH.mbox`, `DIFFSTAT.txt`, changed `files/...`, `SHA256SUMS`). `pack` refuses `local-only` / `unclassified` projects, symlinks, and forbidden secret/runtime paths:
+
+```sh
+hzm bundle pack --repo manual --since origin/main --out audit-bundle.zip --note "R01 review"
+hzm bundle verify audit-bundle.zip --json
+```
+
+To keep a local workspace `tools/` mirror aligned with `cockpit/tools/` in `harmonizer-protocol`:
+
+```sh
+hzm sync check --source /path/to/harmonizer-protocol/cockpit/tools --target /path/to/workspace/tools
+hzm sync apply --source /path/to/harmonizer-protocol/cockpit/tools --target /path/to/workspace/tools
+```
 
 ## Optional open checks
 

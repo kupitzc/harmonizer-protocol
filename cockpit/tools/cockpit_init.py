@@ -50,6 +50,7 @@ SHIM_MAP: tuple[tuple[str, str], ...] = (
     ("hzm-commit", "seat_commit.py"),
     ("hzm-campaign", "campaign.py"),
     ("hzm-sync", "sync_tools.py"),
+    ("hzm-bundle", "handoff_bundle.py"),
     ("hzm-invoke", "cross_invoke.py"),
     ("hzm-swarm", "free_swarm.py"),
     ("hzm-lean-verify", "lean_verify.py"),
@@ -83,14 +84,14 @@ repository and outside public cloud sync folders.
   and Codify Your Cognition profiles strictly in your private OS account / private space.
 
 ## 30-Second Seat Scale-Up Loop (Every Prompt)
-1. Align vocabulary via [Harmonizer Lexicon](https://github.com/kupitzc/harmonizer-lexicon).
-2. Read this file and check live state (single-call boot packet):
+1. Align vocabulary via [Harmonizer Lexicon](https://github.com/kupitzc/harmonizer-lexicon) (`brief --terse`).
+2. Read this file and fetch live state in one call (`hzm boot` or `seat_flag.py pickup --packet`):
    `python -B tools/seat_flag.py pickup --repo <project-id> --seat <seat> --packet`
-3. Before editing, plant an active run flag (automatically reserves 1 alloc run & refreshes `audit_lane/LIVE_ALLOC.md`):
-   `python -B tools/seat_flag.py start --repo <project-id> --seat <seat> --task "<task>" --mode gsd --role builder --json`
-4. Read `audit_lane/LIVE_ALLOC.md` to self-monitor calibrated quota & burn notes; build, test, thaw any freeze, and close the flag (pass `--alloc-pct <0-100>` if you observed a fresh quota reading):
+3. For routine solo `gsd` edits (`D0`–`D1`) on uncontested files, edit, test, and commit directly. For multi-file, shared-file, `do-it-right`, or `beast` runs (`D2`–`D4`), plant an active run flag with declared `--depth`:
+   `python -B tools/seat_flag.py start --repo <project-id> --seat <seat> --task "<task>" --mode gsd --role builder --depth D2 --json`
+4. Read `audit_lane/LIVE_ALLOC.md` on big runs; build, test, thaw any freeze, and close the flag (pass `--alloc-pct <0-100>` if you observed a fresh quota reading):
    `python -B tools/seat_flag.py stop --repo <project-id> --seat <seat> --run-id <run_id> --knows "<verified>" --last-action "<done>"`
-5. Commit named files with a record of who did what (any seat may commit for another):
+5. Commit named files with a record of who did what (any seat may commit for another; never self-audit):
    `python -B tools/seat_commit.py commit --repo <project-id> --by <seat> --built <seat> --files <paths> -m "<message>"`
 
 ## Daily Human Flow

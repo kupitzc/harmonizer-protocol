@@ -1319,5 +1319,77 @@ def test_status_filters_and_no_git(tmp_path):
     assert not st_ng["repos"][0]["seats"]["worker-b"]["behind"]
 
 
+def test_explicit_incursion_depth_persists_and_validates(tmp_path):
+    repo = _workspace(tmp_path)
+    # Valid --depth D3 normalizes to int 3, shows in packet my_run & active_peers, and persists on stop
+    c_start, r_start = _run(
+        tmp_path,
+        [
+            "start",
+            "--repo",
+            "sample",
+            "--seat",
+            "neon",
+            "--task",
+            "Deep audit",
+            "--mode",
+            "gsd",
+            "--role",
+            "builder",
+            "--depth",
+            "D3",
+        ],
+    )
+    assert c_start == 0
+    assert r_start["flag"]["depth"] == 3
+
+    c_pkt, pkt = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
+    assert c_pkt == 0
+    assert pkt["my_run"]["depth"] == 3
+
+    c_peer, peer_pkt = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "mira", "--packet"])
+    assert c_peer == 0
+    assert peer_pkt["active_peers"][0]["depth"] == 3
+
+    c_stop, r_stop = _run(
+        tmp_path,
+        [
+            "stop",
+            "--repo",
+            "sample",
+            "--seat",
+            "neon",
+            "--run-id",
+            r_start["flag"]["run_id"],
+            "--knows",
+            "Audited cleanly",
+        ],
+    )
+    assert c_stop == 0
+    assert r_stop["flag"]["depth"] == 3
+
+    c_st, st = _run(tmp_path, ["status", "--no-git", "--repo", "sample"])
+    assert c_st == 0
+    assert st["repos"][0]["seats"]["neon"]["depth"] == 3
+
+    # Invalid depth rejected cleanly
+    c_bad, bad = _run(
+        tmp_path,
+        ["plant", "--repo", "sample", "--seat", "mira", "--knows", "Bad depth", "--depth", "5"],
+    )
+    assert c_bad != 0
+    assert "Invalid depth" in bad["error"]
+
+    # Corrupt boolean depth on disk fails closed in _read_flag
+    flag_path = repo / ".hzm" / "seats" / "neon.json"
+    raw = json.loads(flag_path.read_text(encoding="utf-8"))
+    raw["depth"] = True
+    flag_path.write_text(json.dumps(raw), encoding="utf-8")
+    c_corrupt, corrupt = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "mira", "--packet"])
+    assert c_corrupt != 0
+    assert "Invalid depth" in corrupt["error"]
+
+
+
 
 

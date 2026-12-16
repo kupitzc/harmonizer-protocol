@@ -2,6 +2,12 @@
 
 Zero external Python dependencies (Python 3.11+ stdlib only). Follow these five steps in order to stand up a boundary-safe multi-AI workspace, plug in your models and repos, and start running reproducible work.
 
+| Need | Jump to |
+|---|---|
+| 60-second synthetic demo first | [FIRST_RUN.md](FIRST_RUN.md) (`python -B tools/demo.py`) |
+| Daily CLI reference (`hzm boot`, flags, freezes, commits, bundles) | [WORKSPACE.md](WORKSPACE.md) |
+| Private cognition profile / Knowledge Mapper boundaries | [ONBOARDING.md](ONBOARDING.md) |
+
 ---
 
 ## Step 1 — Run the 60-Second Workspace Bootstrapper (Choose Your Automation Level)
@@ -98,12 +104,16 @@ See [ONBOARDING.md](ONBOARDING.md) for full personal-space and multi-person isol
    ```sh
    python -B tools/campaign_inbox.py dispatch --purge
    ```
-3. **Run every project edit with clean checkpoints & independent checks:**
+3. **Calibrate checkpoints to incursion depth (`D0`–`D4`):**
    ```sh
-   python -B tools/seat_flag.py pickup --repo <project-id> --seat <seat> --brief
-   python -B tools/seat_flag.py start --repo <project-id> --seat <seat> --task "<task>" --mode gsd --role builder --json
-   # ... build, test, or request a cross-family independent audit via cross_invoke.py ...
-   python -B tools/seat_flag.py stop --repo <project-id> --seat <seat> --run-id <RUN_ID> --knows "<verified>"
+   # Single-call coarsest-exact boot packet (replaces separate flag/bus/freeze/alloc calls)
+   hzm boot --repo <project-id> --seat <seat>
+   # Equivalent direct call: python -B tools/seat_flag.py pickup --repo <project-id> --seat <seat> --packet
+
+   # For multi-file builds, shared files, audits, or multi-seat work (D2-D4):
+   hzm flag start --repo <project-id> --seat <seat> --task "<task>" --mode gsd --role builder --depth D2 --json
+   # ... build, test, or pack a SHA-256 audit ZIP for a cloud auditor (`hzm bundle pack ...`) ...
+   hzm flag stop --repo <project-id> --seat <seat> --run-id <RUN_ID> --knows "<verified>"
    ```
 4. **Verify zero private leaks before ANY public push:**
    ```sh

@@ -308,6 +308,14 @@ def _scan_seat_flags(root: Path) -> list[dict[str, Any]]:
                 continue
             if not isinstance(data, dict) or not data.get("seat"):
                 continue
+            raw_depth = data.get("depth")
+            depth_val = (
+                raw_depth
+                if isinstance(raw_depth, int)
+                and not isinstance(raw_depth, bool)
+                and 0 <= raw_depth <= 4
+                else None
+            )
             flags.append(
                 {
                     "seat": str(data.get("seat")),
@@ -315,6 +323,7 @@ def _scan_seat_flags(root: Path) -> list[dict[str, Any]]:
                     "phase": str(data.get("phase") or "checkpoint"),
                     "mode": str(data.get("mode") or ""),
                     "role": str(data.get("role") or ""),
+                    "depth": depth_val,
                     "task": str(data.get("task") or data.get("last_action") or "")[:140],
                     "knows_up_to": str(data.get("knows_up_to") or "")[:140],
                     "updated_utc": str(data.get("updated_utc") or ""),
@@ -564,15 +573,37 @@ def _scan_bus_interchange(root: Path, now: datetime) -> dict[str, Any]:
     msgs_24h = 0
     pair_counts: dict[tuple[str, str], int] = {}
     channel_dirs: list[Path] = []
-    global_dir = root / "audit_lane" / "global_channels"
-    if global_dir.is_dir():
-        channel_dirs.extend(p for p in global_dir.iterdir() if p.is_dir() and not p.is_symlink())
+    seen_cdirs: set[Path] = set()
+
+    def _add_channel_root(ch_root: Path) -> None:
+        if not ch_root.is_dir() or ch_root.is_symlink():
+            return
+        for p in ch_root.iterdir():
+            if not p.is_dir() or p.is_symlink():
+                continue
+            rp = p.resolve()
+            if rp not in seen_cdirs:
+                seen_cdirs.add(rp)
+                channel_dirs.append(p)
+
+    _add_channel_root(root / "audit_lane" / "global_channels")
     flags_root = root / "audit_lane" / "seat_flags"
-    if flags_root.is_dir():
+    if flags_root.is_dir() and not flags_root.is_symlink():
         for repo_dir in flags_root.iterdir():
-            ch_root = repo_dir / "channels"
-            if ch_root.is_dir() and not ch_root.is_symlink():
-                channel_dirs.extend(p for p in ch_root.iterdir() if p.is_dir() and not p.is_symlink())
+            if repo_dir.is_dir() and not repo_dir.is_symlink():
+                _add_channel_root(repo_dir / "channels")
+    try:
+        projects = hzm_paths.load_projects_index(root)
+    except (OSError, ValueError):
+        projects = {}
+    for row in projects.values():
+        vis = str(row.get("visibility") or "").lower()
+        if vis not in ("private", "commercial"):
+            continue
+        rpath = Path(str(row["path"]))
+        hzm_dir = rpath / ".hzm"
+        if rpath.is_dir() and not rpath.is_symlink() and hzm_dir.is_dir() and not hzm_dir.is_symlink():
+            _add_channel_root(hzm_dir / "channels")
     for cdir in channel_dirs:
         cname = cdir.name
         for mp in cdir.glob("msg_*.json"):
@@ -680,7 +711,13 @@ def _build_signal_graph(
         mode = str(s.get("mode") or "")
         role = str(s.get("role") or ("worker" if phase == "active" else "seat"))
         task = str(s.get("task") or s.get("knows_up_to") or "standby").strip()
-        depth = _infer_incursion_depth(mode, role, phase, task)
+        raw_depth = s.get("depth")
+        if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) and 0 <= raw_depth <= 4:
+            depth = f"D{raw_depth}"
+            depth_source = "explicit"
+        else:
+            depth = _infer_incursion_depth(mode, role, phase, task)
+            depth_source = "inferred"
         act = round(float(s["_score"]), 2)
         col = _seat_signature_color(str(s.get("seat") or ""))
 
@@ -700,6 +737,7 @@ def _build_signal_graph(
                 "role": role,
                 "phase": phase,
                 "depth": depth,
+                "depth_source": depth_source,
                 "repo_id": repo_id,
                 "task": task[:72],
                 "color": col,

@@ -814,3 +814,31 @@ def test_living_signal_flow_graph_endpoint_and_used_pct_toggle(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_explicit_depth_and_private_repo_bus_channels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    # Override neon's seat flag with explicit depth=1 even though mode is beast (inferred would be D3)
+    flag_path = root / "demo_proj" / ".hzm" / "seats" / "neon.json"
+    flag_data = json.loads(flag_path.read_text(encoding="utf-8"))
+    flag_data["depth"] = 1
+    flag_path.write_text(json.dumps(flag_data), encoding="utf-8")
+
+    # Add a private-repo .hzm/channels/ inbox message (not in global_channels!)
+    priv_ch = root / "demo_proj" / ".hzm" / "channels" / "inbox--mira"
+    priv_ch.mkdir(parents=True, exist_ok=True)
+    (priv_ch / "msg_20261215T220000_000000Z_neon_cafebabe.json").write_text("{}", encoding="utf-8")
+
+    data = cockpit_hud.collect_telemetry(root)
+    sg = data["signal_graph"]
+    agents_by_seat = {a["seat"]: a for a in sg["agents"]}
+    assert agents_by_seat["neon"]["depth"] == "D1"
+    assert agents_by_seat["neon"]["depth_source"] == "explicit"
+    assert sg["interchange"]["msgs_1h"] >= 1
+    assert any(
+        link["from"] == "neon" and link["to"] == "mira"
+        for link in sg["interchange"]["recent_links"]
+    )
+

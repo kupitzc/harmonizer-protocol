@@ -85,6 +85,23 @@ def _role(value: str | None) -> str | None:
     return key
 
 
+def _depth(value: int | str | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        if 0 <= value <= 4:
+            return value
+        raise ValueError(f"Invalid depth {value!r}. Expected integer 0..4 (or D0..D4).")
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        text = stripped.upper().removeprefix("D")
+        if text.isdigit() and 0 <= int(text) <= 4:
+            return int(text)
+    raise ValueError(f"Invalid depth {value!r}. Expected integer 0..4 (or D0..D4).")
+
+
 def base_seat(seat: str) -> str:
     """A parallel thread of one seat runs as seat-2, seat-3, ...; they are the same seat."""
     return re.sub(r"-\d{1,2}$", "", seat)
@@ -126,9 +143,15 @@ def independence_issue(root: Path | None, a: str, b: str) -> str | None:
 
 
 def role_tag(flag: dict) -> str:
-    """'Beast Mode/orchestrator' style label, empty when neither is recorded."""
+    """'Beast Mode/orchestrator/D3' style label, empty when none are recorded."""
     mode = flag.get("mode")
-    parts = [MODES.get(mode, mode) if mode else None, flag.get("role")]
+    raw_depth = flag.get("depth")
+    depth_s = (
+        f"D{raw_depth}"
+        if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) and 0 <= raw_depth <= 4
+        else None
+    )
+    parts = [MODES.get(mode, mode) if mode else None, flag.get("role"), depth_s]
     return "/".join(p for p in parts if p)
 
 
@@ -401,6 +424,10 @@ def _read_flag(path: Path, repo_id: str) -> dict:
         )
     ):
         raise ValueError(f"Invalid next in {path.name}")
+    if data.get("depth") is not None:
+        dval = data["depth"]
+        if not isinstance(dval, int) or isinstance(dval, bool) or not (0 <= dval <= 4):
+            raise ValueError(f"Invalid depth in {path.name}")
     if data.get("phase") == "active" and not (data.get("run_id") and data.get("started_utc")):
         raise ValueError(f"Incomplete active run in {path.name}")
     if data.get("phase") not in (None, "active", "stopped", "blocked"):
@@ -525,11 +552,12 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
         ):
             if getattr(args, attr) is None:
                 record[field] = previous.get(field, [])
-    # Mode, role and parent run: a stop keeps the run's own; start and plant take the
+    # Mode, role, depth and parent run: a stop keeps the run's own; start and plant take the
     # options, else the environment a caller (cross_invoke, swarm_ctl) passes down.
     for field, value, env, norm in (
         ("mode", getattr(args, "mode", None), "HZM_MODE", _mode),
         ("role", getattr(args, "role", None), "HZM_ROLE", _role),
+        ("depth", getattr(args, "depth", None), "HZM_DEPTH", _depth),
         ("parent_run", getattr(args, "parent_run", None), "HZM_PARENT_RUN_ID", None),
     ):
         if value is None and args.cmd == "stop":
@@ -1233,6 +1261,8 @@ def _build_pickup_packet(
             my_run["mode"] = mine["mode"]
         if mine.get("role"):
             my_run["role"] = mine["role"]
+        if mine.get("depth") is not None:
+            my_run["depth"] = mine["depth"]
 
     active_peers: list[dict] = []
     for peer_seat in sorted(flags):
@@ -1257,6 +1287,8 @@ def _build_pickup_packet(
             peer_entry["mode"] = flag["mode"]
         if flag.get("role"):
             peer_entry["role"] = flag["role"]
+        if flag.get("depth") is not None:
+            peer_entry["depth"] = flag["depth"]
         active_peers.append(peer_entry)
 
     overlapping_freezes = sorted(
@@ -1453,7 +1485,7 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
                 key: v.get(key)
                 for key in (
                     "phase", "last_action", "updated_utc", "open_threads", "touched_coords",
-                    "mode", "role", "parent_run", "run_id",
+                    "mode", "role", "depth", "parent_run", "run_id",
                 )
                 if v.get(key) is not None or key in ("phase", "last_action", "updated_utc")
             }
@@ -1568,6 +1600,7 @@ def _inspect_repo_status(
             "knows_up_to": flag.get("knows_up_to", ""),
             "mode": flag.get("mode"),
             "role": flag.get("role"),
+            "depth": flag.get("depth"),
         }
     return {
         "repo_id": pid,
@@ -2023,6 +2056,10 @@ def build_parser() -> argparse.ArgumentParser:
         pp.add_argument(
             "--role",
             help=f"Role in this run: {', '.join(ROLES)}. Default HZM_ROLE; stop keeps the run's",
+        )
+        pp.add_argument(
+            "--depth",
+            help="Declared incursion depth 0..4 (or D0..D4). Default HZM_DEPTH; stop keeps the run's",
         )
         pp.add_argument(
             "--parent-run",
