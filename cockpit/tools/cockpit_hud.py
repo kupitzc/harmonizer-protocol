@@ -731,7 +731,7 @@ def _is_ai_seat_name(name: str, known_ai_seats: set[str]) -> bool:
         return False
     if low in known_ai_seats:
         return True
-    return any(low == p or low.startswith(p + "-") or low.startswith(p + "_") for p in _AI_SEAT_PREFIXES)
+    return any(low == p or low.startswith((p + "-", p + "_")) for p in _AI_SEAT_PREFIXES)
 
 
 def _classify_campaign_lane(item: dict[str, Any], known_ai_seats: set[str]) -> tuple[str, str]:
