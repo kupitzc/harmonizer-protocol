@@ -842,3 +842,151 @@ def test_explicit_depth_and_private_repo_bus_channels(
         for link in sg["interchange"]["recent_links"]
     )
 
+
+def test_three_lane_orchestration_triad_endpoints_and_body_nonleak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import http.client
+
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    camp_dir = root / "demo_proj" / ".hzm" / "campaign"
+    # 1. Human sign-off item (for non-AI human seat) -> H1 human_action
+    (camp_dir / "signoff-1.json").write_text(
+        json.dumps(
+            {
+                "id": "signoff-1",
+                "title": "Owner sign-off on release",
+                "status": "planned",
+                "for_seat": "owner",
+                "updated_utc": hzm_paths.utc_now_str(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 2. Planned open AI-executable item -> H2 human_directed_ai
+    (camp_dir / "ready-2.json").write_text(
+        json.dumps(
+            {
+                "id": "ready-2",
+                "title": "Run benchmark comparison",
+                "status": "planned",
+                "owner": None,
+                "for_seat": None,
+                "updated_utc": hzm_paths.utc_now_str(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 3. AI-targeted item -> A3 ai_only (in addition to fixture item-1 which is in_progress by neon)
+    (camp_dir / "ai-3.json").write_text(
+        json.dumps(
+            {
+                "id": "ai-3",
+                "title": "Internal cross-family verification pass",
+                "status": "planned",
+                "for_seat": "mira",
+                "updated_utc": hzm_paths.utc_now_str(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 4. At-home manual checklist (1 unchecked -> H1, 1 checked -> ignored)
+    hub = root / "human-project-management"
+    hub.mkdir(parents=True, exist_ok=True)
+    (hub / "AT_HOME_PLANS.md").write_text(
+        "# Home Plans\n- [ ] Set display to 144Hz\n- [x] Already finished item\n",
+        encoding="utf-8",
+    )
+    # 5. AI-to-AI bus message with private body that MUST NEVER leak into HUD telemetry!
+    priv_ch = root / "demo_proj" / ".hzm" / "channels" / "inbox--mira"
+    priv_ch.mkdir(parents=True, exist_ok=True)
+    (priv_ch / "msg_20261217T020000_000000Z_neon_11223344.json").write_text(
+        json.dumps(
+            {
+                "id": "m_test_001",
+                "from": "neon",
+                "channel": "inbox--mira",
+                "repo_id": "demo-proj",
+                "kind": "audit_request",
+                "priority": "high",
+                "subject": "Please audit triad layout",
+                "body": "PRIVATE_BODY_TEXT_MUST_NEVER_APPEAR_IN_HUD_99999",
+                "utc": hzm_paths.utc_now_str(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    data = cockpit_hud.collect_telemetry(root)
+    triad = data["triad"]
+    assert triad["schema_version"] == "harmonizer.orchestration_triad.v1"
+    lanes = triad["lanes"]
+    h1 = lanes["human_action"]
+    h2 = lanes["human_directed_ai"]
+    a3 = lanes["ai_only"]
+
+    assert h1["default_collapsed"] is False
+    h1_ids = {x["id"] for x in h1["items"]}
+    assert "signoff-1" in h1_ids
+    assert any("144Hz" in x["title"] for x in h1["items"])
+    assert not any("Already finished" in x["title"] for x in h1["items"])
+
+    assert h2["default_collapsed"] is False
+    assert {x["id"] for x in h2["items"]} == {"ready-2"}
+
+    # Pane 3 ALWAYS starts densely collapsed and holds internal plans, locks, seats & bus headers
+    assert a3["default_collapsed"] is True
+    assert {"C-001", "ai-3"} <= {x["id"] for x in a3["plans"]}
+    assert a3["freeze_count"] == 1
+    assert any(m["subject"] == "Please audit triad layout" for m in a3["comms"])
+
+    # Strict non-leakage of message body text
+    serialized = json.dumps(data)
+    assert "PRIVATE_BODY_TEXT_MUST_NEVER_APPEAR_IN_HUD_99999" not in serialized
+
+    # Verify HTML starts paneAiOnly collapsed and wires all 3 triad pane toggles
+    assert 'id="paneHuman"' in cockpit_hud.HUD_HTML
+    assert 'id="paneDirected"' in cockpit_hud.HUD_HTML
+    assert 'class="triad-pane lane-a3 collapsed" id="paneAiOnly"' in cockpit_hud.HUD_HTML
+
+    # Verify --triad CLI (text & JSON)
+    assert cockpit_hud.main(["--root", str(root), "--triad"]) == 0
+    txt_out = capsys.readouterr().out
+    assert "[H1 HUMAN ACTION]" in txt_out
+    assert "[H2 AI EXECUTABLE" in txt_out
+    assert "[A3 AI-TO-AI ONLY]" in txt_out
+
+    assert cockpit_hud.main(["--root", str(root), "--triad", "--json"]) == 0
+    j_out = json.loads(capsys.readouterr().out)
+    assert j_out["triad"]["lanes"]["ai_only"]["default_collapsed"] is True
+
+    # Verify GET /api/triad (JSON + ?format=text + DNS rebinding 403)
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        cockpit_hud.make_handler(root, "csrf-tok", cockpit_hud._CacheBox()),
+    )
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/triad", timeout=5) as resp:
+            assert resp.status == 200
+            p = json.loads(resp.read().decode("utf-8"))
+            assert p["triad"]["lanes"]["human_action"]["count"] >= 2
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/triad?format=text", timeout=5) as resp:
+            assert resp.status == 200
+            t_body = resp.read().decode("utf-8")
+            assert "[H1 HUMAN ACTION]" in t_body
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn.request("GET", "/api/triad", headers={"Host": f"evil.rebind:{port}"})
+        bad_resp = conn.getresponse()
+        bad_resp.read()
+        conn.close()
+        assert bad_resp.status == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+

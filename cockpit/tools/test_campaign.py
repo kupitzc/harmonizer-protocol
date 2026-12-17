@@ -472,3 +472,61 @@ def test_compact_board_keeps_every_decision(tmp_path, monkeypatch):
     result = mc.check(states, ["created_utc", "updated_utc", "updated_by"])
     assert result["exact"], mc.render(result)
     assert [s["states"] for s in result["split"]] == [["free", "needs finished work"], ["frozen", "held"]]
+
+
+def test_orchestration_lane_field_add_note_list_and_show(tmp_path, monkeypatch):
+    _workspace(tmp_path, monkeypatch)
+    code, out = run(
+        tmp_path,
+        "add",
+        "--repo",
+        "sample",
+        "--seat",
+        "neon",
+        "--coord",
+        "R6·T1",
+        "--title",
+        "Owner release decision",
+        "--id",
+        "h1-item",
+        "--lane",
+        "human_action",
+        "--as-of",
+        T0,
+    )
+    assert code == 0
+    assert out["item"]["lane"] == "human_action"
+
+    code2, _ = run(
+        tmp_path,
+        "add",
+        "--repo",
+        "sample",
+        "--seat",
+        "neon",
+        "--coord",
+        "R6·T2",
+        "--title",
+        "Internal AI sweep",
+        "--id",
+        "a3-item",
+        "--lane",
+        "ai_only",
+        "--as-of",
+        T0,
+    )
+    assert code2 == 0
+
+    code_l, listed = run(tmp_path, "list", "--repo", "sample", "--lane", "human_action", "--as-of", T0)
+    assert code_l == 0
+    assert [i["id"] for i in listed["items"]] == ["h1-item"]
+
+    code_n, noted = run(
+        tmp_path, "note", "a3-item", "--repo", "sample", "--seat", "neon", "--lane", "human_directed_ai", "--as-of", T0
+    )
+    assert code_n == 0
+    assert noted["item"]["lane"] == "human_directed_ai"
+
+    code_s, shown = run(tmp_path, "show", "a3-item", "--repo", "sample", "--as-of", T0)
+    assert code_s == 0
+    assert any("lane: human_directed_ai" in ln for ln in shown["lines"])

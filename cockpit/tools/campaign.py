@@ -40,6 +40,7 @@ import seat_flag as sf
 
 ITEM_SCHEMA = "harmonizer.campaign_item.v1"
 STATUSES = ("planned", "claimed", "in-progress", "review-needed", "blocked", "done", "dropped")
+LANES = ("human_action", "human_directed_ai", "ai_only")
 OPEN = ("planned", "claimed", "in-progress", "review-needed", "blocked")
 CLOSED = ("done", "dropped")
 GLYPH = {
@@ -68,7 +69,7 @@ LOCK_TIMEOUT_SECONDS = 5.0
 EXIT_PASS, EXIT_FAIL, EXIT_CONFLICT = 0, 1, 4
 
 TEXT_FIELDS = (
-    "title", "next_step", "blocked_on", "owner", "reviewer", "for_seat",
+    "title", "lane", "next_step", "blocked_on", "owner", "reviewer", "for_seat",
     "created_utc", "created_by", "updated_utc", "updated_by",
 )
 LIST_FIELDS = ("scopes", "not_seats", "depends_on", "links", "commits", "reviewed_commits")
@@ -152,6 +153,8 @@ def _read_item(path: Path, repo_id: str) -> dict:
         raise ValueError(f"Wrong schema or identity in campaign item {path.name}")
     if data.get("status") not in STATUSES:
         raise ValueError(f"Unknown status in campaign item {path.name}")
+    if data.get("lane") is not None and data.get("lane") not in LANES:
+        raise ValueError(f"Unknown lane in campaign item {path.name}")
     if any(data.get(k) is not None and not isinstance(data[k], str) for k in TEXT_FIELDS):
         raise ValueError(f"Invalid text field in campaign item {path.name}")
     for key in LIST_FIELDS:
@@ -830,6 +833,7 @@ def cmd_add(args: argparse.Namespace, root: Path) -> int:
             "title": args.title.strip(),
             "scopes": scopes,
             "status": status,
+            "lane": args.lane or None,
             "owner": owner,
             "reviewer": None,
             "for_seat": sf._seat(args.for_seat) if args.for_seat else None,
@@ -1024,10 +1028,12 @@ def _release(item, seat, ctx, when, args, items):
 
 def _note(item, seat, ctx, when, args, items):
     note = ""
-    if any(v is not None for v in (args.title, args.for_seat, args.not_seats, args.review)):
+    if any(v is not None for v in (args.title, args.for_seat, args.not_seats, args.review, getattr(args, "lane", None))):
         note = _require_owner(item, seat, args, "change")
     if args.title:
         item["title"] = args.title.strip()
+    if getattr(args, "lane", None) is not None:
+        item["lane"] = args.lane.strip() or None
     if args.for_seat is not None:
         item["for_seat"] = sf._seat(args.for_seat) if args.for_seat.strip() else None
     if args.not_seats is not None:
@@ -1102,6 +1108,7 @@ def cmd_list(args: argparse.Namespace, root: Path) -> int:
         i for i in sorted(items.values(), key=_sort_key)
         if (not args.status or i["status"] in args.status)
         and (not args.owner or i.get("owner") == args.owner)
+        and (not getattr(args, "lane", None) or i.get("lane") == args.lane)
         and (args.closed or i["status"] in OPEN)
     ]
     payload = {"status": "PASS", "action": "list",
@@ -1118,7 +1125,7 @@ def cmd_show(args: argparse.Namespace, root: Path) -> int:
         raise ValueError(f"No campaign item {args.id!r}. Run view to list items.")
     item = _read_item(path, ctx.repo_id)
     lines = [summary_line(item), f"title: {item['title']}"]
-    for key in ("owner", "reviewer", "for_seat", "next_step", "blocked_on", "created_utc", "updated_utc"):
+    for key in ("lane", "owner", "reviewer", "for_seat", "next_step", "blocked_on", "created_utc", "updated_utc"):
         if item.get(key):
             lines.append(f"{key}: {item[key]}")
     for key in ("not_seats", "depends_on", "links", "commits", "reviewed_commits"):
@@ -1253,6 +1260,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--id", help="Item ID (default from the first coordinate)")
     pa.add_argument("--next", help="Next concrete step")
     pa.add_argument("--status", default="planned", choices=[s for s in STATUSES if s not in CLOSED])
+    pa.add_argument("--lane", choices=LANES, help="Orchestration triad lane (human_action | human_directed_ai | ai_only)")
     pa.add_argument("--owner", help="Holding seat when recording work already under way")
     pa.add_argument("--why", help="What a blocked item waits on")
     pa.add_argument("--for", dest="for_seat", help="Only this seat may take it (e.g. colin for a sign-off)")
@@ -1286,6 +1294,7 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "note":
             pp.add_argument("--why", help="Update a blocked item's reason")
             pp.add_argument("--title")
+            pp.add_argument("--lane", choices=[*LANES, ""], help="Orchestration triad lane ('' clears)")
             pp.add_argument("--for", dest="for_seat", help="Only this seat may take it ('' clears)")
             pp.add_argument("--not", dest="not_seats", nargs="*", help="Seats that may not take it")
             pp.add_argument("--review", choices=["yes", "no"], help="Needs an independent read")
@@ -1302,6 +1311,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--closed", action="store_true", help="With --json, include done and dropped items")
     pl = sub.add_parser("list", parents=[common], help="One line per item")
     pl.add_argument("--status", nargs="*", choices=STATUSES)
+    pl.add_argument("--lane", choices=LANES, help="Filter by orchestration triad lane")
     pl.add_argument("--owner")
     pl.add_argument("--closed", action="store_true", help="Include done and dropped items")
     for sp in (pv, pl):

@@ -418,11 +418,43 @@ def _scan_campaigns(root: Path) -> dict[str, Any]:
                     "repo": pid,
                     "title": str(data.get("title") or data.get("summary") or p.stem)[:120],
                     "status": status,
+                    "lane": str(data.get("lane") or "").strip().lower() or None,
                     "owner": str(data.get("owner") or data.get("seat") or data.get("claimed_by") or "open"),
+                    "for_seat": str(data.get("for_seat") or "").strip().lower() or None,
+                    "needs_review": bool(data.get("needs_review", False)),
+                    "scopes": [str(s) for s in (data.get("scopes") or [])[:4]],
+                    "next_step": str(data.get("next_step") or "")[:140],
+                    "blocked_on": str(data.get("blocked_on") or "")[:140],
                     "updated_utc": str(data.get("updated_utc") or ""),
                 }
             )
     board_items.sort(key=lambda x: -_ts_epoch(x["updated_utc"]))
+
+    # Optional manual at-home checklist (generic, skipped if absent or symlinked)
+    at_home_items: list[dict[str, Any]] = []
+    at_home_path = root / "human-project-management" / "AT_HOME_PLANS.md"
+    if at_home_path.is_file() and not at_home_path.is_symlink():
+        try:
+            for idx, raw_ln in enumerate(
+                at_home_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1
+            ):
+                m = re.match(r"^\s*-\s*\[\s\]\s+(.+)$", raw_ln)
+                if not m:
+                    continue
+                clean_txt = re.sub(r"[*`]+", "", m.group(1)).strip()
+                if clean_txt:
+                    at_home_items.append(
+                        {
+                            "id": f"at-home-{idx}",
+                            "title": clean_txt[:120],
+                            "source": "AT_HOME_PLANS.md",
+                            "status": "manual",
+                        }
+                    )
+                if len(at_home_items) >= 20:
+                    break
+        except OSError:
+            pass
 
     # Also pull human-project-management hub projects & drop-box status (safe local read)
     hub_projects: list[dict[str, Any]] = []
@@ -457,7 +489,8 @@ def _scan_campaigns(root: Path) -> dict[str, Any]:
             pass
 
     return {
-        "board_items": board_items[:20],
+        "board_items": board_items[:60],
+        "at_home_items": at_home_items,
         "hub_projects": hub_projects,
         "inbox": inbox_status,
     }
@@ -604,16 +637,21 @@ def _scan_bus_interchange(root: Path, now: datetime) -> dict[str, Any]:
         hzm_dir = rpath / ".hzm"
         if rpath.is_dir() and not rpath.is_symlink() and hzm_dir.is_dir() and not hzm_dir.is_symlink():
             _add_channel_root(hzm_dir / "channels")
+    recent_files: list[tuple[float, str, Path]] = []
     for cdir in channel_dirs:
         cname = cdir.name
         for mp in cdir.glob("msg_*.json"):
+            if mp.is_symlink():
+                continue
             try:
-                mtime = datetime.fromtimestamp(mp.stat().st_mtime, tz=UTC)
+                st_mtime = mp.stat().st_mtime
+                mtime = datetime.fromtimestamp(st_mtime, tz=UTC)
             except OSError:
                 continue
             if mtime < cutoff_24h:
                 continue
             msgs_24h += 1
+            recent_files.append((st_mtime, cname, mp))
             if mtime >= cutoff_1h:
                 msgs_1h += 1
                 parts = mp.stem.split("_")
@@ -633,7 +671,254 @@ def _scan_bus_interchange(root: Path, now: datetime) -> dict[str, Any]:
         {"from": a, "to": b, "count_1h": cnt}
         for (a, b), cnt in sorted(pair_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
     ]
-    return {"msgs_1h": msgs_1h, "msgs_24h": msgs_24h, "recent_links": top_links}
+    # Read ONLY safe envelope headers (never message bodies) for top 12 newest 24h bus messages.
+    recent_headers: list[dict[str, Any]] = []
+    recent_files.sort(key=lambda t: -t[0])
+    for st_mtime, cname, mp in recent_files[:12]:
+        parts = mp.stem.split("_")
+        fallback_from = parts[3].lower() if len(parts) >= 5 else "seat"
+        fallback_utc = datetime.fromtimestamp(st_mtime, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        hdr: dict[str, Any] = {
+            "id": mp.stem[:40],
+            "from": fallback_from,
+            "channel": cname,
+            "repo": "",
+            "kind": "note",
+            "priority": "normal",
+            "subject": cname,
+            "utc": fallback_utc,
+        }
+        try:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                hdr["id"] = str(raw.get("id") or mp.stem)[:40]
+                hdr["from"] = str(raw.get("from") or raw.get("sender") or fallback_from)[:24]
+                hdr["channel"] = str(raw.get("channel") or raw.get("to") or cname)[:40]
+                hdr["repo"] = str(raw.get("repo_id") or raw.get("repo") or "")[:32]
+                hdr["kind"] = str(raw.get("kind") or "note")[:20]
+                hdr["priority"] = str(raw.get("priority") or "normal")[:12]
+                subj = str(raw.get("subject") or "").strip()
+                if subj:
+                    hdr["subject"] = subj[:100]
+                if raw.get("utc") or raw.get("created_utc"):
+                    hdr["utc"] = str(raw.get("utc") or raw.get("created_utc"))
+        except (OSError, ValueError):
+            pass
+        recent_headers.append(hdr)
+    return {
+        "msgs_1h": msgs_1h,
+        "msgs_24h": msgs_24h,
+        "recent_links": top_links,
+        "recent_headers": recent_headers,
+    }
+
+
+ORCHESTRATION_LANES = ("human_action", "human_directed_ai", "ai_only")
+_AI_SEAT_PREFIXES = (
+    "neon", "mira", "claude", "codex", "pip", "local", "gemini", "agy",
+    "gpt", "ollama", "writer", "reviewer", "auditor", "builder", "helper", "bot", "agent",
+)
+_HUMAN_CUES = (
+    "sign-off", "signoff", "human clearance", "human approval", "ready to send",
+    "sign-in", "close is left", "decide whether", "decision needed", "needs approval",
+)
+_AI_INTERNAL_CUES = ("sweep-", "-dyadic", "ablation-wording", "handoff", "internal")
+
+
+def _is_ai_seat_name(name: str, known_ai_seats: set[str]) -> bool:
+    low = (name or "").strip().lower()
+    if not low or low == "open":
+        return False
+    if low in known_ai_seats:
+        return True
+    return any(low == p or low.startswith(p + "-") or low.startswith(p + "_") for p in _AI_SEAT_PREFIXES)
+
+
+def _classify_campaign_lane(item: dict[str, Any], known_ai_seats: set[str]) -> tuple[str, str]:
+    """Classify a campaign item into the 3-lane orchestration triad `(lane, reason)`."""
+    explicit = str(item.get("lane") or "").strip().lower()
+    if explicit in ORCHESTRATION_LANES:
+        return explicit, "explicit"
+
+    human_env = (os.environ.get("HZM_HUMAN_SEAT") or "").strip().lower()
+    for_seat = str(item.get("for_seat") or "").strip().lower()
+    owner = str(item.get("owner") or "").strip().lower()
+    status = str(item.get("status") or "").strip().lower()
+    text_blob = " ".join(
+        str(item.get(k) or "") for k in ("id", "title", "next_step", "blocked_on")
+    ).lower()
+
+    # Lane 1 (H1): explicit human seat, blocked items, or sign-off / external-send clearance
+    if for_seat and (
+        for_seat in ("human", "owner", "lead", human_env)
+        or not _is_ai_seat_name(for_seat, known_ai_seats)
+    ):
+        return "human_action", f"for:{for_seat}"
+    if status == "blocked":
+        return "human_action", "blocked"
+    if any(cue in text_blob for cue in _HUMAN_CUES):
+        return "human_action", "clearance_or_send"
+
+    # Lane 3 (A3): directly targeted to an AI seat, actively in-flight AI work, or internal AI sweeps
+    if for_seat and _is_ai_seat_name(for_seat, known_ai_seats):
+        return "ai_only", f"for_ai:{for_seat}"
+    if status in ("in-progress", "in_progress", "claimed", "review-needed", "review_needed") and _is_ai_seat_name(owner, known_ai_seats):
+        return "ai_only", f"ai_{status}"
+    if any(cue in str(item.get("id") or "").lower() for cue in _AI_INTERNAL_CUES):
+        return "ai_only", "ai_internal"
+
+    # Lane 2 (H2): open AI-executable items awaiting human direction / go-ahead
+    return "human_directed_ai", "awaiting_direction"
+
+
+def format_triad_dense(triad: dict[str, Any]) -> str:
+    """Render an ultra-dense plain-text 3-lane orchestration brief for AI seats & quick scans."""
+    lanes = triad.get("lanes") or {}
+    h1 = lanes.get("human_action") or {}
+    h2 = lanes.get("human_directed_ai") or {}
+    a3 = lanes.get("ai_only") or {}
+
+    lines = [
+        f"=== HZM ORCHESTRATION TRIAD ({triad.get('schema_version', 'v1')}) ===",
+        f"[H1 HUMAN ACTION] {h1.get('count', 0)} items",
+    ]
+    for it in (h1.get("items") or [])[:12]:
+        lines.append(f"  - [{it.get('kind', 'board')}:{it.get('status', 'open')}] {it.get('id')} ({it.get('repo') or it.get('source', 'hub')}): {it.get('title')}")
+    if not (h1.get("items") or []):
+        lines.append("  (none)")
+
+    lines.append(f"[H2 AI EXECUTABLE · HUMAN DIRECTION/APPROVAL] {h2.get('count', 0)} items")
+    for it in (h2.get("items") or [])[:12]:
+        lines.append(f"  - [{it.get('status', 'open')}] {it.get('id')} ({it.get('repo')}): {it.get('title')}")
+    if not (h2.get("items") or []):
+        lines.append("  (none)")
+
+    lines.append(
+        f"[A3 AI-TO-AI ONLY] {a3.get('plan_count', 0)} plans | "
+        f"{a3.get('active_seat_count', 0)}/{len(a3.get('seats') or [])} seats active | "
+        f"{a3.get('freeze_count', 0)} locks | {a3.get('msgs_1h', 0)}/1h ({a3.get('msgs_24h', 0)}/24h) bus msgs"
+    )
+    for it in (a3.get("plans") or [])[:8]:
+        who = it.get("for_seat") or it.get("owner") or "ai"
+        lines.append(f"  * [plan:{it.get('status')}] {it.get('id')} ({who}): {it.get('title')}")
+    for fz in (a3.get("freezes") or [])[:6]:
+        ttl = f"{fz['ttl_min']}m" if fz.get("ttl_min") is not None else "locked"
+        lines.append(f"  * [lock:{fz.get('seat')} {ttl}] {fz.get('scope')}")
+    for msg in (a3.get("comms") or [])[:6]:
+        lines.append(f"  * [bus:{msg.get('from')}->{msg.get('channel')} {msg.get('kind')}] {msg.get('subject')}")
+    return "\n".join(lines)
+
+
+def _build_orchestration_triad(
+    campaigns: dict[str, Any],
+    seats: list[dict[str, Any]],
+    freezes: list[dict[str, Any]],
+    bus_stats: dict[str, Any],
+) -> dict[str, Any]:
+    """Assemble the canonical 3-lane dynamically collapsible project management triad."""
+    known_ai_seats = {str(s.get("seat") or "").strip().lower() for s in seats if s.get("seat")}
+    h1_items: list[dict[str, Any]] = []
+    h2_items: list[dict[str, Any]] = []
+    a3_plans: list[dict[str, Any]] = []
+
+    # 1. Surface pending drop-box & blocked seats into Lane 1 (H1)
+    inbox = campaigns.get("inbox") or {}
+    if inbox.get("state") == "PENDING":
+        h1_items.append(
+            {
+                "id": "inbox-pending",
+                "kind": "inbox",
+                "repo": "hub",
+                "title": f"Drop-box pending: {inbox.get('file', 'inbox')} ({inbox.get('pending_lines', 0)} lines, {inbox.get('directive_count', 0)} directives)",
+                "status": "pending",
+                "owner": "human",
+                "reason": "inbox_pending",
+                "updated_utc": str(inbox.get("last_dispatch_utc") or ""),
+            }
+        )
+    for s in seats:
+        if s.get("phase") == "blocked":
+            h1_items.append(
+                {
+                    "id": f"seat-blocked-{s.get('seat')}-{s.get('repo_id')}",
+                    "kind": "seat_blocked",
+                    "repo": str(s.get("repo_id") or ""),
+                    "title": f"Blocked seat {s.get('seat')} @ {s.get('repo_id')}: {s.get('task') or s.get('knows_up_to') or 'needs unblock'}",
+                    "status": "blocked",
+                    "owner": str(s.get("seat") or ""),
+                    "reason": "seat_blocked",
+                    "updated_utc": str(s.get("updated_utc") or ""),
+                }
+            )
+
+    # 2. Classify campaign board items across H1 / H2 / A3
+    for raw in campaigns.get("board_items") or []:
+        lane, reason = _classify_campaign_lane(raw, known_ai_seats)
+        row = {**raw, "kind": "campaign", "lane": lane, "lane_reason": reason}
+        if lane == "human_action":
+            h1_items.append(row)
+        elif lane == "ai_only":
+            a3_plans.append(row)
+        else:
+            h2_items.append(row)
+
+    # 3. Surface manual at-home checklist items into Lane 1 (H1)
+    for ah in campaigns.get("at_home_items") or []:
+        h1_items.append(
+            {
+                "id": ah["id"],
+                "kind": "at_home",
+                "repo": "desk",
+                "source": ah.get("source", "AT_HOME_PLANS.md"),
+                "title": ah["title"],
+                "status": "manual",
+                "owner": "human",
+                "reason": "at_home_checklist",
+                "updated_utc": "",
+            }
+        )
+
+    comms = list(bus_stats.get("recent_headers") or [])
+    active_seats = sum(1 for s in seats if s.get("phase") == "active")
+    triad: dict[str, Any] = {
+        "schema_version": "harmonizer.orchestration_triad.v1",
+        "lanes": {
+            "human_action": {
+                "code": "H1",
+                "title": "ACTIVE HUMAN INTERVENTION REQUIRED",
+                "default_collapsed": len(h1_items) == 0,
+                "count": len(h1_items),
+                "items": h1_items,
+            },
+            "human_directed_ai": {
+                "code": "H2",
+                "title": "AI EXECUTABLE · HUMAN DIRECTION & APPROVAL",
+                "default_collapsed": len(h2_items) == 0,
+                "count": len(h2_items),
+                "items": h2_items,
+                "hub_projects": list(campaigns.get("hub_projects") or []),
+            },
+            "ai_only": {
+                "code": "A3",
+                "title": "AI-TO-AI ONLY PLANS & COMMUNICATIONS",
+                "default_collapsed": True,
+                "count": len(a3_plans) + len(freezes) + len(comms),
+                "plan_count": len(a3_plans),
+                "freeze_count": len(freezes),
+                "active_seat_count": active_seats,
+                "seat_count": len(seats),
+                "msgs_1h": int(bus_stats.get("msgs_1h") or 0),
+                "msgs_24h": int(bus_stats.get("msgs_24h") or 0),
+                "recent_links": list(bus_stats.get("recent_links") or []),
+                "plans": a3_plans,
+                "freezes": list(freezes),
+                "seats": list(seats),
+                "comms": comms,
+            },
+        },
+    }
+    triad["dense_summary"] = format_triad_dense(triad)
+    return triad
 
 
 def _build_signal_graph(
@@ -1036,6 +1321,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
 
     bus_stats = c.get_or_compute("bus_interchange", 5.0, lambda: _scan_bus_interchange(root, datetime.now(UTC)))
     signal_graph = _build_signal_graph(root, seats, freezes, campaigns, free_cards, bus_stats)
+    triad = _build_orchestration_triad(campaigns, seats, freezes, bus_stats)
 
     def _probe_goldwave() -> dict[str, Any]:
         gw_url = os.environ.get("HZM_GOLDWAVE_URL", "http://127.0.0.1:8788").rstrip("/")
@@ -1073,6 +1359,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         "seats": seats,
         "freezes": freezes,
         "campaigns": campaigns,
+        "triad": triad,
         "signal_graph": signal_graph,
         "goldwave_fabric": goldwave_fabric,
         "publish": {
@@ -1304,22 +1591,57 @@ HUD_HTML = r"""<!DOCTYPE html>
   }
   .cal-btn:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
 
-  /* Middle Split Grid: Campaigns + Seat Radar */
-  .mid-grid {
-    display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 12px; margin-top: 14px;
+  /* Dynamically Collapsible 3-Lane Project Management Triad */
+  .triad-stack { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+  .triad-human-grid {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: start;
   }
-  @media (max-width: 980px) { .mid-grid { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 980px) { .triad-human-grid { grid-template-columns: minmax(0, 1fr); } }
 
-  .panel {
-    min-width: 0; overflow: hidden;
-    border-radius: 14px; padding: 14px 16px;
+  .triad-pane {
+    min-width: 0; overflow: hidden; border-radius: 14px;
     background: var(--panel); border: 1px solid var(--border);
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
   }
-  .panel-head {
-    display: flex; justify-content: space-between; align-items: center; gap: 8px;
-    margin-bottom: 10px; font-family: var(--mono); font-size: 12px; font-weight: 700; letter-spacing: 0.08em;
+  .triad-pane.lane-h1 { border-color: rgba(245, 158, 11, 0.34); box-shadow: 0 0 22px rgba(245, 158, 11, 0.06); }
+  .triad-pane.lane-h2 { border-color: rgba(20, 241, 217, 0.28); }
+  .triad-pane.lane-a3 { border-color: rgba(192, 132, 252, 0.22); }
+  .triad-pane.collapsed .triad-body { display: none; }
+
+  .triad-toggle {
+    width: 100%; border: 0; cursor: pointer; text-align: left; color: var(--text);
+    background: rgba(255, 255, 255, 0.025); padding: 11px 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-family: var(--mono); font-size: 11.5px; font-weight: 700; letter-spacing: 0.07em;
+  }
+  .triad-toggle:hover { filter: brightness(1.16); }
+  .triad-pane.lane-h1 .triad-toggle { background: linear-gradient(90deg, rgba(245,158,11,0.12), rgba(239,68,68,0.06)); }
+  .triad-pane.lane-h2 .triad-toggle { background: linear-gradient(90deg, rgba(20,241,217,0.10), rgba(56,189,248,0.05)); }
+  .triad-pane.lane-a3 .triad-toggle {
+    padding: 8px 14px; font-size: 10.5px; color: var(--muted);
+    background: linear-gradient(90deg, rgba(192,132,252,0.07), rgba(148,163,184,0.04));
+  }
+  .triad-pane.lane-a3:not(.collapsed) .triad-toggle { color: var(--text); }
+  .triad-code {
+    display: inline-block; padding: 1px 6px; border-radius: 5px; margin-right: 6px; font-size: 10px;
+    background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12);
+  }
+  .triad-meta { font-size: 10.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 8px; }
+  .triad-body { padding: 10px 14px 12px; border-top: 1px solid var(--border); }
+
+  .a3-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 1100px) { .a3-grid { grid-template-columns: minmax(0, 1fr); } }
+  .a3-col {
+    min-width: 0; border-radius: 10px; padding: 10px 11px;
+    background: rgba(255,255,255,0.02); border: 1px solid rgba(148,163,184,0.1);
+  }
+  .a3-subhead {
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    margin-bottom: 8px; font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    letter-spacing: 0.07em; color: var(--muted);
   }
   .list-scroll { max-height: 290px; overflow-y: auto; padding-right: 4px; }
+  .list-scroll.dense { max-height: 220px; }
   .list-scroll::-webkit-scrollbar { width: 5px; }
   .list-scroll::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.22); border-radius: 4px; }
 
@@ -1514,21 +1836,51 @@ HUD_HTML = r"""<!DOCTYPE html>
         </div>
       </section>
 
-      <section class="mid-grid">
-        <div class="panel">
-          <div class="panel-head">
-            <span>ACTIVE CAMPAIGNS &amp; FREEZES</span>
-            <span id="campCount" style="color:var(--teal)">--</span>
+      <section class="triad-stack" id="pmTriad" aria-label="3-Lane Orchestration Triad">
+        <div class="triad-human-grid">
+          <div class="triad-pane lane-h1" id="paneHuman">
+            <button class="triad-toggle" id="toggleHuman" type="button" aria-expanded="true">
+              <span><span class="triad-code" style="color:var(--amber)">H1</span>ACTIVE HUMAN INTERVENTION REQUIRED</span>
+              <span class="triad-meta"><span id="humanCount" style="color:var(--amber)">--</span><span id="humanChev">▴</span></span>
+            </button>
+            <div class="triad-body">
+              <div class="list-scroll" id="humanList"></div>
+            </div>
           </div>
-          <div class="list-scroll" id="campaignList"></div>
-          <div class="hub-chips" id="hubChips"></div>
+
+          <div class="triad-pane lane-h2" id="paneDirected">
+            <button class="triad-toggle" id="toggleDirected" type="button" aria-expanded="true">
+              <span><span class="triad-code" style="color:var(--teal)">H2</span>AI EXECUTABLE · HUMAN DIRECTION &amp; APPROVAL</span>
+              <span class="triad-meta"><span id="campCount" style="color:var(--teal)">--</span><span id="directedChev">▴</span></span>
+            </button>
+            <div class="triad-body">
+              <div class="list-scroll" id="campaignList"></div>
+              <div class="hub-chips" id="hubChips"></div>
+            </div>
+          </div>
         </div>
-        <div class="panel">
-          <div class="panel-head">
-            <span>LIVE SEAT RADAR</span>
-            <span id="seatCount" style="color:var(--lavender)">--</span>
+
+        <div class="triad-pane lane-a3 collapsed" id="paneAiOnly">
+          <button class="triad-toggle" id="toggleAiOnly" type="button" aria-expanded="false">
+            <span><span class="triad-code" style="color:var(--lavender)">A3</span>AI-TO-AI ONLY PLANS &amp; COMMUNICATIONS</span>
+            <span class="triad-meta"><span id="aiOnlySummary" style="color:var(--lavender)">-- · CLICK TO EXPAND</span><span id="aiOnlyChev">▾</span></span>
+          </button>
+          <div class="triad-body">
+            <div class="a3-grid">
+              <div class="a3-col">
+                <div class="a3-subhead"><span>AI PLANS &amp; LOCKS</span><span id="aiPlanCount" style="color:var(--lavender)">--</span></div>
+                <div class="list-scroll dense" id="aiPlanList"></div>
+              </div>
+              <div class="a3-col">
+                <div class="a3-subhead"><span>LIVE SEAT RADAR</span><span id="seatCount" style="color:var(--lavender)">--</span></div>
+                <div class="list-scroll dense" id="seatList"></div>
+              </div>
+              <div class="a3-col">
+                <div class="a3-subhead"><span>AI-TO-AI BUS HEADERS</span><span id="aiBusCount" style="color:var(--aqua)">--</span></div>
+                <div class="list-scroll dense" id="aiBusList"></div>
+              </div>
+            </div>
           </div>
-          <div class="list-scroll" id="seatList"></div>
         </div>
       </section>
 
@@ -1598,6 +1950,7 @@ const SEAT_COLORS = {
 };
 let activeCalPlatform = null;
 let calInputMode = "remaining"; // "remaining" | "used"
+const userToggledPanes = {}; // remembers explicit clicks on paneHuman / paneDirected / paneAiOnly
 let latestFlowGraph = null;
 let flowTargetFps = 60;
 const FLOW_FPS_CYCLE = [60, 30, 15, 5, 0];
@@ -1694,41 +2047,134 @@ function renderFrontier(cards) {
   }).join("");
 }
 
-function renderCampaigns(data) {
-  const list = document.getElementById("campaignList");
-  const freezes = data.freezes || [];
-  const items = (data.campaigns && data.campaigns.board_items) || [];
-  document.getElementById("campCount").textContent = `${items.length} OPEN · ${freezes.length} LOCKS`;
+function applyPaneCollapsed(paneId, btnId, chevId, shouldCollapse) {
+  const pane = document.getElementById(paneId);
+  const btn = document.getElementById(btnId);
+  const chev = document.getElementById(chevId);
+  if (!pane) return;
+  pane.classList.toggle("collapsed", !!shouldCollapse);
+  if (btn) btn.setAttribute("aria-expanded", shouldCollapse ? "false" : "true");
+  if (chev) chev.textContent = shouldCollapse ? "▾" : "▴";
+}
 
-  let html = "";
-  for (const f of freezes) {
-    html += `<div class="row-item" style="--row-accent:${seatColor(f.seat)}">
-      <div class="row-main">
-        <div class="row-title">🔒 FREEZE: ${esc(f.scope)}</div>
-        <div class="row-desc">Held by seat ${esc(f.seat)}</div>
-      </div>
-      <div class="row-right"><span class="tag tag-active">${f.ttl_min !== null ? f.ttl_min + "m TTL" : "LOCKED"}</span></div>
-    </div>`;
-  }
-  for (const it of items) {
-    html += `<div class="row-item" style="--row-accent:${seatColor(it.owner)}">
-      <div class="row-main">
-        <div class="row-title">${esc(it.title)}</div>
-        <div class="row-desc">${esc(it.repo)} · ${esc(it.id)} · owner: ${esc(it.owner)}</div>
-      </div>
-      <div class="row-right"><span class="tag tag-idle">${esc(it.status)}</span><div>${fmtRelTime(it.updated_utc)}</div></div>
-    </div>`;
-  }
-  if (!html) {
-    html = `<div style="font-family:var(--mono);font-size:11px;color:var(--muted);padding:10px 4px;">No active locks or open board items.</div>`;
-  }
-  list.innerHTML = html;
+function toggleTriadPane(paneId, btnId, chevId) {
+  const pane = document.getElementById(paneId);
+  if (!pane) return;
+  const nextCollapsed = !pane.classList.contains("collapsed");
+  userToggledPanes[paneId] = nextCollapsed;
+  applyPaneCollapsed(paneId, btnId, chevId, nextCollapsed);
+}
 
-  const hubs = (data.campaigns && data.campaigns.hub_projects) || [];
+function renderTriad(data) {
+  const triad = data.triad || {};
+  const lanes = triad.lanes || {};
+  const h1 = lanes.human_action || { items: [], count: 0, default_collapsed: true };
+  const h2 = lanes.human_directed_ai || { items: [], count: 0, hub_projects: [], default_collapsed: true };
+  const a3 = lanes.ai_only || { plans: [], freezes: [], seats: [], comms: [], plan_count: 0, freeze_count: 0, active_seat_count: 0, seat_count: 0, msgs_1h: 0, msgs_24h: 0, default_collapsed: true };
+
+  // Dynamic auto-collapse unless user explicitly toggled a pane
+  if (userToggledPanes.paneHuman === undefined) {
+    applyPaneCollapsed("paneHuman", "toggleHuman", "humanChev", !!h1.default_collapsed);
+  }
+  if (userToggledPanes.paneDirected === undefined) {
+    applyPaneCollapsed("paneDirected", "toggleDirected", "directedChev", !!h2.default_collapsed);
+  }
+  if (userToggledPanes.paneAiOnly === undefined) {
+    applyPaneCollapsed("paneAiOnly", "toggleAiOnly", "aiOnlyChev", true); // Always starts densely collapsed
+  }
+
+  // Lane 1 (H1): Active Human Intervention Required
+  const h1List = document.getElementById("humanList");
+  document.getElementById("humanCount").textContent = h1.count ? `${h1.count} NEED YOU` : "0 · ALL CLEAR";
+  if (h1List) {
+    h1List.innerHTML = (h1.items || []).length
+      ? h1.items.map(it => {
+          const isUrgent = it.status === "blocked" || it.kind === "seat_blocked" || it.kind === "inbox";
+          const accent = isUrgent ? "#ef4444" : "#f59e0b";
+          const tcls = isUrgent ? "tag-blocked" : "tag-active";
+          const sub = [it.repo || it.source || "", it.id || "", it.blocked_on || it.next_step || it.lane_reason || ""].filter(Boolean).join(" · ");
+          return `<div class="row-item" style="--row-accent:${accent}">
+            <div class="row-main">
+              <div class="row-title">${esc(it.title)}</div>
+              <div class="row-desc" title="${esc(sub)}">${esc(sub)}</div>
+            </div>
+            <div class="row-right"><span class="tag ${tcls}">${esc(it.status || it.kind)}</span><div>${fmtRelTime(it.updated_utc)}</div></div>
+          </div>`;
+        }).join("")
+      : `<div style="font-family:var(--mono);font-size:11px;color:var(--muted);padding:8px 4px;">Nothing waiting on active human intervention.</div>`;
+  }
+
+  // Lane 2 (H2): AI Executable with Human Direction & Approval
+  const h2List = document.getElementById("campaignList");
+  document.getElementById("campCount").textContent = `${h2.count || 0} READY FOR GO`;
+  if (h2List) {
+    h2List.innerHTML = (h2.items || []).length
+      ? h2.items.map(it => {
+          const sub = [it.repo, it.id, it.next_step || `owner: ${it.owner}`].filter(Boolean).join(" · ");
+          return `<div class="row-item" style="--row-accent:${seatColor(it.owner)}">
+            <div class="row-main">
+              <div class="row-title">${esc(it.title)}</div>
+              <div class="row-desc" title="${esc(sub)}">${esc(sub)}</div>
+            </div>
+            <div class="row-right"><span class="tag tag-idle">${esc(it.status)}</span><div>${fmtRelTime(it.updated_utc)}</div></div>
+          </div>`;
+        }).join("")
+      : `<div style="font-family:var(--mono);font-size:11px;color:var(--muted);padding:8px 4px;">No queued AI-executable items awaiting direction.</div>`;
+  }
+  const hubs = h2.hub_projects || (data.campaigns && data.campaigns.hub_projects) || [];
   document.getElementById("hubChips").innerHTML = hubs.map(h =>
     `<span class="hub-chip"><span>${esc(h.slug)}</span> · ${esc(h.status)}</span>`
   ).join("");
+
+  // Lane 3 (A3): AI-to-AI Only Plans & Communications (densely collapsed by default)
+  const a3Open = !document.getElementById("paneAiOnly")?.classList.contains("collapsed");
+  document.getElementById("aiOnlySummary").textContent =
+    `${a3.plan_count || 0} PLANS · ${a3.active_seat_count || 0}/${a3.seat_count || 0} SEATS · ${a3.freeze_count || 0} LOCKS · ${a3.msgs_24h || 0} MSGS (24H) · ${a3Open ? "COLLAPSE" : "EXPAND"}`;
+  document.getElementById("aiPlanCount").textContent = `${a3.plan_count || 0}P · ${a3.freeze_count || 0}L`;
+
+  const aiPlanEl = document.getElementById("aiPlanList");
+  if (aiPlanEl) {
+    let pHtml = "";
+    for (const f of (a3.freezes || [])) {
+      pHtml += `<div class="row-item" style="--row-accent:${seatColor(f.seat)}">
+        <div class="row-main">
+          <div class="row-title">🔒 ${esc(f.scope)}</div>
+          <div class="row-desc">Lock held by ${esc(f.seat)}</div>
+        </div>
+        <div class="row-right"><span class="tag tag-active">${f.ttl_min !== null ? f.ttl_min + "m" : "LOCK"}</span></div>
+      </div>`;
+    }
+    for (const it of (a3.plans || [])) {
+      const who = it.for_seat || it.owner || "ai";
+      pHtml += `<div class="row-item" style="--row-accent:${seatColor(who)}">
+        <div class="row-main">
+          <div class="row-title">${esc(it.title)}</div>
+          <div class="row-desc">${esc(it.repo)} · ${esc(it.id)} · ${esc(who)}</div>
+        </div>
+        <div class="row-right"><span class="tag tag-idle">${esc(it.status)}</span><div>${fmtRelTime(it.updated_utc)}</div></div>
+      </div>`;
+    }
+    aiPlanEl.innerHTML = pHtml || `<div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);padding:6px 2px;">No internal AI plans or active locks.</div>`;
+  }
+
+  renderSeats(a3.seats || data.seats || []);
+
+  const busEl = document.getElementById("aiBusList");
+  document.getElementById("aiBusCount").textContent = `${a3.msgs_1h || 0}/1H · ${a3.msgs_24h || 0}/24H`;
+  if (busEl) {
+    busEl.innerHTML = (a3.comms || []).length
+      ? a3.comms.map(m => `<div class="row-item" style="--row-accent:${seatColor(m.from)}">
+          <div class="row-main">
+            <div class="row-title"><span style="color:${seatColor(m.from)}">${esc(m.from)}</span> → ${esc(m.channel)}</div>
+            <div class="row-desc" title="${esc(m.subject)}">${esc(m.subject)}</div>
+          </div>
+          <div class="row-right"><span class="tag tag-idle">${esc(m.kind)}</span><div>${fmtRelTime(m.utc)}</div></div>
+        </div>`).join("")
+      : `<div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);padding:6px 2px;">No seat-to-seat bus messages in last 24h.</div>`;
+  }
 }
+
+function renderCampaigns(data) { renderTriad(data); }
 
 function renderSeats(seats) {
   const list = document.getElementById("seatList");
@@ -1891,8 +2337,7 @@ async function refresh() {
     renderSystemRail(data.system || {}, data.gpu || {});
     renderFrontier(data.frontier || []);
     updateFlowGraph(data.signal_graph || null);
-    renderCampaigns(data);
-    renderSeats(data.seats || []);
+    renderTriad(data);
     renderGoldwaveFabric(data.goldwave_fabric || {});
     renderFreeSwarm(data.free_swarm || {});
     renderPublish(data.publish || {});
@@ -2177,6 +2622,12 @@ document.getElementById("calSave").addEventListener("click", async () => {
   }
 });
 
+document.getElementById("toggleHuman")?.addEventListener("click", () => toggleTriadPane("paneHuman", "toggleHuman", "humanChev"));
+document.getElementById("toggleDirected")?.addEventListener("click", () => toggleTriadPane("paneDirected", "toggleDirected", "directedChev"));
+document.getElementById("toggleAiOnly")?.addEventListener("click", () => {
+  toggleTriadPane("paneAiOnly", "toggleAiOnly", "aiOnlyChev");
+  refresh();
+});
 document.getElementById("beastToggle").addEventListener("click", () => {
   document.getElementById("beastDrawer").classList.toggle("open");
   refresh();
@@ -2281,6 +2732,27 @@ def make_handler(
             if path == "/api/graph":
                 tel = collect_telemetry(root, cache=cache)
                 self._send_json(200, {"utc": tel["utc"], "signal_graph": tel["signal_graph"]})
+                return
+            if path == "/api/triad":
+                tel = collect_telemetry(root, cache=cache)
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if qs.get("format", [""])[0].lower() == "text":
+                    raw_txt = (str(tel["triad"].get("dense_summary") or "") + "\n").encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(raw_txt)))
+                    self.end_headers()
+                    self.wfile.write(raw_txt)
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "utc": tel["utc"],
+                        "workspace_name": tel["workspace_name"],
+                        "triad": tel["triad"],
+                    },
+                )
                 return
             if path == "/api/alloc.md":
                 snap = alloc_watch.write_live_snapshot(root)
@@ -2947,6 +3419,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port to listen on (default: 8787).")
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab on start.")
     ap.add_argument("--once", action="store_true", help="Print live JSON telemetry snapshot once and exit.")
+    ap.add_argument("--triad", action="store_true", help="Print dense 3-lane orchestration triad (H1/H2/A3) and exit.")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output for --triad.")
     ap.add_argument("--detach", action="store_true", help="Launch silently in the background and return.")
     ap.add_argument("--foreground", "--fg", action="store_true", help="Run in the current foreground console.")
     ap.add_argument("--stop", action="store_true", help="Stop the background HUD daemon.")
@@ -2962,6 +3436,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.once:
         print(json.dumps(collect_telemetry(root), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.triad:
+        tel = collect_telemetry(root)
+        if args.as_json:
+            print(json.dumps({"utc": tel["utc"], "workspace_name": tel["workspace_name"], "triad": tel["triad"]}, indent=2, ensure_ascii=False))
+        else:
+            print(tel["triad"]["dense_summary"])
         return 0
 
     if args.stop:

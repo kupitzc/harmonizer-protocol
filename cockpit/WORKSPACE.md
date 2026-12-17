@@ -182,14 +182,23 @@ python -B tools/campaign_inbox.py dispatch --purge # deliberate interactive clea
 
 Every dispatch runs end-to-end under `.inbox.lock`, archives exact raw bytes under `human-project-management/archive/`, appends project blocks to `projects/<slug>/HUMAN_NOTES.md`, delivers each seat directive at most once to `seat_bus.py` (`_global` `inbox--<seat>`) via durable delivery IDs, refreshes `human-project-management/INDEX.md`, and on `--purge` clears the buffer in place only when the file bytes still match the archived snapshot.
 
-## Live RGB allocation & campaign HUD (`cockpit_hud.py`)
+## Live RGB allocation & 3-lane orchestration HUD (`cockpit_hud.py`)
 
-Monitor frontier vendor pools (`google` / Antigravity, `gemini_app`, `openai`, `anthropic`, and local GPU / Ollama), active seat flags, matrix freezes, campaign hubs, publish channel readiness, and the expandable 11-vendor free-compute swarmer drawer from a zero-dependency loopback dashboard (`http://127.0.0.1:8787/`):
+Monitor frontier vendor pools (`google` / Antigravity, `gemini_app`, `openai`, `anthropic`, and local GPU / Ollama), the dynamically collapsible **3-Lane Orchestration Triad**, publish channel readiness, and the expandable 11-vendor free-compute swarmer drawer from a zero-dependency loopback dashboard (`http://127.0.0.1:8787/`):
 
 ```sh
 python -B tools/cockpit_hud.py
 python -B tools/cockpit_hud.py --once
+python -B tools/cockpit_hud.py --triad        # ultra-dense H1/H2/A3 campaign orchestration brief
+python -B tools/cockpit_hud.py --triad --json
 ```
+
+**3-Lane Orchestration Triad (`harmonizer.orchestration_triad.v1`, also served at `GET /api/triad` and `?format=text`):**
+- **`H1` (`human_action`) — Active Human Intervention Required:** Human sign-offs, blocked decisions, pending drop-box notes, blocked seats, and manual desk checklists (`human-project-management/AT_HOME_PLANS.md`). Dynamically auto-collapses when empty.
+- **`H2` (`human_directed_ai`) — AI Executable with Human Direction & Approval:** Queued AI-executable campaign work and registered hub projects awaiting owner direction or go-ahead.
+- **`A3` (`ai_only`) — AI-to-AI Only Plans & Communications:** Starts **densely collapsed** by default so the operator sees a clean single bar unless inspecting internals. Expands to AI-targeted plans, active `matrix_freezes` leases, live seat radar, and safe `seat_bus` envelope headers (never exposing message bodies).
+
+Campaign items may declare their lane explicitly via `campaign.py add/note --lane human_action|human_directed_ai|ai_only` (and filter via `campaign.py list --lane ...`); omitted lanes classify deterministically from `for_seat`, `status`, and clearance cues.
 
 Loopback-only by default, CSRF-protected for inline `alloc_watch.py` anchor + burn-budget calibration, zero external CDN calls, and auto-paused whenever the browser tab is hidden. Every HUD calibration click and every big-task `seat_flag.py start`/`stop` (`--mode beast`, `--mode do-it-right`, or explicit `--alloc-track`/`--alloc-pct` — silent by default on routine `gsd` turns to avoid token churn) updates both `alloc_state.json` and `audit_lane/LIVE_ALLOC.md` (also served at `/api/alloc.md`).
 
