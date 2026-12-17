@@ -52,6 +52,7 @@ from typing import Any
 
 import alloc_watch
 import campaign_inbox
+import cross_invoke
 import free_swarm
 import hzm_paths
 import matrix_freeze
@@ -806,6 +807,11 @@ def format_triad_dense(triad: dict[str, Any]) -> str:
         lines.append(f"  * [lock:{fz.get('seat')} {ttl}] {fz.get('scope')}")
     for msg in (a3.get("comms") or [])[:6]:
         lines.append(f"  * [bus:{msg.get('from')}->{msg.get('channel')} {msg.get('kind')}] {msg.get('subject')}")
+    sh = a3.get("seat_health") or {}
+    sh_seats = sh.get("seats") or {}
+    if sh_seats:
+        wake_bits = [f"{k}={v.get('state')}({v.get('active_driver')})" for k, v in sh_seats.items()]
+        lines.append(f"  * [wake] {' | '.join(wake_bits)}")
     return "\n".join(lines)
 
 
@@ -814,6 +820,7 @@ def _build_orchestration_triad(
     seats: list[dict[str, Any]],
     freezes: list[dict[str, Any]],
     bus_stats: dict[str, Any],
+    seat_health: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the canonical 3-lane dynamically collapsible project management triad."""
     known_ai_seats = {str(s.get("seat") or "").strip().lower() for s in seats if s.get("seat")}
@@ -862,7 +869,7 @@ def _build_orchestration_triad(
         else:
             h2_items.append(row)
 
-    # 3. Surface manual at-home checklist items into Lane 1 (H1)
+    # 3. Surface manual at-home checklist items & offline vendor integrations into Lane 1 (H1)
     for ah in campaigns.get("at_home_items") or []:
         h1_items.append(
             {
@@ -877,6 +884,21 @@ def _build_orchestration_triad(
                 "updated_utc": "",
             }
         )
+    for seat_id, info in ((seat_health or {}).get("seats") or {}).items():
+        if info.get("needs_human_recovery"):
+            h1_items.append(
+                {
+                    "id": f"vendor-offline-{seat_id}",
+                    "kind": "vendor_recovery",
+                    "repo": str(info.get("vendor") or seat_id),
+                    "title": f"Recover offline seat {seat_id} ({info.get('label', seat_id)})",
+                    "next_step": str(info.get("human_recovery_hint") or ""),
+                    "status": "offline",
+                    "owner": "human",
+                    "reason": "vendor_offline",
+                    "updated_utc": str((seat_health or {}).get("utc") or ""),
+                }
+            )
 
     comms = list(bus_stats.get("recent_headers") or [])
     active_seats = sum(1 for s in seats if s.get("phase") == "active")
@@ -914,6 +936,7 @@ def _build_orchestration_triad(
                 "freezes": list(freezes),
                 "seats": list(seats),
                 "comms": comms,
+                "seat_health": seat_health or {"seats": {}, "services": {}},
             },
         },
     }
@@ -1320,8 +1343,9 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
     )
 
     bus_stats = c.get_or_compute("bus_interchange", 5.0, lambda: _scan_bus_interchange(root, datetime.now(UTC)))
+    seat_health = c.get_or_compute("seat_health", 15.0, lambda: cross_invoke.probe_seat_health(root, include_services=True))
     signal_graph = _build_signal_graph(root, seats, freezes, campaigns, free_cards, bus_stats)
-    triad = _build_orchestration_triad(campaigns, seats, freezes, bus_stats)
+    triad = _build_orchestration_triad(campaigns, seats, freezes, bus_stats, seat_health=seat_health)
 
     def _probe_goldwave() -> dict[str, Any]:
         gw_url = os.environ.get("HZM_GOLDWAVE_URL", "http://127.0.0.1:8788").rstrip("/")
@@ -1360,6 +1384,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         "freezes": freezes,
         "campaigns": campaigns,
         "triad": triad,
+        "seat_health": seat_health,
         "signal_graph": signal_graph,
         "goldwave_fabric": goldwave_fabric,
         "publish": {
@@ -1880,6 +1905,14 @@ HUD_HTML = r"""<!DOCTYPE html>
                 <div class="list-scroll dense" id="aiBusList"></div>
               </div>
             </div>
+            <div class="hub-chips" id="wakeStrip" style="align-items:center;justify-content:space-between;">
+              <div class="pub-chips" id="wakeChips"></div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="qpill" type="button" onclick="recoverLocal('reprobe')" title="Re-discover installed vendor CLIs (e.g. after Codex Desktop updates)">REPROBE CLIS</button>
+                <button class="qpill" type="button" onclick="recoverLocal('ollama')" title="Restart local Ollama server (:11434) if offline">WAKE OLLAMA</button>
+                <button class="qpill" type="button" onclick="recoverLocal('goldwave')" title="Restart local Goldwave memory daemon (:8788) if offline">WAKE GOLDWAVE</button>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -2171,6 +2204,15 @@ function renderTriad(data) {
           <div class="row-right"><span class="tag tag-idle">${esc(m.kind)}</span><div>${fmtRelTime(m.utc)}</div></div>
         </div>`).join("")
       : `<div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);padding:6px 2px;">No seat-to-seat bus messages in last 24h.</div>`;
+  }
+
+  const wakeEl = document.getElementById("wakeChips");
+  if (wakeEl) {
+    const sh = (a3.seat_health && a3.seat_health.seats) || {};
+    wakeEl.innerHTML = Object.entries(sh).map(([k, v]) => {
+      const lcls = v.state === "ONLINE" ? "led-ready" : (v.state === "CLI_READY" || v.state === "DEGRADED_FALLBACK") ? "led-intent_only" : "led-other";
+      return `<span class="pchip" title="${esc(v.human_recovery_hint || "")}"><span class="led ${lcls}"></span>${esc(k.toUpperCase())} ${esc(v.state)} (${esc(v.active_driver)})</span>`;
+    }).join("");
   }
 }
 
@@ -2570,6 +2612,15 @@ window.quickCal = async function(platform, pct, resetHours) {
   if (resp.ok) await refresh();
 };
 
+window.recoverLocal = async function(target) {
+  const resp = await fetch("/api/recover", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-HZM-Token": CSRF_TOKEN },
+    body: JSON.stringify({ target }),
+  });
+  if (resp.ok) await refresh();
+};
+
 window.openCal = function(platform, label, currentPct) {
   activeCalPlatform = platform;
   document.getElementById("calTitle").textContent = `Calibrate ${label}`;
@@ -2781,6 +2832,29 @@ def make_handler(
                 )
                 if shutdown_cb is not None:
                     threading.Thread(target=shutdown_cb, daemon=True).start()
+                return
+            if path == "/api/recover":
+                supplied = (self.headers.get("X-HZM-Token") or "").strip()
+                if not hmac.compare_digest(supplied, csrf_token):
+                    self._send_json(403, {"error": "invalid CSRF token"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0 or length > 2048:
+                        raise ValueError("Invalid body length")
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    target = str(body.get("target") or "").strip().lower()
+                    if target not in ("reprobe", "ollama", "goldwave"):
+                        raise ValueError(f"Unsupported HUD recovery target: {target!r}")
+                    res = cross_invoke.recover_local_service(root, target)
+                    # Clear cached seat_health so next poll reflects fresh state immediately
+                    with cache._lock:
+                        cache._items.pop("seat_health", None)
+                        cache._items.pop("goldwave_fabric", None)
+                except (ValueError, TypeError, KeyError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, res)
                 return
             if path != "/api/anchor":
                 self._send_json(404, {"error": "not found"})

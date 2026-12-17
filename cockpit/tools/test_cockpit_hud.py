@@ -990,3 +990,81 @@ def test_three_lane_orchestration_triad_endpoints_and_body_nonleak(
         server.server_close()
         thread.join(timeout=2)
 
+
+def test_hud_offline_vendor_lifts_to_h1_and_csrf_guards_recover_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _, _ = _make_isolated_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cockpit_hud.cross_invoke,
+        "probe_seat_health",
+        lambda r, include_services=True: {
+            "schema_version": "harmonizer.seat_health.v1",
+            "utc": hzm_paths.utc_now_str(),
+            "seats": {
+                "neon": {"seat": "neon", "vendor": "google", "label": "Google / Antigravity", "state": "CLI_READY", "active_driver": "agy_cli", "needs_human_recovery": False, "human_recovery_hint": ""},
+                "claude": {"seat": "claude", "vendor": "anthropic", "label": "Anthropic / Claude Code", "state": "OFFLINE", "active_driver": "mailbox_bridge", "needs_human_recovery": True, "human_recovery_hint": "Run claude auth login"},
+            },
+            "services": {},
+            "needs_human_count": 1,
+        },
+    )
+    data = cockpit_hud.collect_telemetry(root)
+    h1_items = data["triad"]["lanes"]["human_action"]["items"]
+    assert any(it["id"] == "vendor-offline-claude" and it["kind"] == "vendor_recovery" for it in h1_items)
+    assert "[wake]" in data["triad"]["dense_summary"]
+    assert "claude=OFFLINE" in data["triad"]["dense_summary"]
+
+    csrf = "recover-csrf-777"
+    monkeypatch.setattr(
+        cockpit_hud.cross_invoke,
+        "recover_local_service",
+        lambda r, target: {"target": target, "ok": True},
+    )
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        cockpit_hud.make_handler(root, csrf, cockpit_hud._CacheBox()),
+    )
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        # Missing CSRF token -> 403
+        req_no_csrf = urllib.request.Request(
+            f"{base}/api/recover",
+            data=json.dumps({"target": "reprobe"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_no_csrf, timeout=5)
+        assert exc_info.value.code == 403
+
+        # Unsupported target -> 400
+        req_bad_tgt = urllib.request.Request(
+            f"{base}/api/recover",
+            data=json.dumps({"target": "evil"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-HZM-Token": csrf},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_bad:
+            urllib.request.urlopen(req_bad_tgt, timeout=5)
+        assert exc_bad.value.code == 400
+
+        # Valid CSRF + allowlisted target -> 200
+        req_ok = urllib.request.Request(
+            f"{base}/api/recover",
+            data=json.dumps({"target": "reprobe"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-HZM-Token": csrf},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ok, timeout=5) as resp:
+            assert resp.status == 200
+            out = json.loads(resp.read().decode("utf-8"))
+            assert out == {"target": "reprobe", "ok": True}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+

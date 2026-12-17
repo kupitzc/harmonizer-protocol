@@ -1124,3 +1124,71 @@ def test_lazy_adapter_probe_skips_wsl_and_caches_projects_index(
     assert dr["adapter"]["driver"] == "claude_cli"
     assert load_calls == 1
 
+
+def test_seat_health_probe_recovery_allowlist_and_wake_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    assert cross_invoke._probe_loopback_http("https://evil.example/health") is False
+
+    fake_discovered = {
+        "neon": {"seat": "neon", "driver": "agy_cli", "binary": "/bin/agy", "available": True, "model_family": "google", "hosting": "cloud"},
+        "mira": {"seat": "mira", "driver": "mailbox_bridge", "binary": None, "available": False, "model_family": "openai", "hosting": "manual"},
+        "mira-wsl": {"seat": "mira-wsl", "driver": "wsl_codex_cli", "binary": "wsl", "available": True, "model_family": "openai", "hosting": "cloud"},
+        "claude": {"seat": "claude", "driver": "mailbox_bridge", "binary": None, "available": False, "model_family": "anthropic", "hosting": "manual"},
+        "local": {"seat": "local", "driver": "ollama_cli", "binary": "/bin/ollama", "available": True, "model_family": "local_oss", "hosting": "local"},
+    }
+    monkeypatch.setattr(cross_invoke, "auto_discover_adapters", lambda check_versions=False: dict(fake_discovered))
+    monkeypatch.setattr(cross_invoke, "_probe_loopback_http", lambda url, timeout=0.35: False)
+
+    h = cross_invoke.probe_seat_health(root, include_services=True)
+    assert h["schema_version"] == cross_invoke.HEALTH_SCHEMA
+    assert h["seats"]["neon"]["state"] == "CLI_READY"
+    assert h["seats"]["mira"]["state"] == "DEGRADED_FALLBACK"
+    assert h["seats"]["mira"]["active_driver"] == "wsl_codex_cli"
+    assert h["seats"]["claude"]["state"] == "OFFLINE"
+    assert h["seats"]["claude"]["needs_human_recovery"] is True
+    assert h["seats"]["local"]["auto_recoverable"] is True
+    assert h["needs_human_count"] == 1
+
+    # Unknown recovery target fails closed
+    with pytest.raises(ValueError, match="Unknown recovery target"):
+        cross_invoke.recover_local_service(root, "rm-rf-everything")
+
+    # Allowlisted reprobe works cleanly
+    rp = cross_invoke.recover_local_service(root, "reprobe")
+    assert rp["ok"] is True
+
+    # CLI health command emits readable summary
+    rc = cross_invoke.main(["--root", str(root), "health"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Vendor Seat Wake" in out
+    assert "DEGRADED_FALLBACK" in out
+
+    # Wake walks fallback chain when primary fails -> succeeds via mailbox_bridge
+    calls: list[str | None] = []
+
+    def _fake_invoke(r: Path, **kw: object) -> dict[str, object]:
+        drv = kw.get("driver_override")
+        calls.append(drv if isinstance(drv, str) else None)
+        if drv == "wsl_codex_cli":
+            return {"status": "FAILED", "error": "auth expired", "driver": drv}
+        return {"status": "QUEUED_MANUAL", "run_id": "wake-test-1", "driver": drv, "from_seat": "neon", "to_seat": "mira", "mode": "read-only", "depth": 0, "max_depth": 2}
+
+    monkeypatch.setattr(cross_invoke, "invoke_seat", _fake_invoke)
+    w = cross_invoke.wake_seat(
+        root,
+        from_seat="neon",
+        to_seat="mira",
+        repo_arg="priv-proj",
+        prompt="Wake up and review",
+        authorized_by="owner",
+    )
+    assert w["status"] == "QUEUED_MANUAL"
+    assert calls == ["wsl_codex_cli", "mailbox_bridge"]
+    assert len(w["wake_recovery_trace"]) == 1
+    assert w["wake_recovery_trace"][0]["driver_failed"] == "wsl_codex_cli"
+

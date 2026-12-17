@@ -159,3 +159,33 @@ python -B tools/alloc_watch.py --root <HZM_ROOT> check --platform google
 4. **No mid-turn injection into a live streaming chat:** Solved by two complementary modes — async `seat_bus` (read at turn boundaries via `seat_flag pickup`) and headless fresh/resumed turns via `cross_invoke`.
 5. **Closed subscription quota meters:** Neither Claude Pro, ChatGPT Pro, nor Google Pro exposes an official local unauthenticated remaining-% endpoint; `alloc_watch` stays honest (`UNKNOWN` until anchored) and combines fast manual UI anchors + auto-reset timers + passive receipt burn counting + automatic `429`/limit-hit tripping.
 6. **Coordination across machines.** Messages are published as complete records. Acknowledgements advance monotonically on each host. Allocation and swarm locks coordinate processes sharing a local filesystem. A cloud mirror can deliver records to another host after a delay.
+
+---
+
+## 8. Peer Wake-Up & Vendor Remote-Server Recovery (`health` / `wake` / `POST /api/recover`)
+
+When a peer seat or local/remote vendor integration shuts down, stalls, or shifts binary paths after an app update, seats recover through one ordered, zero-bypass protocol:
+
+```powershell
+# Zero-token health check across all major vendor seats & local loopback servers
+python -B tools/cross_invoke.py --root <HZM_ROOT> health
+
+# Auto-recover allowlisted local loopback services (reprobe, ollama, goldwave, hud)
+python -B tools/cross_invoke.py --root <HZM_ROOT> health --recover-local
+
+# Wake a peer via its ordered fallback chain (preserves --authorized-by, depth & alloc guards)
+python -B tools/cross_invoke.py --root <HZM_ROOT> wake --from neon --to mira `
+  --repo demo-project --authorized-by owner --recover --prompt "Check R02 delta" --json
+```
+
+| Seat / Vendor | Ordered Wake & Failover Chain | Auto-Recoverable by AI? | Escalate to `H1` (`human_action`) When |
+|---|---|---|---|
+| **Google / Antigravity (`neon`)** | `agy_service` (local ConversationService) → `agy_cli` (`agy -p`) → `gemini_cli` → `mailbox_bridge` | CLI failover + adapter re-probe | `agy_service` host app closed AND CLI unauthenticated (`agy login` / reopen host app) |
+| **OpenAI / Codex (`mira`)** | `codex_cli` (re-probed after version-hash updates) → `wsl_codex_cli` → `mailbox_bridge` | Re-probe hashed `codex.exe` path + WSL failover | Both Windows & WSL Codex auth expired (`codex login` / reopen Codex Desktop) |
+| **Anthropic / Claude (`claude`)** | `claude_cli` (`claude -p`) → `mailbox_bridge` | CLI probe + bus handoff | OAuth expired or Remote Control session disconnected (`claude auth login` / `claude remote-control`) |
+| **Local OSS (`local` / `pip`)** | `ollama :11434` (`openai_compat_api`) → `ollama_cli` → `mailbox_bridge` | Yes: detached `ollama serve` + `:11434/api/tags` verify | `ollama` binary absent or GPU/driver fault |
+| **Cockpit Local Stack** | `HUD :8787`, `Goldwave :8788`, `Ollama :11434` | Yes: allowlisted `reprobe` / `ollama` / `goldwave` / `hud` via CLI or CSRF-guarded `POST /api/recover` | Port conflict with non-HZM process |
+
+**Hard recovery invariants:**
+1. **No auth/credential bypass:** Recovery only runs documented vendor CLIs or loopback daemon starts; expired OAuth, remote-control re-attach, or closed GUI hosts always surface as an `H1` human recovery card in `hzm-hud` and fall back cleanly to `mailbox_bridge`.
+2. **No wake ping-pong loops:** `wake` routes strictly through `invoke_seat`, inheriting `--authorized-by`, `HZM_CALL_DEPTH` / `max_depth`, `local_only` cloud-blocking, cross-family auditor rules, and `alloc_watch` quota floors.

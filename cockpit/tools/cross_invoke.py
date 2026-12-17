@@ -2225,6 +2225,24 @@ def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:
         a = payload["adapter"]
         print(f"[REGISTERED] seat={a['seat']} driver={a['driver']} family={a['model_family']} -> {payload['path']}")
         return code
+    if payload.get("action") == "health":
+        print("Harmonizer Vendor Seat Wake & Local Server Health:")
+        for seat, info in (payload.get("seats") or {}).items():
+            print(
+                f"  - {seat:8s} [{info['state']:17s}] active={info['active_driver']:16s} "
+                f"chain={' -> '.join(info['fallback_chain'])}"
+            )
+            if info.get("needs_human_recovery") and info.get("human_recovery_hint"):
+                print(f"      recover: {info['human_recovery_hint']}")
+        svcs = payload.get("services") or {}
+        if svcs:
+            print("Local Loopback Services:")
+            for name, sinfo in svcs.items():
+                st_lbl = "ONLINE" if sinfo.get("online") else "OFFLINE"
+                print(f"  - {name:10s} [{st_lbl:7s}] {sinfo['url']}  ({sinfo.get('recover_cmd', '')})")
+        if payload.get("recovered"):
+            print(f"  recovered: {', '.join(payload['recovered'])}")
+        return code
     st = payload.get("status")
     inc = f", incursion={payload['incursion_depth']}" if payload.get("incursion_depth") else ""
     print(
@@ -2249,6 +2267,302 @@ def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:
     return code
 
 
+HEALTH_SCHEMA = "harmonizer.seat_health.v1"
+
+VENDOR_WAKE_SPECS: dict[str, dict[str, Any]] = {
+    "neon": {
+        "vendor": "google",
+        "label": "Google / Antigravity",
+        "fallback_chain": ("agy_service", "agy_cli", "gemini_cli", "mailbox_bridge"),
+        "human_recovery_hint": "Run 'agy login' or reopen the Antigravity host app to restore agy_service / CLI auth.",
+    },
+    "mira": {
+        "vendor": "openai",
+        "label": "OpenAI / Codex",
+        "fallback_chain": ("codex_cli", "wsl_codex_cli", "mailbox_bridge"),
+        "human_recovery_hint": "Re-probe after Codex Desktop updates (cross_invoke.py probe), run 'codex login', or reopen Codex Desktop.",
+    },
+    "claude": {
+        "vendor": "anthropic",
+        "label": "Anthropic / Claude Code",
+        "fallback_chain": ("claude_cli", "mailbox_bridge"),
+        "human_recovery_hint": "Run 'claude auth login', reopen Claude Desktop, or re-attach 'claude remote-control'.",
+    },
+    "local": {
+        "vendor": "local_oss",
+        "label": "Local OSS / Ollama",
+        "fallback_chain": ("openai_compat_api", "ollama_cli", "mailbox_bridge"),
+        "human_recovery_hint": "Start local Ollama daemon ('ollama serve') or open the Ollama app.",
+    },
+}
+
+ALLOWLISTED_LOCAL_RECOVERIES = frozenset({"ollama", "goldwave", "hud", "reprobe"})
+
+
+def _probe_loopback_http(url: str, timeout: float = 0.35) -> bool:
+    """Read-only loopback HTTP health check (refuses non-loopback URLs)."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return 200 <= int(resp.status) < 400
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+        return False
+
+
+def _probe_agy_service_live() -> bool:
+    addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    tok = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if not addr or not tok:
+        return False
+    url = addr if addr.startswith(("http://", "https://")) else f"http://{addr}"
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def probe_seat_health(root: Path, *, include_services: bool = True) -> dict[str, Any]:
+    """Zero-token health & sanctioned wake-chain probe across major vendor seats and local servers."""
+    discovered = auto_discover_adapters(check_versions=False)
+    custom = load_custom_adapters(root)
+    merged: dict[str, dict[str, Any]] = dict(discovered)
+    for seat_name, spec in custom.items():
+        merged[seat_name] = {**spec.to_dict(), "available": True, "source": "registry"}
+
+    ollama_url = (os.environ.get("HZM_OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
+    hud_url = (os.environ.get("HZM_HUD_URL") or "http://127.0.0.1:8787").rstrip("/")
+    gw_url = (os.environ.get("HZM_GOLDWAVE_URL") or "http://127.0.0.1:8788").rstrip("/")
+
+    ollama_online = _probe_loopback_http(f"{ollama_url}/api/tags") if include_services else False
+    agy_live = _probe_agy_service_live()
+
+    seats_out: dict[str, dict[str, Any]] = {}
+    for seat_id, meta in VENDOR_WAKE_SPECS.items():
+        primary = merged.get(seat_id) or {}
+        chain = list(meta["fallback_chain"])
+        ready_drivers: list[str] = []
+
+        if seat_id == "neon":
+            if agy_live:
+                ready_drivers.append("agy_service")
+            if primary.get("driver") == "agy_cli" and primary.get("available"):
+                ready_drivers.append("agy_cli")
+            gem = merged.get("gemini") or {}
+            if gem.get("driver") == "gemini_cli" and gem.get("available"):
+                ready_drivers.append("gemini_cli")
+        elif seat_id == "mira":
+            if primary.get("driver") == "codex_cli" and primary.get("available"):
+                ready_drivers.append("codex_cli")
+            mira_wsl = merged.get("mira-wsl") or {}
+            if (primary.get("driver") == "wsl_codex_cli" and primary.get("available")) or (
+                mira_wsl.get("driver") == "wsl_codex_cli" and mira_wsl.get("available")
+            ):
+                ready_drivers.append("wsl_codex_cli")
+        elif seat_id == "claude":
+            if primary.get("driver") == "claude_cli" and primary.get("available"):
+                ready_drivers.append("claude_cli")
+        elif seat_id == "local":
+            if ollama_online:
+                ready_drivers.append("openai_compat_api")
+            if primary.get("driver") == "ollama_cli" and primary.get("available"):
+                ready_drivers.append("ollama_cli")
+
+        ready_drivers.append("mailbox_bridge")
+        active_driver = ready_drivers[0]
+        if active_driver in ("agy_service", "openai_compat_api"):
+            state = "ONLINE"
+        elif active_driver in ("agy_cli", "codex_cli", "claude_cli", "ollama_cli"):
+            state = "CLI_READY"
+        elif active_driver != "mailbox_bridge":
+            state = "DEGRADED_FALLBACK"
+        else:
+            state = "OFFLINE"
+
+        needs_human = state == "OFFLINE"
+        auto_recoverable = seat_id == "local" and not ollama_online and bool(primary.get("binary"))
+        seats_out[seat_id] = {
+            "seat": seat_id,
+            "vendor": meta["vendor"],
+            "label": meta["label"],
+            "state": state,
+            "active_driver": active_driver,
+            "ready_drivers": ready_drivers,
+            "fallback_chain": chain,
+            "binary": primary.get("binary"),
+            "auto_recoverable": auto_recoverable,
+            "needs_human_recovery": needs_human,
+            "human_recovery_hint": meta["human_recovery_hint"],
+        }
+
+    services_out: dict[str, dict[str, Any]] = {}
+    if include_services:
+        hud_online = _probe_loopback_http(f"{hud_url}/api/health")
+        gw_online = _probe_loopback_http(f"{gw_url}/api/status")
+        services_out = {
+            "hud": {
+                "online": hud_online,
+                "url": hud_url,
+                "auto_recoverable": True,
+                "recover_cmd": "python -B tools/cockpit_hud.py --detach --no-browser",
+            },
+            "goldwave": {
+                "online": gw_online,
+                "url": gw_url,
+                "auto_recoverable": (root / "tools" / "gw_recall.py").is_file(),
+                "recover_cmd": "python -B tools/gw_recall.py --start",
+            },
+            "ollama": {
+                "online": ollama_online,
+                "url": ollama_url,
+                "auto_recoverable": bool((merged.get("local") or {}).get("binary")),
+                "recover_cmd": "ollama serve",
+            },
+        }
+
+    return {
+        "schema_version": HEALTH_SCHEMA,
+        "status": "PASS",
+        "action": "health",
+        "utc": utc_now_str(),
+        "seats": seats_out,
+        "services": services_out,
+        "needs_human_count": sum(1 for v in seats_out.values() if v["needs_human_recovery"]),
+    }
+
+
+def recover_local_service(root: Path, target: str) -> dict[str, Any]:
+    """Execute one strictly allowlisted, sanctioned local recovery action (never touches auth/credentials)."""
+    clean = (target or "").strip().lower()
+    if clean not in ALLOWLISTED_LOCAL_RECOVERIES:
+        raise ValueError(
+            f"Unknown recovery target {target!r}; allowed: {sorted(ALLOWLISTED_LOCAL_RECOVERIES)}"
+        )
+
+    if clean == "reprobe":
+        return {"target": "reprobe", "ok": True, "health": probe_seat_health(root)}
+
+    flags = (0x08000000 | 0x00000008) if os.name == "nt" else 0
+    if clean == "ollama":
+        ollama_url = (os.environ.get("HZM_OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
+        if _probe_loopback_http(f"{ollama_url}/api/tags"):
+            return {"target": "ollama", "ok": True, "already_online": True}
+        discovered = auto_discover_adapters(check_versions=False)
+        ollama_bin = (discovered.get("local") or {}).get("binary")
+        if not ollama_bin:
+            return {"target": "ollama", "ok": False, "error": "ollama binary not found on PATH"}
+        subprocess.Popen(
+            [str(ollama_bin), "serve"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+        for _ in range(20):
+            time.sleep(0.2)
+            if _probe_loopback_http(f"{ollama_url}/api/tags"):
+                return {"target": "ollama", "ok": True, "restarted": True}
+        return {"target": "ollama", "ok": False, "error": "ollama serve did not answer /api/tags within 4s"}
+
+    if clean == "goldwave":
+        gw_url = (os.environ.get("HZM_GOLDWAVE_URL") or "http://127.0.0.1:8788").rstrip("/")
+        if _probe_loopback_http(f"{gw_url}/api/status"):
+            return {"target": "goldwave", "ok": True, "already_online": True}
+        cli = root / "tools" / "gw_recall.py"
+        if not cli.is_file() or cli.is_symlink():
+            return {"target": "goldwave", "ok": False, "error": "tools/gw_recall.py not found in workspace"}
+        subprocess.run([sys.executable, "-B", str(cli), "--start"], capture_output=True, timeout=20, check=False)
+        ok = _probe_loopback_http(f"{gw_url}/api/status")
+        return {"target": "goldwave", "ok": ok, "restarted": ok}
+
+    # clean == "hud"
+    hud_url = (os.environ.get("HZM_HUD_URL") or "http://127.0.0.1:8787").rstrip("/")
+    if _probe_loopback_http(f"{hud_url}/api/health"):
+        return {"target": "hud", "ok": True, "already_online": True}
+    hud_cli = root / "tools" / "cockpit_hud.py"
+    if not hud_cli.is_file() or hud_cli.is_symlink():
+        hud_cli = Path(__file__).resolve().with_name("cockpit_hud.py")
+    if not hud_cli.is_file():
+        return {"target": "hud", "ok": False, "error": "cockpit_hud.py not found"}
+    subprocess.run(
+        [sys.executable, "-B", str(hud_cli), "--root", str(root), "--detach", "--no-browser"],
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    ok = _probe_loopback_http(f"{hud_url}/api/health")
+    return {"target": "hud", "ok": ok, "restarted": ok}
+
+
+def wake_seat(
+    root: Path,
+    *,
+    from_seat: str,
+    to_seat: str,
+    repo_arg: str,
+    prompt: str,
+    authorized_by: str | None = None,
+    mode: str = "read-only",
+    role: str = "worker",
+    recover: bool = False,
+    dry_run: bool = False,
+    ignore_alloc: bool = False,
+    timeout_sec: int | None = None,
+    incursion_depth: str | None = None,
+    subject: str | None = None,
+) -> dict[str, Any]:
+    """Wake a peer seat via its sanctioned health/recovery chain (preserving all invoke_seat guards)."""
+    target = clean_seat(to_seat)
+    recovery_trace: list[dict[str, Any]] = []
+    health = probe_seat_health(root, include_services=True)
+    seat_info = (health.get("seats") or {}).get(target)
+
+    if recover and seat_info and seat_info.get("auto_recoverable") and target == "local":
+        rec = recover_local_service(root, "ollama")
+        recovery_trace.append(rec)
+        health = probe_seat_health(root, include_services=True)
+        seat_info = (health.get("seats") or {}).get(target)
+
+    candidates: list[str | None] = [None]
+    if seat_info:
+        candidates = list(seat_info.get("ready_drivers") or ["mailbox_bridge"])
+    last_res: dict[str, Any] | None = None
+
+    for drv in candidates:
+        res = invoke_seat(
+            root,
+            from_seat=from_seat,
+            to_seat=target,
+            repo_arg=repo_arg,
+            prompt=prompt,
+            subject=subject or f"Wake {target} ({repo_arg})",
+            mode=mode,
+            role=role,
+            authorized_by=authorized_by,
+            driver_override=drv,
+            timeout_sec=timeout_sec,
+            dry_run=dry_run,
+            ignore_alloc=ignore_alloc,
+            incursion_depth=incursion_depth,
+        )
+        last_res = res
+        if res.get("status") in ("COMPLETED", "DRY_RUN", "QUEUED_MANUAL", "DISPATCHED_ASYNC"):
+            res["wake_recovery_trace"] = recovery_trace
+            if seat_info:
+                res["seat_health_state"] = seat_info["state"]
+                res["human_recovery_hint"] = seat_info["human_recovery_hint"]
+            return res
+        recovery_trace.append({"driver_failed": drv, "status": res.get("status"), "error": res.get("error")})
+
+    assert last_res is not None
+    last_res["wake_recovery_trace"] = recovery_trace
+    if seat_info:
+        last_res["human_recovery_hint"] = seat_info["human_recovery_hint"]
+    return last_res
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Harmonizer platform-agnostic cross-seat invocation engine.")
     p.add_argument("--root", help="Workspace root containing projects.json")
@@ -2263,6 +2577,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     pp = sub.add_parser("probe", parents=[common], help="Discover installed local AI CLIs and registered adapters")
     pp.add_argument("--versions", action="store_true", help="Run --version checks on discovered CLIs (zero tokens)")
+
+    ph = sub.add_parser("health", parents=[common], help="Probe vendor seat wake readiness & local server health (zero tokens)")
+    ph.add_argument(
+        "--recover-local",
+        nargs="*",
+        choices=sorted(ALLOWLISTED_LOCAL_RECOVERIES),
+        help="Optionally recover allowlisted local loopback services (ollama, goldwave, hud, reprobe)",
+    )
+
+    pw = sub.add_parser("wake", parents=[common], help="Wake a peer seat via its sanctioned driver/fallback chain")
+    pw.add_argument("--from", dest="from_seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT"))
+    pw.add_argument("--to", dest="to_seat", required=True)
+    pw.add_argument("--repo", default=GLOBAL_REPO_ID)
+    pw.add_argument("--subject")
+    pw_grp = pw.add_mutually_exclusive_group(required=True)
+    pw_grp.add_argument("--prompt")
+    pw_grp.add_argument("--prompt-file")
+    pw.add_argument("--mode", default="read-only", choices=VALID_MODES)
+    pw.add_argument("--role", default="worker", choices=VALID_ROLES)
+    pw.add_argument("--authorized-by", help="Human directing this wake call (required for live non-mailbox wakes)")
+    pw.add_argument("--recover", action="store_true", help="Attempt allowlisted local daemon recovery before waking")
+    pw.add_argument("--dry-run", action="store_true")
+    pw.add_argument("--ignore-alloc", action="store_true")
+    pw.add_argument("--depth", dest="incursion_depth", type=str.upper, choices=VALID_INCURSION_DEPTHS, default=None)
+    pw.add_argument("--timeout", type=int, default=None)
 
     pr = sub.add_parser("register", parents=[common], help="Register or override a seat adapter in .hzm/adapters.json")
     pr.add_argument("--seat", required=True)
@@ -2344,6 +2683,44 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Bound project calls to {root}")
             return 0
         root = call_workspace(args.root) if args.cmd == "call" else discover_root(args.root)
+        if args.cmd == "health":
+            recovered: list[str] = []
+            if args.recover_local is not None:
+                targets = args.recover_local or ["reprobe", "ollama", "goldwave", "hud"]
+                for tgt in targets:
+                    r = recover_local_service(root, tgt)
+                    if r.get("ok"):
+                        recovered.append(tgt)
+            res = probe_seat_health(root, include_services=True)
+            if recovered:
+                res["recovered"] = recovered
+            return _emit(res, args.json)
+        if args.cmd == "wake":
+            prompt_text = (
+                sys.stdin.read()
+                if args.prompt_file == "-"
+                else Path(args.prompt_file).read_text(encoding="utf-8")
+                if args.prompt_file
+                else args.prompt
+            )
+            res = wake_seat(
+                root,
+                from_seat=args.from_seat,
+                to_seat=args.to_seat,
+                repo_arg=args.repo,
+                prompt=prompt_text,
+                authorized_by=args.authorized_by,
+                mode=args.mode,
+                role=args.role,
+                recover=args.recover,
+                dry_run=args.dry_run,
+                ignore_alloc=args.ignore_alloc,
+                timeout_sec=args.timeout,
+                incursion_depth=args.incursion_depth,
+                subject=args.subject,
+            )
+            code = 0 if res["status"] in ("COMPLETED", "DRY_RUN", "QUEUED_MANUAL", "DISPATCHED_ASYNC") else 1
+            return _emit(res, args.json, code=code)
         if args.cmd == "probe":
             discovered = auto_discover_adapters(check_versions=args.versions)
             custom = load_custom_adapters(root)
