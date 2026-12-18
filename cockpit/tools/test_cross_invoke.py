@@ -1140,8 +1140,17 @@ def test_seat_health_probe_recovery_allowlist_and_wake_fallback(
         "claude": {"seat": "claude", "driver": "mailbox_bridge", "binary": None, "available": False, "model_family": "anthropic", "hosting": "manual"},
         "local": {"seat": "local", "driver": "ollama_cli", "binary": "/bin/ollama", "available": True, "model_family": "local_oss", "hosting": "local"},
     }
-    monkeypatch.setattr(cross_invoke, "auto_discover_adapters", lambda check_versions=False: dict(fake_discovered))
+    monkeypatch.setattr(
+        cross_invoke,
+        "auto_discover_adapters",
+        lambda check_versions=False, include_wsl=False: dict(fake_discovered),
+    )
     monkeypatch.setattr(cross_invoke, "_probe_loopback_http", lambda url, timeout=0.35: False)
+    monkeypatch.setattr(
+        cross_invoke,
+        "_probe_wsl_binary",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("probe_seat_health must never spawn WSL by default")),
+    )
 
     h = cross_invoke.probe_seat_health(root, include_services=True)
     assert h["schema_version"] == cross_invoke.HEALTH_SCHEMA

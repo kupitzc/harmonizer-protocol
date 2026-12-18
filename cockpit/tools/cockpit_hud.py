@@ -1327,7 +1327,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         try:
             vault = publish_gate.resolve_vault_dir(root)
             return publish_gate.probe_all_domains(vault, live=False)
-        except ValueError:
+        except (ValueError, OSError, subprocess.SubprocessError):
             return {"approval_mode": "unknown", "domains": []}
 
     pub_probe = c.get_or_compute("publish_probe", 20.0, _probe_pub)
@@ -1343,7 +1343,11 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
     )
 
     bus_stats = c.get_or_compute("bus_interchange", 5.0, lambda: _scan_bus_interchange(root, datetime.now(UTC)))
-    seat_health = c.get_or_compute("seat_health", 15.0, lambda: cross_invoke.probe_seat_health(root, include_services=True))
+    seat_health = c.get_or_compute(
+        "seat_health",
+        60.0,
+        lambda: cross_invoke.probe_seat_health(root, include_services=True),
+    )
     signal_graph = _build_signal_graph(root, seats, freezes, campaigns, free_cards, bus_stats)
     triad = _build_orchestration_triad(campaigns, seats, freezes, bus_stats, seat_health=seat_health)
 

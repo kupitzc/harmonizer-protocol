@@ -343,10 +343,11 @@ def _probe_wsl_binary(binary_name: str = "codex") -> str | None:
             [wsl, "bash", "-lc", f'command -v {binary_name} 2>/dev/null || ls -1 "$HOME/.local/bin/{binary_name}" 2>/dev/null || true'],
             capture_output=True,
             text=True,
-            timeout=8,
+            timeout=3,
             check=False,
             encoding="utf-8",
             errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         line = (proc.stdout or "").strip().splitlines()
         if proc.returncode == 0 and line and line[0].startswith("/"):
@@ -373,7 +374,8 @@ def auto_discover_adapters(
     gemini_bin = _find_binary(["gemini", "gemini.exe"])
     codex_path_bin = _find_binary(["codex", "codex.exe"])
     codex_sandbox_bin, codex_helper_ok = _windows_codex_bin(home, local_app)
-    wsl_codex_bin = _probe_wsl_binary("codex") if include_wsl else None
+    # Never spawn WSL during discovery if explicitly disabled or if native Windows Codex is already present
+    wsl_codex_bin = _probe_wsl_binary("codex") if (include_wsl and not (codex_path_bin or codex_sandbox_bin)) else None
     ollama_extras = [local_app / "Programs" / "Ollama" / "ollama.exe"] if local_app else []
     ollama_bin = _find_binary(["ollama", "ollama.exe"], ollama_extras)
     opencode_extras = [home / ".opencode" / "bin" / "opencode.exe", home / ".opencode" / "bin" / "opencode", home / ".local" / "bin" / "opencode.exe"]
@@ -2323,9 +2325,17 @@ def _probe_agy_service_live() -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
-def probe_seat_health(root: Path, *, include_services: bool = True) -> dict[str, Any]:
-    """Zero-token health & sanctioned wake-chain probe across major vendor seats and local servers."""
-    discovered = auto_discover_adapters(check_versions=False)
+def probe_seat_health(
+    root: Path,
+    *,
+    include_services: bool = True,
+    include_wsl: bool = False,
+) -> dict[str, Any]:
+    """Zero-token health & sanctioned wake-chain probe across major vendor seats and local servers.
+
+    Defaults to ``include_wsl=False`` so periodic HUD/cockpit polling never spawns ``wsl.exe``.
+    """
+    discovered = auto_discover_adapters(check_versions=False, include_wsl=include_wsl)
     custom = load_custom_adapters(root)
     merged: dict[str, dict[str, Any]] = dict(discovered)
     for seat_name, spec in custom.items():

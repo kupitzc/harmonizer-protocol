@@ -390,7 +390,7 @@ def _restrict_permissions(path: Path, *, is_dir: bool, strict: bool = False) -> 
             if strict and not ok:
                 raise RuntimeError(f"Failed to lock NTFS permissions on {path}: {detail}")
             return {"applied": ok, "detail": detail}
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             if strict:
                 raise RuntimeError(f"Failed to lock NTFS permissions on {path}: {exc}") from None
             return {"applied": False, "detail": str(exc)}
@@ -398,7 +398,7 @@ def _restrict_permissions(path: Path, *, is_dir: bool, strict: bool = False) -> 
         mode = stat.S_IRWXU if is_dir else (stat.S_IRUSR | stat.S_IWUSR)
         os.chmod(path, mode)
         return {"applied": True, "detail": oct(mode)}
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         if strict:
             raise RuntimeError(f"Failed to chmod {path}: {exc}") from None
         return {"applied": False, "detail": str(exc)}
@@ -883,7 +883,7 @@ def _probe_github() -> dict[str, Any]:
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return {
             "domain": "github",
             "status": "missing_auth",
@@ -941,7 +941,7 @@ def _verify_x_live(creds: dict[str, str], timeout_sec: int = 20) -> dict[str, An
     except urllib.error.HTTPError as exc:
         err_text = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
         return {"ok": False, "detail": f"HTTP {exc.code}: {redact_secrets(err_text[:200], secret_values)}"}
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "detail": redact_secrets(str(exc), secret_values)}
     user = parsed.get("data") or {}
     handle = str(user.get("username") or "").strip()
@@ -960,7 +960,7 @@ def _verify_zenodo_live(token: str, timeout_sec: int = 25) -> dict[str, Any]:
             return {"ok": getattr(resp, "status", 200) == 200, "detail": f"HTTP {getattr(resp, 'status', 200)}"}
     except urllib.error.HTTPError as exc:
         return {"ok": False, "detail": f"HTTP {exc.code}"}
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "detail": f"Zenodo slow/unreachable: {redact_secrets(str(exc), [token])}"}
 
 
@@ -978,7 +978,7 @@ def _verify_facebook_live(creds: dict[str, str], timeout_sec: int = 20) -> dict[
     except urllib.error.HTTPError as exc:
         err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
         return {"ok": False, "detail": f"HTTP {exc.code}: {redact_secrets(err[:160], [creds['page_access_token']])}"}
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "detail": redact_secrets(str(exc), [creds["page_access_token"]])}
 
 
@@ -1023,7 +1023,7 @@ def _verify_youtube_live(access_token: str, timeout_sec: int = 20) -> dict[str, 
     except urllib.error.HTTPError as exc:
         err = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
         return {"ok": False, "detail": f"HTTP {exc.code}: {redact_secrets(err[:180], [access_token])}"}
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "detail": redact_secrets(str(exc), [access_token])}
 
 
