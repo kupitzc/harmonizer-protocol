@@ -1042,6 +1042,50 @@ def _effective_model_family(spec: AdapterSpec) -> str:
     return inferred or fam
 
 
+def _build_cold_boot_context_lines(
+    root: Path,
+    *,
+    repo_id: str,
+    cwd: Path,
+    prompt: str,
+    session_id: str | None,
+    vis: str,
+) -> list[str]:
+    """Build 1-2 workspace-relative lines naming project path, core dirs, and hierarchical AGENTS.md chain."""
+    if session_id or "[HZM COLD BOOT ::" in prompt:
+        return []
+    if vis.lower() in ("local-only", "local_only"):
+        return []
+    try:
+        import cold_boot  # type: ignore[import-not-found]
+
+        pkt = cold_boot.build_cold_boot_packet(
+            root,
+            repo_arg=repo_id,
+            cwd=cwd,
+            include_pickup=False,
+            terse=True,
+            rel_paths=True,
+        )
+    except Exception:
+        return []
+
+    out: list[str] = []
+    proj = pkt.get("project") or {}
+    core = pkt.get("core_dirs") or {}
+    p_rel = str(proj.get("rel_path") or ".").strip()
+    p_dirs = core.get("project") or []
+    w_dirs = core.get("workspace") or []
+    if p_dirs:
+        out.append(f"project_path={p_rel} | core_dirs={','.join(p_dirs[:10])}")
+    elif w_dirs:
+        out.append(f"project_path={p_rel} | workspace_dirs={','.join(w_dirs[:10])}")
+    chain = [str(c.get("rel_path") or "") for c in (pkt.get("agents_chain") or []) if c.get("rel_path")]
+    if chain:
+        out.append(f"agents_hierarchy={' -> '.join(chain)} (follow top->down; root invariants win)")
+    return out
+
+
 def build_prompt_envelope(
     *,
     from_seat: str,
@@ -1063,6 +1107,7 @@ def build_prompt_envelope(
     guide: dict[str, Any] | None = None,
     guide_mode: str = "inline",
     incursion_depth: str | None = None,
+    boot_context_lines: list[str] | None = None,
 ) -> str:
     """Compact structured header wrapping the task prompt so any interface/CLI gets exact context."""
     lines = [
@@ -1070,6 +1115,8 @@ def build_prompt_envelope(
         f"from={from_seat} | to={to_seat} | role={role} | mode={mode} | repo={repo_id}",
         f"authorized_by={authorized_by} | channel={channel} | depth={depth}/{max_depth} | max_nested={max_nested}",
     ]
+    if boot_context_lines:
+        lines.extend(boot_context_lines)
     if incursion_depth:
         lines.append(f"incursion_depth={incursion_depth}")
     if request_msg_id:
@@ -1777,6 +1824,14 @@ def invoke_seat(
             timeout_sec=eff_timeout_sec,
         )
 
+    boot_ctx_lines = _build_cold_boot_context_lines(
+        root,
+        repo_id=repo_id,
+        cwd=eff_cwd,
+        prompt=prompt,
+        session_id=session_id,
+        vis=vis,
+    )
     envelope_text = build_prompt_envelope(
         from_seat=caller,
         to_seat=target,
@@ -1797,6 +1852,7 @@ def invoke_seat(
         guide=guide,
         guide_mode=eff_guide_mode,
         incursion_depth=eff_incursion_depth,
+        boot_context_lines=boot_ctx_lines,
     )
     prompt_bytes = len(envelope_text.encode("utf-8"))
     prompt_budget_warning: str | None = None
@@ -1911,6 +1967,7 @@ def invoke_seat(
                 guide=guide,
                 guide_mode=eff_guide_mode,
                 incursion_depth=eff_incursion_depth,
+                boot_context_lines=boot_ctx_lines,
             )
             prompt_bytes = len(envelope_text.encode("utf-8"))
             prompt_budget_warning = (

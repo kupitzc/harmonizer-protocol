@@ -1201,3 +1201,70 @@ def test_seat_health_probe_recovery_allowlist_and_wake_fallback(
     assert len(w["wake_recovery_trace"]) == 1
     assert w["wake_recovery_trace"][0]["driver_failed"] == "wsl_codex_cli"
 
+
+def test_cold_invoke_includes_hierarchical_agents_and_skips_warm_or_local_only(tmp_path: Path) -> None:
+    root = _make_workspace(tmp_path)
+    (root / "AGENTS.md").write_text("# Root Rules\n\nRoot invariants.\n", encoding="utf-8")
+    (root / "priv" / "AGENTS.md").write_text("# Priv Rules\n\nLocal workflow.\n", encoding="utf-8")
+    (root / "priv" / "src").mkdir()
+    cross_invoke.register_adapter(root, cross_invoke.AdapterSpec(seat="mira", driver="mailbox_bridge"))
+
+    # 1. Cold private invoke includes workspace-relative project_path, core_dirs, and top-down agents_hierarchy
+    cold = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="mira",
+        repo_arg="priv-proj",
+        prompt="Inspect src kernel",
+        authorized_by="owner",
+        dry_run=True,
+    )
+    env_cold = cold["envelope_preview"]
+    assert "project_path=priv | core_dirs=src/" in env_cold
+    assert "agents_hierarchy=AGENTS.md -> priv/AGENTS.md" in env_cold
+    assert str(root) not in env_cold
+
+    # 2. Warm resumed session omits cold-boot lines
+    warm = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="mira",
+        repo_arg="priv-proj",
+        prompt="Follow up",
+        authorized_by="owner",
+        session_id="sess-123",
+        dry_run=True,
+    )
+    assert "agents_hierarchy=" not in warm["envelope_preview"]
+
+    # 3. Prompt that already carries an [HZM COLD BOOT :: card is not duplicated
+    prebooted = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="mira",
+        repo_arg="priv-proj",
+        prompt="[HZM COLD BOOT :: priv-proj]\nAlready booted\n[END HZM COLD BOOT]\n\nCheck it",
+        authorized_by="owner",
+        dry_run=True,
+    )
+    assert "agents_hierarchy=" not in prebooted["envelope_preview"]
+
+    # 4. local_only repo (even on a hosting='local' adapter) never injects directory/agents metadata
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(
+            seat="local", driver="ollama_cli", binary="/bin/ollama", model="qwen", hosting="local"
+        ),
+    )
+    loc = cross_invoke.invoke_seat(
+        root,
+        from_seat="neon",
+        to_seat="local",
+        repo_arg="local-secret",
+        prompt="Local check",
+        authorized_by="owner",
+        dry_run=True,
+    )
+    assert "agents_hierarchy=" not in loc["envelope_preview"]
+
+

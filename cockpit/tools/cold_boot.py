@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+"""Super-tight hierarchical cold-boot packet builder for any agent interface.
+
+Produces a compact, deterministic boot card telling any cold-starting agent:
+  1. Which project is active (ID, visibility, path, git branch/HEAD, test cmd, goal/next).
+  2. Which core directories exist (workspace-level + target project's top-level layout).
+  3. The exact top-down hierarchy of `AGENTS.md` files from workspace root -> project -> subdir
+     (root invariants always win; child files refine project specifics).
+  4. Optional zero-burn live pickup delta (active seat flags, freezes, unread bus count, delta path).
+
+Safe by construction:
+  - Strictly enforces `privacy_policy.py` (never traverses forbidden/hard-banned segments or symlinks).
+  - Never spawns WSL or network calls; sub-50ms local execution.
+  - Supports `--rel-paths` so cross-seat envelopes never leak machine-specific personal paths.
+
+Usage:
+  python -B cold_boot.py --repo <ID> --seat <SEAT>
+  python -B cold_boot.py --path <DIR> --seat <SEAT>
+  python -B cold_boot.py --json
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import hzm_paths  # noqa: E402
+import privacy_policy  # noqa: E402
+
+SCHEMA_VERSION = "harmonizer.cold_boot.v1"
+
+_NOISE_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "env",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".cache",
+        ".hzm",
+        ".agents",
+        ".claude",
+        "dist",
+        "build",
+        "target",
+        "out",
+        "temp",
+        "tmp",
+        "_tools",
+        "archive",
+        "exports",
+        "bin",
+        "obj",
+        "Library",
+        "Intermediate",
+        "Saved",
+        "DerivedDataCache",
+    }
+)
+
+_KEY_ENTRY_FILES = (
+    "START_HERE.md",
+    "AGENTS.md",
+    "COLD_START.md",
+    "PROJECT_INDEX.md",
+    "README.md",
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "Makefile",
+)
+
+_SIBLING_AGENT_FILES = ("START_HERE.md", "CLAUDE.md", "GEMINI.md", "COLD_START.md")
+
+
+def _safe_rel(path: Path, root: Path) -> str | None:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def _is_blocked(path: Path, root: Path, policy: privacy_policy.PrivacyPolicy) -> bool:
+    if policy.is_hard_banned_any_path(path):
+        return True
+    rel = _safe_rel(path, root)
+    if rel is not None and rel not in ("", "."):
+        if policy.is_forbidden_path(rel):
+            return True
+    return False
+
+
+def _load_projects(root: Path) -> list[dict[str, Any]]:
+    manifest = root / "projects.json"
+    if not manifest.is_file():
+        return []
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        projs = data.get("projects")
+        return [p for p in projs if isinstance(p, dict) and p.get("id")] if isinstance(projs, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _projects_index(projects: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {str(p["id"]): p for p in projects}
+
+
+def _resolve_project_dir(root: Path, proj: dict[str, Any], policy: privacy_policy.PrivacyPolicy) -> Path | None:
+    raw = str(proj.get("path") or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    cand = p if p.is_absolute() else (root / p)
+    if policy.is_hard_banned_any_path(cand):
+        return None
+    try:
+        resolved = cand.resolve()
+    except OSError:
+        return None
+    if policy.is_hard_banned_any_path(resolved):
+        return None
+    return resolved
+
+
+def infer_repo_from_path(
+    root: Path,
+    cwd: Path,
+    projects: list[dict[str, Any]] | None = None,
+    *,
+    policy: privacy_policy.PrivacyPolicy | None = None,
+) -> str | None:
+    """Infer the deepest registered project ID containing `cwd` (safe against forbidden paths)."""
+    pol = policy or privacy_policy.load_policy(root)
+    if pol.is_hard_banned_any_path(cwd):
+        return None
+    try:
+        resolved_cwd = cwd.resolve()
+    except OSError:
+        return None
+    if pol.is_hard_banned_any_path(resolved_cwd):
+        return None
+
+    plist = projects if projects is not None else _load_projects(root)
+    matches: list[tuple[int, int, int, str]] = []
+    for p in plist:
+        pdir = _resolve_project_dir(root, p, pol)
+        if pdir is None:
+            continue
+        try:
+            resolved_cwd.relative_to(pdir)
+        except ValueError:
+            continue
+        depth = len(pdir.parts)
+        active_rank = 1 if str(p.get("status") or "").lower() == "active" else 0
+        vis_rank = 1 if str(p.get("visibility") or "").lower() == "private" else 0
+        matches.append((depth, active_rank, vis_rank, str(p["id"])))
+
+    if not matches:
+        return None
+    matches.sort(key=lambda t: (-t[0], -t[1], -t[2], t[3]))
+    return matches[0][3]
+
+
+def _extract_doc_brief(md_path: Path) -> tuple[str, str, int, str]:
+    """Return (heading, 1-line summary, bytes, sha256_12) without loading huge files."""
+    raw = md_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    text = raw[:8192].decode("utf-8", errors="replace")
+    heading = ""
+    summary = ""
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("<!--") or s == "---":
+            continue
+        if s.startswith("#"):
+            if not heading:
+                heading = s.lstrip("#").strip()[:100]
+            continue
+        if not summary:
+            summary = " ".join(s.split())[:150]
+            if heading:
+                break
+    return heading or md_path.name, summary, len(raw), digest
+
+
+def discover_agents_hierarchy(
+    root: Path,
+    target_dir: Path | None = None,
+    *,
+    policy: privacy_policy.PrivacyPolicy | None = None,
+    rel_paths: bool = False,
+) -> list[dict[str, Any]]:
+    """Walk top-down from `root` to `target_dir`, collecting every non-symlink `AGENTS.md` in precedence order."""
+    pol = policy or privacy_policy.load_policy(root)
+    root_res = root.resolve()
+    if pol.is_hard_banned_any_path(root_res):
+        return []
+
+    dirs_to_walk: list[Path] = [root_res]
+    if target_dir is not None:
+        if not pol.is_hard_banned_any_path(target_dir):
+            try:
+                tgt_res = target_dir.resolve()
+            except OSError:
+                tgt_res = root_res
+            if tgt_res != root_res and not pol.is_hard_banned_any_path(tgt_res):
+                try:
+                    rel_parts = tgt_res.relative_to(root_res).parts
+                except ValueError:
+                    rel_parts = ()
+                cur = root_res
+                for part in rel_parts:
+                    nxt = cur / part
+                    if nxt.is_symlink() or _is_blocked(nxt, root_res, pol):
+                        break
+                    cur = nxt
+                    dirs_to_walk.append(cur)
+
+    chain: list[dict[str, Any]] = []
+    last_idx = len(dirs_to_walk) - 1
+    for idx, d in enumerate(dirs_to_walk):
+        if not d.is_dir() or d.is_symlink():
+            continue
+        agents_file = d / "AGENTS.md"
+        if not agents_file.is_file() or agents_file.is_symlink():
+            continue
+        if _is_blocked(agents_file, root_res, pol):
+            continue
+        rel = _safe_rel(agents_file, root_res) or "AGENTS.md"
+        heading, summary, size_b, sha12 = _extract_doc_brief(agents_file)
+        if idx == 0:
+            scope = "root"
+        elif idx == last_idx:
+            scope = "project"
+        else:
+            scope = "intermediate"
+        siblings = [
+            name
+            for name in _SIBLING_AGENT_FILES
+            if (d / name).is_file() and not (d / name).is_symlink() and not _is_blocked(d / name, root_res, pol)
+        ]
+        chain.append(
+            {
+                "level": len(chain),
+                "scope": scope,
+                "path": rel if rel_paths else str(agents_file),
+                "rel_path": rel,
+                "dir_rel": _safe_rel(d, root_res) or ".",
+                "heading": heading,
+                "summary": summary,
+                "bytes": size_b,
+                "sha256_short": sha12,
+                "siblings": siblings,
+            }
+        )
+    return chain
+
+
+def discover_core_dirs(
+    root: Path,
+    target_dir: Path | None = None,
+    *,
+    policy: privacy_policy.PrivacyPolicy | None = None,
+    max_entries: int = 14,
+) -> dict[str, Any]:
+    """Return compact workspace core directories and target project's top-level layout."""
+    pol = policy or privacy_policy.load_policy(root)
+    root_res = root.resolve()
+
+    ws_dirs: list[str] = []
+    if root_res.is_dir():
+        try:
+            children = sorted(root_res.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            children = []
+        for child in children:
+            name = child.name
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if name.startswith(".") or name in _NOISE_DIRS:
+                continue
+            if name != "audit_lane" and _is_blocked(child, root_res, pol):
+                continue
+            if name == "projects":
+                sub_cats: list[str] = []
+                try:
+                    for sub in sorted(child.iterdir(), key=lambda p: p.name.lower()):
+                        if (
+                            sub.is_dir()
+                            and not sub.is_symlink()
+                            and not sub.name.startswith(".")
+                            and sub.name.lower() != "personal"
+                            and not _is_blocked(sub, root_res, pol)
+                        ):
+                            sub_cats.append(sub.name)
+                except OSError:
+                    pass
+                if sub_cats:
+                    ws_dirs.append(f"projects/{{{','.join(sub_cats[:8])}}}/")
+                else:
+                    ws_dirs.append("projects/")
+            else:
+                ws_dirs.append(f"{name}/")
+
+    proj_dirs: list[str] = []
+    proj_files: list[str] = []
+    if target_dir is not None and target_dir.is_dir() and not target_dir.is_symlink():
+        try:
+            tgt_res = target_dir.resolve()
+        except OSError:
+            tgt_res = None
+        if tgt_res is not None and tgt_res != root_res and not _is_blocked(tgt_res, root_res, pol):
+            try:
+                p_children = sorted(tgt_res.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                p_children = []
+            for ch in p_children:
+                if ch.is_symlink() or _is_blocked(ch, root_res, pol):
+                    continue
+                if ch.is_dir():
+                    if ch.name.startswith(".") or ch.name in _NOISE_DIRS:
+                        continue
+                    proj_dirs.append(f"{ch.name}/")
+                elif ch.is_file() and ch.name in _KEY_ENTRY_FILES:
+                    proj_files.append(ch.name)
+
+    return {
+        "workspace": ws_dirs[:max_entries],
+        "project": proj_dirs[:max_entries],
+        "project_entry_files": proj_files,
+    }
+
+
+def _git_quick_status(target_dir: Path | None) -> dict[str, Any]:
+    if target_dir is None or not target_dir.is_dir():
+        return {"is_git": False}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(target_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+            creationflags=flags,
+        )
+        if head.returncode != 0:
+            return {"is_git": False}
+        sha = subprocess.run(
+            ["git", "-C", str(target_dir), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+            creationflags=flags,
+        )
+        st = subprocess.run(
+            ["git", "-C", str(target_dir), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+            creationflags=flags,
+        )
+        dirty_lines = [ln for ln in (st.stdout or "").splitlines() if ln.strip()]
+        return {
+            "is_git": True,
+            "branch": (head.stdout or "").strip() or "HEAD",
+            "head": (sha.stdout or "").strip() or "unknown",
+            "dirty_count": len(dirty_lines),
+        }
+    except (OSError, subprocess.SubprocessError):
+        return {"is_git": False}
+
+
+def collect_live_delta(
+    root: Path,
+    repo_id: str,
+    target_dir: Path | None,
+    *,
+    seat: str | None = None,
+    rel_paths: bool = False,
+) -> dict[str, Any]:
+    """Zero-burn read-only snapshot of git state, active seat flags, freezes, and unread bus messages."""
+    delta: dict[str, Any] = {
+        "git": _git_quick_status(target_dir),
+        "active_seats": [],
+        "blocked_seats": [],
+        "freezes": [],
+        "unread_bus": 0,
+        "delta_doc": None,
+    }
+
+    if repo_id and repo_id != hzm_paths.GLOBAL_REPO_ID:
+        try:
+            import seat_flag  # type: ignore[import-not-found]
+
+            r_id, r_path, r_vis = seat_flag.resolve_repo(root, repo_id)
+            state_dir, _ = seat_flag.hzm_state_dir(root, r_id, r_path, r_vis)
+            flags = seat_flag.load_seat_flags(state_dir, r_id)
+            for sname, row in sorted(flags.items()):
+                ph = str(row.get("phase") or "").lower()
+                raw_note = str(row.get("task") or row.get("last_action") or ph).strip()
+                if len(raw_note) > 48:
+                    raw_note = raw_note[:45].rstrip() + "..."
+                label = f"{sname}({raw_note})"
+                if ph == "active":
+                    delta["active_seats"].append(label)
+                elif ph == "blocked":
+                    delta["blocked_seats"].append(label)
+            dd = state_dir / "PROJECT_DELTA.md"
+            if dd.is_file():
+                delta["delta_doc"] = (_safe_rel(dd, root) or str(dd)) if rel_paths else str(dd)
+        except Exception:
+            pass
+
+        if target_dir is not None and not delta["delta_doc"]:
+            cand = target_dir / ".hzm" / "PROJECT_DELTA.md"
+            if cand.is_file():
+                delta["delta_doc"] = (_safe_rel(cand, root) or str(cand)) if rel_paths else str(cand)
+
+    try:
+        import matrix_freeze  # type: ignore[import-not-found]
+
+        fdir = matrix_freeze.default_freeze_dir(root)
+        active_leases, _ = matrix_freeze.load_leases(fdir, matrix_freeze.utc_now())
+        for _, ls in (active_leases or [])[:6]:
+            if isinstance(ls, dict):
+                scopes = ",".join(str(s) for s in (ls.get("scopes") or [])[:3])
+                delta["freezes"].append(f"{ls.get('seat')}:{scopes or ls.get('scope', '')}")
+    except Exception:
+        pass
+
+    if seat:
+        try:
+            import seat_bus  # type: ignore[import-not-found]
+
+            inbox = seat_bus.list_inbox(
+                root,
+                repo_arg=repo_id or hzm_paths.GLOBAL_REPO_ID,
+                seat=seat,
+                unread_only=True,
+                limit=20,
+                include_self=False,
+            )
+            msgs = inbox.get("messages") if isinstance(inbox, dict) else []
+            delta["unread_bus"] = len(msgs or [])
+        except Exception:
+            pass
+
+    return delta
+
+
+def build_cold_boot_packet(
+    root: Path,
+    *,
+    repo_arg: str | None = None,
+    cwd: Path | str | None = None,
+    seat: str | None = None,
+    include_pickup: bool = True,
+    terse: bool = True,
+    rel_paths: bool = False,
+) -> dict[str, Any]:
+    """Assemble the complete hierarchical cold-boot packet for a project or workspace."""
+    root_res = root.resolve()
+    policy = privacy_policy.load_policy(root_res)
+    projects = _load_projects(root_res)
+    idx = _projects_index(projects)
+
+    explicit_global = (repo_arg or "").strip() == hzm_paths.GLOBAL_REPO_ID
+    eff_repo = (repo_arg or "").strip()
+    cwd_path = Path(cwd).expanduser() if cwd else None
+    if not eff_repo:
+        inferred = infer_repo_from_path(root_res, cwd_path, projects, policy=policy) if cwd_path else None
+        eff_repo = inferred or hzm_paths.GLOBAL_REPO_ID
+
+    proj_rec = idx.get(eff_repo)
+    target_dir: Path | None = None
+    if explicit_global:
+        target_dir = root_res
+    elif proj_rec is not None:
+        target_dir = _resolve_project_dir(root_res, proj_rec, policy)
+    elif cwd_path is not None and not policy.is_hard_banned_any_path(cwd_path):
+        try:
+            c_res = cwd_path.resolve()
+            # Only adopt arbitrary cwd if it actually sits inside the workspace root!
+            c_res.relative_to(root_res)
+            if c_res.is_dir() and not _is_blocked(c_res, root_res, policy):
+                target_dir = c_res
+        except (OSError, ValueError):
+            target_dir = root_res
+    if target_dir is None:
+        target_dir = root_res
+
+    # If a subdirectory inside the project was passed via `cwd`, walk down to it so nested AGENTS.md files are found
+    walk_target = target_dir
+    if cwd_path is not None and target_dir is not None and not policy.is_hard_banned_any_path(cwd_path):
+        try:
+            c_res = cwd_path.resolve()
+            c_res.relative_to(target_dir)
+            if c_res.is_dir() and not _is_blocked(c_res, root_res, policy):
+                walk_target = c_res
+        except (ValueError, OSError):
+            pass
+
+    agents_chain = discover_agents_hierarchy(root_res, walk_target, policy=policy, rel_paths=rel_paths)
+    core_dirs = discover_core_dirs(root_res, target_dir, policy=policy)
+    live_delta = (
+        collect_live_delta(root_res, eff_repo, target_dir, seat=seat, rel_paths=rel_paths)
+        if include_pickup
+        else {}
+    )
+
+    visibility = str((proj_rec or {}).get("visibility") or "workspace")
+    is_local_only = visibility.lower() in ("local-only", "local_only")
+    proj_rel = (
+        _safe_rel(target_dir, root_res)
+        if target_dir is not None
+        else (str((proj_rec or {}).get("path") or "") if proj_rec else ".")
+    )
+    display_root = "." if rel_paths else str(root_res)
+    if target_dir is None:
+        display_proj_path = display_root
+    elif rel_paths:
+        display_proj_path = proj_rel or ("<local-only>" if is_local_only else str(proj_rec.get("path") if proj_rec else "."))
+    else:
+        display_proj_path = str(target_dir)
+
+    clean_seat = (seat or "SEAT").strip().lower() if seat else "SEAT"
+    cmd_repo = eff_repo if eff_repo != hzm_paths.GLOBAL_REPO_ID else "<ID>"
+    commands = {
+        "boot": f"hzm-boot --repo {cmd_repo} --seat {clean_seat}",
+        "pickup": f"hzm-flag pickup --seat {clean_seat} --repo {cmd_repo} --packet",
+        "start": f'hzm-flag start --seat {clean_seat} --repo {cmd_repo} --task "TASK" --json',
+        "stop": f'hzm-flag stop --seat {clean_seat} --repo {cmd_repo} --run-id RUN_ID --knows "..." --last-action "..."',
+        "find": f"hzm-where find WORDS --project {cmd_repo}",
+    }
+
+    # Compact active projects list for _global workspace boots (strictly excluding local-only paths)
+    active_projects: list[dict[str, str]] = []
+    if eff_repo == hzm_paths.GLOBAL_REPO_ID:
+        for p in projects:
+            vis = str(p.get("visibility") or "").lower()
+            if vis in ("local-only", "local_only") or str(p.get("status") or "").lower() != "active":
+                continue
+            active_projects.append(
+                {
+                    "id": str(p["id"]),
+                    "path": str(p.get("path") or ""),
+                    "visibility": vis,
+                    "category": str(p.get("category") or ""),
+                }
+            )
+
+    has_project_agents = any(item["scope"] in ("project", "intermediate") for item in agents_chain)
+    project_info = {
+        "id": eff_repo,
+        "name": str((proj_rec or {}).get("name") or ("Workspace Root" if eff_repo == hzm_paths.GLOBAL_REPO_ID else eff_repo)),
+        "visibility": visibility,
+        "category": str((proj_rec or {}).get("category") or "workspace"),
+        "status": str((proj_rec or {}).get("status") or "active"),
+        "path": display_proj_path,
+        "rel_path": proj_rel or ".",
+        "test_cmd": (proj_rec or {}).get("test_cmd"),
+        "milestone": str((proj_rec or {}).get("milestone") or "")[:220],
+        "next_action": str((proj_rec or {}).get("next_action") or "")[:220],
+        "has_project_agents_md": has_project_agents,
+    }
+
+    packet: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "workspace_root": display_root,
+        "seat": seat or None,
+        "project": project_info,
+        "core_dirs": core_dirs,
+        "agents_chain": agents_chain,
+        "live_delta": live_delta,
+        "active_projects": active_projects,
+        "commands": commands,
+    }
+    packet["terse_block"] = render_cold_boot_card(packet, terse=True)
+    packet["markdown"] = render_cold_boot_card(packet, terse=False)
+    packet["bytes"] = len(packet["terse_block"].encode("utf-8"))
+    return packet
+
+
+def render_cold_boot_card(packet: dict[str, Any], *, terse: bool = True) -> str:
+    """Render a cold-boot packet into a super-tight text block or readable Markdown card."""
+    proj = packet["project"]
+    core = packet["core_dirs"]
+    chain = packet["agents_chain"]
+    delta = packet.get("live_delta") or {}
+    git_st = delta.get("git") or {}
+    seat = packet.get("seat") or "any"
+
+    lines: list[str] = [
+        f"[HZM COLD BOOT :: {proj['id']} ({proj['visibility']})]",
+        f"WORKSPACE: {packet['workspace_root']} | PROJECT: {proj['name']} ({proj['path']}) | SEAT: {seat}",
+    ]
+
+    status_bits: list[str] = []
+    if git_st.get("is_git"):
+        dirty = f"{git_st['dirty_count']} dirty" if git_st.get("dirty_count") else "clean"
+        status_bits.append(f"git={git_st['branch']}@{git_st['head']} ({dirty})")
+    if proj.get("test_cmd"):
+        status_bits.append(f"test=`{proj['test_cmd']}`")
+    if status_bits:
+        lines.append("STATE: " + " | ".join(status_bits))
+
+    if proj.get("next_action"):
+        lines.append(f"NEXT: {proj['next_action']}")
+    elif proj.get("milestone") and not terse:
+        lines.append(f"MILESTONE: {proj['milestone']}")
+
+    ws_dirs = core.get("workspace") or []
+    if ws_dirs:
+        lines.append("CORE DIRS (workspace): " + ", ".join(ws_dirs))
+
+    proj_dirs = core.get("project") or []
+    proj_files = core.get("project_entry_files") or []
+    if proj_dirs or proj_files:
+        p_parts = []
+        if proj_dirs:
+            p_parts.append(", ".join(proj_dirs))
+        if proj_files:
+            p_parts.append("files: " + ", ".join(proj_files))
+        lines.append("CORE DIRS (project): " + " | ".join(p_parts))
+
+    lines.append("AGENTS HIERARCHY (follow top -> down; root safety/privacy/ask-first rules cannot be weakened):")
+    if chain:
+        for idx, item in enumerate(chain, 1):
+            sib = f" [+{','.join(item['siblings'])}]" if (item.get("siblings") and not terse) else ""
+            brief = item["heading"]
+            if not terse and item.get("summary"):
+                brief = f"{item['heading']} — {item['summary']}"
+            lines.append(f"  {idx}. [{item['scope'].upper()}] {item['path']} — {brief}{sib}")
+    else:
+        lines.append("  (no AGENTS.md files found along path)")
+
+    if proj["id"] != hzm_paths.GLOBAL_REPO_ID and not proj.get("has_project_agents_md"):
+        if str(proj.get("visibility")).lower() == "public":
+            lines.append("  note: public repo intentionally has no project AGENTS.md (root AGENTS.md + projects.json apply).")
+        else:
+            lines.append("  note: no project-level AGENTS.md yet (follow root AGENTS.md).")
+
+    active_projs = packet.get("active_projects") or []
+    if active_projs:
+        compact = ", ".join(f"{p['id']}({p['path']})" for p in active_projs[:12])
+        more = f" +{len(active_projs) - 12} more" if len(active_projs) > 12 else ""
+        lines.append(f"ACTIVE PROJECTS: {compact}{more}")
+
+    delta_bits: list[str] = []
+    if delta.get("active_seats"):
+        delta_bits.append("active=" + ",".join(delta["active_seats"][:4]))
+    if delta.get("blocked_seats"):
+        delta_bits.append("blocked=" + ",".join(delta["blocked_seats"][:3]))
+    if delta.get("freezes"):
+        delta_bits.append("freezes=" + ",".join(delta["freezes"][:4]))
+    if delta.get("unread_bus"):
+        delta_bits.append(f"unread_bus={delta['unread_bus']}")
+    if delta.get("delta_doc"):
+        delta_bits.append(f"delta={delta['delta_doc']}")
+    if delta_bits:
+        lines.append("LIVE DELTA: " + " | ".join(delta_bits))
+
+    cmds = packet["commands"]
+    if terse:
+        lines.append(f"PICKUP: `{cmds['pickup']}`")
+    else:
+        lines.append("COMMANDS:")
+        lines.append(f"  pickup: `{cmds['pickup']}`")
+        lines.append(f"  start:  `{cmds['start']}`")
+        lines.append(f"  stop:   `{cmds['stop']}`")
+    lines.append("[END HZM COLD BOOT]")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    hzm_paths.use_utf8_output()
+    ap = argparse.ArgumentParser(description="Build a super-tight hierarchical cold-boot card for any agent interface.")
+    ap.add_argument("--root", default=None, help="Workspace root containing projects.json (defaults to HZM_ROOT / discovery)")
+    ap.add_argument("--repo", default=None, help="Registered project ID (or _global; auto-inferred from --path/cwd if omitted)")
+    ap.add_argument("--path", default=None, help="Working directory used to infer project and nested AGENTS.md hierarchy")
+    ap.add_argument("--seat", default=os.environ.get("HZM_SEAT") or None, help="Seat name (neon, mira, claude, local, etc.)")
+    ap.add_argument("--no-pickup", action="store_true", help="Skip live git/flag/freeze/bus delta probes")
+    ap.add_argument("--full", action="store_true", help="Emit expanded Markdown card instead of terse boot block")
+    ap.add_argument("--rel-paths", action="store_true", help="Emit workspace-relative paths only (no personal/absolute paths)")
+    ap.add_argument("--json", action="store_true", help="Emit structured JSON packet")
+    args = ap.parse_args(argv)
+
+    root = hzm_paths.discover_root(args.root)
+    cwd = Path(args.path) if args.path else Path.cwd()
+    packet = build_cold_boot_packet(
+        root,
+        repo_arg=args.repo,
+        cwd=cwd,
+        seat=args.seat,
+        include_pickup=not args.no_pickup,
+        terse=not args.full,
+        rel_paths=args.rel_paths,
+    )
+    if args.json:
+        print(json.dumps(packet, indent=2, ensure_ascii=False))
+    else:
+        print(packet["markdown"] if args.full else packet["terse_block"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
