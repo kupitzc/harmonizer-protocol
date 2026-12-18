@@ -31,6 +31,11 @@ Usage:
   python -B tools/cross_invoke.py register --seat mira --driver wsl_codex_cli --model-family openai ...
   python -B tools/cross_invoke.py invoke --from neon --to claude --repo my-app \
       --authorized-by human --mode read-only --prompt "Audit tools/seat_bus.py" [--dry-run] [--json]
+  python -B tools/cross_invoke.py runs [RUN_ID] [--active] [--limit N] [--json]
+
+Live status: every live run writes .hzm/runs/<run_id>/status.json
+(queued -> started -> working heartbeat -> done | timeout | failed) and threads a short
+"received, started" system note onto the bus request; see run_status.py.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -55,6 +61,7 @@ from typing import Any
 
 import alloc_watch
 import project_guide
+import run_status
 import seat_bus
 from hzm_paths import (
     GLOBAL_REPO_ID,
@@ -2008,6 +2015,23 @@ def invoke_seat(
             "started_utc": utc_now_str(),
         }
         atomic_write_json(run_dir / "request.json", request_record)
+        tracker = run_status.RunTracker(
+            run_dir,
+            {
+                "run_id": run_id,
+                "from_seat": caller,
+                "to_seat": target,
+                "repo_id": repo_id,
+                "role": role,
+                "mode": mode,
+                "driver": spec.driver,
+                "channel": ch_name,
+                "request_msg_id": request_msg_id,
+                "timeout_sec": eff_timeout_sec,
+                "started_utc": request_record["started_utc"],
+            },
+        )
+        tracker.set("queued")
     except BaseException:
         # No adapter has been called yet. Return this reservation to the account.
         if metered:
@@ -2043,6 +2067,12 @@ def invoke_seat(
             exit_code = 1
             error_text = str(exc)
     elif spec.driver == "openai_compat_api":
+        tracker.set("started")
+        _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id,
+                           caller=caller, target=target, subject=eff_subject, channel=ch_name, run_id=run_id,
+                           driver=spec.driver, timeout_sec=eff_timeout_sec, swarm_id=swarm_id, depth=eff_depth,
+                           vis=vis)
+        tracker.start_heartbeat([])
         try:
             reply_text, remote_session_id, driver_meta = _dispatch_openai_compat_api(envelope_text, spec, eff_timeout_sec)
             if not reply_text:
@@ -2050,6 +2080,8 @@ def invoke_seat(
                 exit_code = 1
                 error_text = "The API endpoint returned an empty reply."
         except PolicyRefusalError:
+            tracker.stop_heartbeat()
+            tracker.set("failed", error="policy refusal")
             if metered:
                 alloc_watch.release_reservation(root, spec.model_family, run_id)
             raise
@@ -2057,6 +2089,8 @@ def invoke_seat(
             status = "FAILED"
             exit_code = 1
             error_text = str(exc)
+        finally:
+            tracker.stop_heartbeat()
     else:
         assert cmd_preview is not None
         child_env = os.environ.copy()
@@ -2088,64 +2122,84 @@ def invoke_seat(
             previous = [item for item in child_env.get("WSLENV", "").split(":")
                         if item and item.split("/")[0] not in names]
             child_env["WSLENV"] = ":".join(previous + exports)
+        stdout_log = run_dir / "stdout.log"
+        stderr_log = run_dir / "stderr.log"
         try:
             wire_input: str | None = envelope_text
             if input_format == "agy-stream":
                 wire_input = json.dumps({"event": "user", "message": {"content": envelope_text}}) + "\n"
             elif input_format == "file":
                 wire_input = None
-            proc = subprocess.run(
-                cmd_preview,
-                input=wire_input,
-                cwd=str(eff_cwd),
-                env=child_env,
-                capture_output=True,
-                text=True,
-                timeout=eff_timeout_sec,
-                check=False,
-                encoding="utf-8",
-                errors="replace",
-            )
-            exit_code = proc.returncode
-            (run_dir / "stdout.log").write_text(proc.stdout or "", encoding="utf-8", newline="\n")
-            (run_dir / "stderr.log").write_text(proc.stderr or "", encoding="utf-8", newline="\n")
-            reply_text, remote_session_id, driver_meta = parse_driver_output(spec.driver, proc.stdout or "", output_file)
-            if proc.returncode != 0 or driver_meta.get("is_error") is True:
-                status = "FAILED"
-                exit_code = proc.returncode or 1
-                error_text = (reply_text if driver_meta.get("is_error") else
-                              (proc.stderr or proc.stdout or "").strip())[-1200:]
-            elif driver_meta.get("async") is True:
-                status = "DISPATCHED_ASYNC"
-            elif not reply_text:
-                status = "FAILED"
-                exit_code = 1
-                error_text = "The adapter exited without returning a reply."
-        except subprocess.TimeoutExpired as exc:
-            status = "TIMEOUT"
-            exit_code = 124
-            raw_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-            if raw_out:
-                (run_dir / "stdout.log").write_text(raw_out, encoding="utf-8", newline="\n")
-            if raw_err:
-                (run_dir / "stderr.log").write_text(raw_err, encoding="utf-8", newline="\n")
-            salvaged, remote_session_id, partial_meta = parse_driver_output(spec.driver, raw_out, output_file)
-            if partial_meta:
-                driver_meta.update(partial_meta)
-            if not salvaged and raw_out.strip():
-                salvaged = raw_out.strip()
-            if not salvaged and output_file.is_file():
+            timed_out = False
+            exc_note = ""
+            with stdout_log.open("wb") as out_f, stderr_log.open("wb") as err_f:
+                proc = subprocess.Popen(
+                    cmd_preview,
+                    stdin=subprocess.PIPE if wire_input is not None else subprocess.DEVNULL,
+                    stdout=out_f,
+                    stderr=err_f,
+                    cwd=str(eff_cwd),
+                    env=child_env,
+                )
+                tracker.set("started", pid=proc.pid)
+                _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id,
+                                   caller=caller, target=target, subject=eff_subject, channel=ch_name,
+                                   run_id=run_id, driver=spec.driver, timeout_sec=eff_timeout_sec,
+                                   swarm_id=swarm_id, depth=eff_depth, vis=vis)
+                tracker.start_heartbeat([stdout_log, stderr_log, output_file])
+                writer: threading.Thread | None = None
+                if wire_input is not None and proc.stdin is not None:
+                    # Match text-mode subprocess.run: UTF-8 with platform newlines on stdin.
+                    payload = wire_input.replace("\n", os.linesep).encode("utf-8", errors="replace")
+                    writer = threading.Thread(target=_feed_stdin, args=(proc.stdin, payload), daemon=True)
+                    writer.start()
                 try:
-                    salvaged = output_file.read_text(encoding="utf-8", errors="replace").strip()
-                except OSError:
-                    salvaged = ""
-            if salvaged:
-                driver_meta["partial_output"] = salvaged[-8000:]
-                reply_text = f"[PARTIAL OUTPUT BEFORE TIMEOUT]\n{salvaged[-8000:]}"
-                error_text = f"Timed out after {eff_timeout_sec}s (salvaged {len(salvaged)} chars): {exc}"
+                    proc.wait(timeout=eff_timeout_sec)
+                except subprocess.TimeoutExpired as exc:
+                    timed_out = True
+                    exc_note = str(exc)
+                    _kill_process_tree(proc)
+                finally:
+                    tracker.stop_heartbeat()
+                    if writer is not None:
+                        writer.join(timeout=5)
+            raw_out = _read_log_text(stdout_log)
+            raw_err = _read_log_text(stderr_log)
+            stdout_log.write_text(raw_out, encoding="utf-8", newline="\n")
+            stderr_log.write_text(raw_err, encoding="utf-8", newline="\n")
+            if not timed_out:
+                exit_code = proc.returncode
+                reply_text, remote_session_id, driver_meta = parse_driver_output(spec.driver, raw_out, output_file)
+                if proc.returncode != 0 or driver_meta.get("is_error") is True:
+                    status = "FAILED"
+                    exit_code = proc.returncode or 1
+                    error_text = (reply_text if driver_meta.get("is_error") else
+                                  (raw_err or raw_out or "").strip())[-1200:]
+                elif driver_meta.get("async") is True:
+                    status = "DISPATCHED_ASYNC"
+                elif not reply_text:
+                    status = "FAILED"
+                    exit_code = 1
+                    error_text = "The adapter exited without returning a reply."
             else:
-                error_text = f"Timed out after {eff_timeout_sec}s: {exc}"
+                status = "TIMEOUT"
+                exit_code = 124
+                salvaged, remote_session_id, partial_meta = parse_driver_output(spec.driver, raw_out, output_file)
+                if partial_meta:
+                    driver_meta.update(partial_meta)
+                if not salvaged and raw_out.strip():
+                    salvaged = raw_out.strip()
+                if not salvaged and output_file.is_file():
+                    try:
+                        salvaged = output_file.read_text(encoding="utf-8", errors="replace").strip()
+                    except OSError:
+                        salvaged = ""
+                if salvaged:
+                    driver_meta["partial_output"] = salvaged[-8000:]
+                    reply_text = f"[PARTIAL OUTPUT BEFORE TIMEOUT]\n{salvaged[-8000:]}"
+                    error_text = f"Timed out after {eff_timeout_sec}s (salvaged {len(salvaged)} chars): {exc_note}"
+                else:
+                    error_text = f"Timed out after {eff_timeout_sec}s: {exc_note}"
         except OSError as exc:
             status = "FAILED"
             exit_code = 1
@@ -2245,7 +2299,100 @@ def invoke_seat(
         "finished_utc": utc_now_str(),
     }
     atomic_write_json(run_dir / "receipt.json", receipt)
+    tracker.set(
+        run_status.RECEIPT_TO_STATE.get(status, status.lower()),
+        receipt_status=status,
+        exit_code=exit_code,
+        reply_msg_id=reply_msg_id,
+        driver_elapsed_ms=elapsed_ms,
+        finished_utc=receipt["finished_utc"],
+        error=error_text[-300:] if error_text else "",
+    )
     return receipt
+
+
+def _feed_stdin(stream: Any, payload: bytes) -> None:
+    try:
+        stream.write(payload)
+        stream.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Kill a timed-out driver and, on Windows, the node/CLI children it spawned."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _read_log_text(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    # Same universal-newline normalization as text-mode subprocess.run.
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _post_started_note(
+    root: Path,
+    *,
+    post_to_bus: bool,
+    request_msg_id: str | None,
+    repo_id: str,
+    caller: str,
+    target: str,
+    subject: str,
+    channel: str,
+    run_id: str,
+    driver: str,
+    timeout_sec: int,
+    swarm_id: str | None,
+    depth: int,
+    vis: str,
+) -> None:
+    """Thread a short 'received, started' system note onto the request so bus/HUD show the call is live."""
+    if not post_to_bus or not request_msg_id:
+        return
+    body = (
+        f"Received and started. run_id={run_id} | target={target} | driver={driver} | timeout={timeout_sec}s\n"
+        f"Live status: hzm runs {run_id}"
+    )
+    try:
+        seat_bus.send_message(
+            root,
+            repo_arg=repo_id,
+            from_seat=target,
+            to_seats=[caller],
+            subject=f"Started: {subject}"[:200],
+            body=body,
+            channel=channel,
+            kind="system",
+            priority="low",
+            reply_to=request_msg_id,
+            swarm_id=swarm_id,
+            parent_run_id=run_id,
+            depth=depth,
+            allow_local_paths=(vis == "local_only"),
+        )
+    except (OSError, ValueError):
+        pass  # A status note must never fail the call itself.
 
 
 def _redact_for_channel(text: str) -> str:
@@ -2688,6 +2835,11 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--api-key-env", help="Env var name holding Bearer token for driver=openai_compat_api (never raw secret)")
     pr.add_argument("--notes", default="")
 
+    pru = sub.add_parser("runs", parents=[common], help="List recent cross-seat runs with live state (read-only)")
+    pru.add_argument("run_id", nargs="?", help="Show one run's status and state history")
+    pru.add_argument("--limit", type=int, default=15)
+    pru.add_argument("--active", action="store_true", help="Only queued/started/working runs")
+
     pi = sub.add_parser("invoke", aliases=["call"], parents=[common], help="Invoke a target seat through its registered/discovered adapter")
     pi.add_argument("--from", dest="from_seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT"))
     pi.add_argument("--to", dest="to_seat", required=True)
@@ -2750,6 +2902,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Bound project calls to {root}")
             return 0
         root = call_workspace(args.root) if args.cmd == "call" else discover_root(args.root)
+        if args.cmd == "runs":
+            if args.run_id:
+                row, status_doc = run_status.read_status(root, args.run_id)
+                if args.json:
+                    print(json.dumps({"run": row, "status": status_doc}, indent=2, ensure_ascii=False))
+                else:
+                    print(run_status.format_run_detail(row, status_doc))
+                return 0
+            rows = run_status.list_runs(root, limit=max(1, args.limit), active_only=args.active)
+            if args.json:
+                print(json.dumps({"runs": rows}, indent=2, ensure_ascii=False))
+            else:
+                print(run_status.format_runs_table(rows))
+            return 0
         if args.cmd == "health":
             recovered: list[str] = []
             if args.recover_local is not None:

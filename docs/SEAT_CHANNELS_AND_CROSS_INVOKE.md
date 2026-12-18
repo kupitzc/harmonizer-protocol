@@ -105,6 +105,15 @@ python -B tools/cross_invoke.py --root <HZM_ROOT> invoke --from neon --to claude
 3. `role=auditor` enforces `mode=read-only`, `max_nested=0`, cross-model family disjointness (`caller.model_family != auditor.model_family`), and an enforceable read-only adapter or isolated read-only snapshot.
 4. `HZM_CALL_DEPTH` / `max_depth` and `HZM_ALLOWED_NESTED` propagate through child environments to stop runaway recursion.
 
+**Live call status.** A live call is visible while it runs, not only when the receipt lands:
+
+- `.hzm/runs/<run_id>/status.json` (`harmonizer.run_status.v1`) moves `queued -> started -> working -> done | timeout | failed` with timestamps. While the driver runs, a heartbeat rewrites it every `HZM_CALL_HEARTBEAT_SEC` seconds (default 30) with elapsed seconds and the last line of partial driver output. `stdout.log` and `stderr.log` fill as the driver writes.
+- When the driver starts, a short `system` note ("Received and started", run id, target, driver, timeout) is threaded onto the bus request. The existing reply or escalation remains the end message.
+- `hzm runs` lists recent calls with state, elapsed time and timeout (`--active`, `--limit N`, `--json`); `hzm runs <run_id>` shows one call's state history. A call with no heartbeat for three intervals and past its timeout shows as `stale`.
+- The cockpit HUD lists active and recently finished calls in the seat radar.
+
+`receipt.json` keeps its `harmonizer.invoke_receipt.v1` format.
+
 ---
 
 A disposable Git worktree isolates tracked edits for a cooperative worker. A custom command still runs with its host process permissions. For an untrusted adapter, enforce filesystem access in the execution environment before granting it an auditor seat.

@@ -5,11 +5,14 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import cross_invoke
 import project_guide
 import pytest
+import run_status
 import seat_bus
 
 
@@ -200,6 +203,8 @@ def test_registered_guide_reaches_provider_stdin_and_receipt(tmp_path):
     registration = project_guide.sync(root, "pub-proj", "README.md", "USAGE.md", mirror)
     reader = _write_mock_cli(tmp_path, "stdin", """
 import sys
+import threading
+import time
 request = sys.stdin.read()
 assert "Project description 418" in request and "Usage instruction 912" in request
 print("Read both from stdin")
@@ -388,7 +393,7 @@ def test_auditor_role_enforces_read_only_no_nesting_and_cross_family(tmp_path: P
     assert res["reply_text"] == "AUDIT_PASS"
     assert res["request_msg_id"] and res["reply_msg_id"]
     thread = seat_bus.read_message_or_thread(root, repo_arg="priv-proj", msg_id=res["reply_msg_id"], thread=True)
-    assert [m["kind"] for m in thread["messages"]] == ["audit_request", "audit_verdict"]
+    assert [m["kind"] for m in thread["messages"]] == ["audit_request", "system", "audit_verdict"]
 
 
 def test_depth_cap_and_mailbox_bridge_fallback(tmp_path: Path) -> None:
@@ -829,28 +834,26 @@ def test_guide_mode_ref_none_and_prompt_budget_warning(tmp_path: Path) -> None:
 
 def test_timeout_salvages_partial_stdout_into_receipt_and_bus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = _make_workspace(tmp_path)
+    slow = _write_mock_cli(tmp_path, "slow", (
+        "import sys, time\n"
+        "sys.stdin.read()\n"
+        "print('PARTIAL REASONING: found bug in line 42 before timeout', flush=True)\n"
+        "print('still thinking...', file=sys.stderr, flush=True)\n"
+        "time.sleep(60)\n"
+    ))
     cross_invoke.register_adapter(
         root,
         cross_invoke.AdapterSpec(
             seat="slow-peer",
             driver="command",
-            cmd_template=[sys.executable, "-c", "pass"],
+            cmd_template=["{python}", str(slow)],
             model_family="openai",
             hosting="cloud",
             supports_write=False,
             enforceable_read_only=True,
         ),
     )
-
-    def _fake_timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(
-            cmd=args[0],
-            timeout=5,
-            output="PARTIAL REASONING: found bug in line 42 before timeout",
-            stderr="still thinking...",
-        )
-
-    monkeypatch.setattr(cross_invoke.subprocess, "run", _fake_timeout)
+    monkeypatch.setenv("HZM_CALL_HEARTBEAT_SEC", "0.3")
     res = cross_invoke.invoke_seat(
         root,
         from_seat="neon",
@@ -858,7 +861,7 @@ def test_timeout_salvages_partial_stdout_into_receipt_and_bus(tmp_path: Path, mo
         repo_arg="priv-proj",
         prompt="Audit line 42",
         authorized_by="colin",
-        timeout_sec=5,
+        timeout_sec=3,
         ignore_alloc=True,
     )
     assert res["status"] == "TIMEOUT"
@@ -870,6 +873,97 @@ def test_timeout_salvages_partial_stdout_into_receipt_and_bus(tmp_path: Path, mo
     assert "still thinking..." in (run_dir / "stderr.log").read_text(encoding="utf-8")
     inbox = seat_bus.list_inbox(root, repo_arg="priv-proj", seat="neon", unread_only=True)
     assert any("found bug in line 42" in m["body"] for m in inbox["messages"])
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    states = [h["state"] for h in status["history"]]
+    assert states == ["queued", "started", "working", "timeout"]
+    assert status["heartbeats"] >= 1
+    assert "found bug in line 42" in status["last_output_line"]
+    assert status["receipt_status"] == "TIMEOUT" and status["timeout_sec"] == 3
+
+
+def test_live_status_lifecycle_bus_note_and_runs_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+    worker = _write_mock_cli(tmp_path, "worker", (
+        "import sys, time\n"
+        "sys.stdin.read()\n"
+        "print('step 1 of 2', flush=True)\n"
+        "time.sleep(1.2)\n"
+        "print('WORK_DONE', flush=True)\n"
+    ))
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(seat="peer", driver="command", cmd_template=["{python}", str(worker)],
+                                 model_family="openai", hosting="cloud", enforceable_read_only=True),
+    )
+    monkeypatch.setenv("HZM_CALL_HEARTBEAT_SEC", "0.3")
+    seen: list[str] = []
+    done = threading.Event()
+
+    def _watch() -> None:
+        runs = root / ".hzm" / "runs"
+        while not done.is_set():
+            for f in runs.glob("run_*/status.json") if runs.is_dir() else []:
+                try:
+                    st = json.loads(f.read_text(encoding="utf-8"))["state"]
+                except (OSError, ValueError, KeyError):
+                    continue
+                if not seen or seen[-1] != st:
+                    seen.append(st)
+            time.sleep(0.05)
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    res = cross_invoke.invoke_seat(root, from_seat="neon", to_seat="peer", repo_arg="priv-proj",
+                                   prompt="Do the thing", authorized_by="colin", timeout_sec=30, ignore_alloc=True)
+    time.sleep(0.2)
+    done.set()
+    watcher.join(timeout=2)
+    assert res["status"] == "COMPLETED" and res["reply_text"] == "step 1 of 2\nWORK_DONE"
+    assert "working" in seen and seen[-1] == "done"
+    run_dir = Path(res["receipt_path"]).parent
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    assert [h["state"] for h in status["history"]] == ["queued", "started", "working", "done"]
+    assert status["pid"] and status["exit_code"] == 0
+    # Receipt stays backward compatible: same schema, no new required fields.
+    assert res["schema_version"] == cross_invoke.RECEIPT_SCHEMA and "state" not in res
+    # A short 'started' note is threaded between the request and the reply.
+    thread = seat_bus.read_message_or_thread(root, repo_arg="priv-proj", msg_id=res["reply_msg_id"], thread=True)
+    kinds = [m["kind"] for m in thread["messages"]]
+    assert kinds == ["request", "system", "reply"]
+    note = thread["messages"][1]
+    assert res["run_id"] in note["body"] and "timeout=30s" in note["body"] and note["from_seat"] == "peer"
+
+    rows = run_status.list_runs(root)
+    assert rows[0]["run_id"] == res["run_id"] and rows[0]["state"] == "done"
+    assert cross_invoke.main(["runs", "--root", str(root)]) == 0
+    table = capsys.readouterr().out
+    assert "done" in table and res["run_id"] in table and "neon->peer" in table
+    assert cross_invoke.main(["runs", res["run_id"], "--root", str(root), "--json"]) == 0
+    detail = json.loads(capsys.readouterr().out)
+    assert detail["run"]["state"] == "done" and detail["status"]["history"][0]["state"] == "queued"
+    assert cross_invoke.main(["runs", "--active", "--root", str(root)]) == 0
+    assert "No cross-seat runs found." in capsys.readouterr().out
+
+
+def test_runs_summary_handles_legacy_and_stale_runs(tmp_path: Path) -> None:
+    root = _make_workspace(tmp_path)
+    runs = root / ".hzm" / "runs"
+    legacy = runs / "run_20261201T000000_000000Z_neon_to_mira_aaaaaaaa"
+    legacy.mkdir(parents=True)
+    (legacy / "receipt.json").write_text(json.dumps({"status": "TIMEOUT", "from_seat": "neon", "to_seat": "mira",
+                                                     "timeout_sec": 300, "elapsed_ms": 300500}), encoding="utf-8")
+    stale = runs / "run_20261202T000000_000000Z_neon_to_mira_bbbbbbbb"
+    stale.mkdir()
+    (stale / "status.json").write_text(json.dumps({"state": "working", "timeout_sec": 60,
+                                                   "started_utc": "2026-12-02T00:00:00Z",
+                                                   "heartbeat_utc": "2026-12-02T00:00:30Z"}), encoding="utf-8")
+    rows = {r["run_id"]: r for r in run_status.list_runs(root)}
+    assert rows[legacy.name]["state"] == "timeout" and rows[legacy.name]["elapsed_sec"] == 300.5
+    assert rows[stale.name]["state"] == "stale" and not rows[stale.name]["active"]
+    with pytest.raises(ValueError):
+        run_status.read_status(root, "../escape")
 
 
 def test_auto_guide_mode_incursion_depth_and_text_budget_warning(

@@ -1068,3 +1068,21 @@ def test_hud_offline_vendor_lifts_to_h1_and_csrf_guards_recover_endpoint(
         server.server_close()
         thread.join(timeout=2)
 
+
+
+def test_scan_live_calls_shows_active_and_recent_runs_only(tmp_path: Path) -> None:
+    runs = tmp_path / ".hzm" / "runs"
+    now = hzm_paths.utc_now_str()
+    active = runs / "run_20261218T000002_000000Z_claude_to_mira_aaaaaaaa"
+    active.mkdir(parents=True)
+    (active / "status.json").write_text(json.dumps({
+        "state": "working", "from_seat": "claude", "to_seat": "mira", "role": "auditor", "timeout_sec": 900,
+        "started_utc": now, "heartbeat_utc": now, "last_output_line": "reading section 3",
+    }), encoding="utf-8")
+    old = runs / "run_20261201T000001_000000Z_neon_to_mira_bbbbbbbb"
+    old.mkdir()
+    (old / "receipt.json").write_text(json.dumps({"status": "COMPLETED", "finished_utc": "2026-12-01T00:10:00Z",
+                                                  "elapsed_ms": 1000}), encoding="utf-8")
+    calls = cockpit_hud._scan_live_calls(tmp_path)
+    assert [c["run_id"] for c in calls] == [active.name]
+    assert calls[0]["active"] and calls[0]["last_output_line"] == "reading section 3"

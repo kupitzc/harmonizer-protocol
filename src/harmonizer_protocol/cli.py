@@ -245,6 +245,7 @@ COCKPIT_VERBS: dict[str, tuple[str, tuple[str, ...] | None, str]] = {
         "Remember a trusted cockpit for calls from any directory.",
     ),
     "call": ("cross_invoke.py", None, "Call a peer in the selected project and return its reply."),
+    "runs": ("cross_invoke.py", None, "List recent peer calls with live state, elapsed time and timeout."),
     "guide": ("project_guide.py", (), "Sync or read a project's selected description and usage files."),
 }
 

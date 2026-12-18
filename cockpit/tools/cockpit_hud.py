@@ -57,6 +57,7 @@ import free_swarm
 import hzm_paths
 import matrix_freeze
 import publish_gate
+import run_status
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
@@ -364,6 +365,25 @@ def _ts_epoch(iso: str) -> float:
         return datetime.fromisoformat(iso).timestamp()
     except ValueError:
         return 0.0
+
+
+def _scan_live_calls(root: Path, recent_sec: float = 600.0) -> list[dict[str, Any]]:
+    """Active ``hzm call`` runs plus ones finished in the last 10 minutes (read-only file scan)."""
+    try:
+        rows = run_status.list_runs(root, limit=8)
+    except (OSError, ValueError):
+        return []
+    now = time.time()
+    keep: list[dict[str, Any]] = []
+    for r in rows:
+        if r["active"] or r["state"] == "stale":
+            keep.append(r)
+            continue
+        fin = _ts_epoch(str(r.get("finished_utc") or "")) if r.get("finished_utc") else 0.0
+        if fin and now - fin <= recent_sec:
+            keep.append(r)
+    return [{k: r.get(k) for k in ("run_id", "state", "active", "from_seat", "to_seat", "role", "elapsed_sec",
+                                   "timeout_sec", "last_output_line", "finished_utc")} for r in keep[:6]]
 
 
 def _scan_active_freezes(root: Path) -> list[dict[str, Any]]:
@@ -1184,6 +1204,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
     seats = c.get_or_compute("seat_flags", 5.0, lambda: _scan_seat_flags(root))
     freezes = c.get_or_compute("active_freezes", 5.0, lambda: _scan_active_freezes(root))
     campaigns = c.get_or_compute("campaigns", 5.0, lambda: _scan_campaigns(root))
+    live_calls = c.get_or_compute("live_calls", 3.0, lambda: _scan_live_calls(root))
 
     active_by_family: dict[str, int] = {}
     for s in seats:
@@ -1385,6 +1406,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
             "vendors": free_cards,
         },
         "seats": seats,
+        "live_calls": live_calls,
         "freezes": freezes,
         "campaigns": campaigns,
         "triad": triad,
@@ -2166,7 +2188,7 @@ function renderTriad(data) {
   // Lane 3 (A3): AI-to-AI Only Plans & Communications (densely collapsed by default)
   const a3Open = !document.getElementById("paneAiOnly")?.classList.contains("collapsed");
   document.getElementById("aiOnlySummary").textContent =
-    `${a3.plan_count || 0} PLANS · ${a3.active_seat_count || 0}/${a3.seat_count || 0} SEATS · ${a3.freeze_count || 0} LOCKS · ${a3.msgs_24h || 0} MSGS (24H) · ${a3Open ? "COLLAPSE" : "EXPAND"}`;
+    `${(data.live_calls || []).filter(r => r.active).length ? `${(data.live_calls || []).filter(r => r.active).length} CALLS LIVE · ` : ""}${a3.plan_count || 0} PLANS · ${a3.active_seat_count || 0}/${a3.seat_count || 0} SEATS · ${a3.freeze_count || 0} LOCKS · ${a3.msgs_24h || 0} MSGS (24H) · ${a3Open ? "COLLAPSE" : "EXPAND"}`;
   document.getElementById("aiPlanCount").textContent = `${a3.plan_count || 0}P · ${a3.freeze_count || 0}L`;
 
   const aiPlanEl = document.getElementById("aiPlanList");
@@ -2194,7 +2216,7 @@ function renderTriad(data) {
     aiPlanEl.innerHTML = pHtml || `<div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);padding:6px 2px;">No internal AI plans or active locks.</div>`;
   }
 
-  renderSeats(a3.seats || data.seats || []);
+  renderSeats(a3.seats || data.seats || [], data.live_calls || []);
 
   const busEl = document.getElementById("aiBusList");
   document.getElementById("aiBusCount").textContent = `${a3.msgs_1h || 0}/1H · ${a3.msgs_24h || 0}/24H`;
@@ -2222,15 +2244,38 @@ function renderTriad(data) {
 
 function renderCampaigns(data) { renderTriad(data); }
 
-function renderSeats(seats) {
+function fmtSecs(v) {
+  const n = Math.max(0, Math.floor(Number(v) || 0));
+  return n >= 60 ? `${Math.floor(n / 60)}m${String(n % 60).padStart(2, "0")}s` : `${n}s`;
+}
+
+function renderLiveCalls(calls) {
+  return calls.map(r => {
+    const col = seatColor(r.to_seat || "");
+    const tcls = r.active ? "tag-active" : (r.state === "done" ? "tag-idle" : "tag-blocked");
+    const desc = r.active && r.last_output_line ? r.last_output_line : r.run_id;
+    return `<div class="row-item" style="--row-accent:${col}" title="hzm runs ${esc(r.run_id)}">
+      <div class="row-main">
+        <div class="row-title">CALL ${esc(r.from_seat || "?")} → <span style="color:${col}">${esc(r.to_seat || "?")}</span> · ${esc(r.role || "")}</div>
+        <div class="row-desc">${esc(desc)}</div>
+      </div>
+      <div class="row-right"><span class="tag ${tcls}">${esc(r.state)}</span><div>${fmtSecs(r.elapsed_sec)} / ${fmtSecs(r.timeout_sec)}</div></div>
+    </div>`;
+  }).join("");
+}
+
+function renderSeats(seats, calls) {
+  calls = calls || [];
   const list = document.getElementById("seatList");
   const active = seats.filter(s => s.phase === "active").length;
-  document.getElementById("seatCount").textContent = `${active} ACTIVE · ${seats.length} TRACKED`;
+  const liveCalls = calls.filter(r => r.active).length;
+  document.getElementById("seatCount").textContent = `${active} ACTIVE · ${seats.length} TRACKED${liveCalls ? ` · ${liveCalls} CALLS` : ""}`;
+  const callHtml = renderLiveCalls(calls);
   if (!seats.length) {
-    list.innerHTML = `<div style="font-family:var(--mono);font-size:11px;color:var(--muted);padding:10px 4px;">No seat flags recorded yet.</div>`;
+    list.innerHTML = callHtml + `<div style="font-family:var(--mono);font-size:11px;color:var(--muted);padding:10px 4px;">No seat flags recorded yet.</div>`;
     return;
   }
-  list.innerHTML = seats.map(s => {
+  list.innerHTML = callHtml + seats.map(s => {
     const col = seatColor(s.seat);
     const tcls = s.phase === "active" ? "tag-active" : s.phase === "blocked" ? "tag-blocked" : "tag-idle";
     return `<div class="row-item" style="--row-accent:${col}">
