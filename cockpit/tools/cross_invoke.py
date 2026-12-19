@@ -73,6 +73,7 @@ from hzm_paths import (
     discover_root,
     is_local_only_path,
     load_projects_index,
+    redact_clip,
     runs_dir,
     use_utf8_output,
     utc_compact_str,
@@ -298,10 +299,10 @@ def _probe_version(cmd: list[str], timeout_sec: float = 4.0) -> tuple[bool, str]
             errors="replace",
         )
         out = (proc.stdout or proc.stderr or "").strip().splitlines()
-        first = out[0][:120] if out else ""
+        first = redact_clip(out[0], 120, keep="head") if out else ""
         return proc.returncode == 0, first
     except (OSError, subprocess.SubprocessError) as exc:
-        return False, str(exc)[:120]
+        return False, redact_clip(str(exc), 120, keep="head")
 
 
 def _find_binary(names: list[str], extra_paths: list[Path] | None = None) -> str | None:
@@ -1057,8 +1058,13 @@ def _build_cold_boot_context_lines(
     prompt: str,
     session_id: str | None,
     vis: str,
+    projects: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
-    """Build 1-2 workspace-relative lines naming project path, core dirs, and hierarchical AGENTS.md chain."""
+    """Build 1-2 workspace-relative lines naming project path, core dirs, and hierarchical AGENTS.md chain.
+
+    ``projects`` is the call's own validated registry snapshot; reusing it means the privacy firewall
+    and the boot context can never see two different registries.
+    """
     if session_id or "[HZM COLD BOOT ::" in prompt:
         return []
     if vis.lower() in ("local-only", "local_only"):
@@ -1073,6 +1079,7 @@ def _build_cold_boot_context_lines(
             include_pickup=False,
             terse=True,
             rel_paths=True,
+            registry_snapshot=projects,
         )
     except Exception as exc:  # noqa: BLE001 - optional context; logged so a broken install is visible.
         print(f"hzm call: cold-boot context skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
@@ -1540,7 +1547,7 @@ def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int
     except PolicyRefusalError:
         raise
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:800]
+        detail = redact_clip(exc.read().decode("utf-8", errors="replace"), 800, keep="head")
         raise RuntimeError(f"HTTP {exc.code} from {spec.seat} ({endpoint}): {detail}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"openai_compat_api request failed ({endpoint}): {exc}") from exc
@@ -1838,6 +1845,7 @@ def invoke_seat(
         prompt=prompt,
         session_id=session_id,
         vis=vis,
+        projects=projects_idx,
     )
     envelope_text = build_prompt_envelope(
         from_seat=caller,
@@ -2083,7 +2091,7 @@ def invoke_seat(
                 error_text = "The API endpoint returned an empty reply."
         except PolicyRefusalError:
             tracker.stop_heartbeat()
-            tracker.set("failed", error="policy refusal")
+            tracker.set("failed", error_kind="policy_refusal")
             if metered:
                 alloc_watch.release_reservation(root, spec.model_family, run_id)
             raise
@@ -2184,8 +2192,8 @@ def invoke_seat(
                 if proc.returncode != 0 or driver_meta.get("is_error") is True:
                     status = "FAILED"
                     exit_code = proc.returncode or 1
-                    error_text = (reply_text if driver_meta.get("is_error") else
-                                  (raw_err or raw_out or "").strip())[-1200:]
+                    error_text = redact_clip(reply_text if driver_meta.get("is_error") else
+                                             (raw_err or raw_out or "").strip(), 1200)
                 elif driver_meta.get("async") is True:
                     status = "DISPATCHED_ASYNC"
                 elif not reply_text:
@@ -2206,8 +2214,9 @@ def invoke_seat(
                     except OSError:
                         salvaged = ""
                 if salvaged:
-                    driver_meta["partial_output"] = salvaged[-8000:]
-                    reply_text = f"[PARTIAL OUTPUT BEFORE TIMEOUT]\n{salvaged[-8000:]}"
+                    salvaged_tail = redact_clip(salvaged, 8000)
+                    driver_meta["partial_output"] = salvaged_tail
+                    reply_text = f"[PARTIAL OUTPUT BEFORE TIMEOUT]\n{salvaged_tail}"
                     error_text = f"Timed out after {eff_timeout_sec}s (salvaged {len(salvaged)} chars): {exc_note}"
                 else:
                     error_text = f"Timed out after {eff_timeout_sec}s: {exc_note}"
@@ -2233,7 +2242,7 @@ def invoke_seat(
             run_id=run_id,
             cost_usd=cost_val,
             rate_limited=rl_hit,
-            detail=error_text[:200] if rl_hit else "",
+            detail=redact_clip(error_text, 200, keep="head") if rl_hit else "",
         )
 
     receipt: dict[str, Any] = {
@@ -2291,8 +2300,7 @@ def invoke_seat(
         cleanup=cleanup,
         driver_elapsed_ms=elapsed_ms,
         finished_utc=receipt["finished_utc"],
-        # Redact the full text first so truncation can never cut a secret into an unmatched fragment.
-        error=run_status.redact_text(error_text)[-300:] if error_text else "",
+        error_kind=_error_kind(status, exit_code, interrupted, reply_text) if status in ("FAILED", "TIMEOUT") else None,
     )
     # 9. Post the response into the seat_bus thread only after the receipt and terminal state are on disk,
     # so a rejected bus message can never strand a finished run in 'started' without a receipt.
@@ -2328,15 +2336,28 @@ def invoke_seat(
             )
             reply_msg_id = posted["message"]["id"]
         except Exception as exc:  # noqa: BLE001 - the bus is a notification; the receipt is the record.
-            bus_error = run_status.redact_text(f"{type(exc).__name__}: {exc}")[:300]
+            bus_error = redact_clip(f"{type(exc).__name__}: {exc}", 300, keep="head")
         receipt["reply_msg_id"] = reply_msg_id
         if bus_error:
             receipt["bus_error"] = bus_error
         atomic_write_json(run_dir / "receipt.json", receipt)
-        tracker.set(reply_msg_id=reply_msg_id, bus_error=run_status.redact_text(bus_error))
+        tracker.set(reply_msg_id=reply_msg_id, bus_rejected=bool(bus_error))
     if interrupted is not None:
         raise interrupted
     return receipt
+
+
+def _error_kind(status: str, exit_code: int | None, interrupted: BaseException | None, reply_text: str) -> str:
+    """Classify a failure as an enum; status.json carries this instead of any error text."""
+    if interrupted is not None:
+        return "interrupted"
+    if status == "TIMEOUT":
+        return "timeout"
+    if exit_code not in (None, 0, 1):
+        return "driver_exit"
+    if not reply_text:
+        return "no_reply"
+    return "driver_error"
 
 
 def _feed_stdin(stream: Any, payload: bytes) -> None:
@@ -2401,7 +2422,11 @@ class _ProcessGroup:
             # immediate job upward, stopping at the first job that forbids it, so an enclosing job's
             # (silent) breakaway permission cannot pull a descendant out of ours.
             self.contained = bool(self._job)
-            self._resume(proc)
+            try:
+                self._resume(proc)
+            except BaseException:
+                self.close()  # Never leak the job handle when the driver cannot start.
+                raise
         else:
             self.scope = "pgid"
 
@@ -2489,7 +2514,8 @@ class _ProcessGroup:
                 tk = subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
                                     capture_output=True, text=True, timeout=15, check=False)
                 if tk.returncode != 0:
-                    detail.append(f"taskkill exit {tk.returncode}: {(tk.stderr or tk.stdout).strip()[:160]}")
+                    detail.append(f"taskkill exit {tk.returncode}: "
+                                  f"{redact_clip((tk.stderr or tk.stdout).strip(), 160, keep='head')}")
             except (OSError, subprocess.SubprocessError) as exc:
                 detail.append(f"taskkill error: {exc}")
             tree_dead = None if not detail else False  # Without a job, children cannot be verified.

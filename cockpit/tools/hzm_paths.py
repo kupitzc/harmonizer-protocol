@@ -132,6 +132,44 @@ def swarm_channel(swarm_id: str) -> str:
     return clean_channel(f"swarm--{clean_slug(swarm_id, 'swarm id')}")
 
 
+_ESCAPE_FOLDS = (("\\u005c", "\\"), ("\\u005C", "\\"), ("\\u002f", "/"), ("\\u002F", "/"), ("\\/", "/"))
+_MULTI_BACKSLASH_RE = re.compile(r"\\{2,}")
+
+
+def fold_separator_escapes(text: str) -> str:
+    """Undo JSON/unicode escaping of path separators so escaped paths are visible to FORBIDDEN_PATTERNS."""
+    for old, new in _ESCAPE_FOLDS:
+        text = text.replace(old, new)
+    return _MULTI_BACKSLASH_RE.sub(lambda _m: "\\", text)
+
+
+def redact_secrets(text: Any) -> str:
+    """Mask everything check_safe_text refuses. Matching runs on the escape-folded text."""
+    out = str(text or "")
+    folded = fold_separator_escapes(out)
+    for pat, label in FORBIDDEN_PATTERNS:
+        if pat.search(folded):
+            out = folded = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", folded)
+    return out
+
+
+def redact_clip(text: Any, limit: int, *, keep: str = "tail") -> str:
+    """The one way to shorten untrusted text: redact the whole string first, then truncate.
+
+    Truncating first can cut a secret or home path into a fragment no pattern matches.
+    ``keep`` is ``"tail"`` (last ``limit`` chars) or ``"head"`` (first ``limit`` chars).
+    """
+    red = redact_secrets(text)
+    if limit <= 0:
+        return ""
+    return red[-limit:] if keep == "tail" else red[:limit]
+
+
+def has_forbidden_text(text: str) -> bool:
+    folded = fold_separator_escapes(text)
+    return any(pat.search(folded) for pat, _label in FORBIDDEN_PATTERNS)
+
+
 def check_safe_text(fields: list[str], *, allow_local_paths: bool = False) -> None:
     joined = "\n".join(f for f in fields if f)
     for pat, label in FORBIDDEN_PATTERNS:
@@ -145,7 +183,11 @@ def load_projects_index(root: Path) -> dict[str, dict[str, Any]]:
     registry = root / "projects.json"
     if not registry.is_file():
         return {}
-    data = json.loads(registry.read_text(encoding="utf-8-sig"))
+    return parse_projects_index(json.loads(registry.read_text(encoding="utf-8-sig")), root)
+
+
+def parse_projects_index(data: Any, root: Path) -> dict[str, dict[str, Any]]:
+    """Validate an already-read projects.json document (one read -> one consistent snapshot)."""
     if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
         raise TypeError("Expected projects.json with a projects list")
     projects: dict[str, dict[str, Any]] = {}

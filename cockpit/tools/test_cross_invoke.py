@@ -877,7 +877,8 @@ def test_timeout_salvages_partial_stdout_into_receipt_and_bus(tmp_path: Path, mo
     states = [h["state"] for h in status["history"]]
     assert states == ["queued", "started", "working", "timeout"]
     assert status["heartbeats"] >= 1
-    assert "found bug in line 42" in status["last_output_line"]
+    assert "last_output_line" not in status and status["output_lines"] >= 2 and status["output_bytes"] > 0
+    assert status["last_output_utc"] and status["error_kind"] == "timeout"
     assert status["receipt_status"] == "TIMEOUT" and status["timeout_sec"] == 3
 
 
@@ -1421,13 +1422,8 @@ def test_driver_output_is_redacted_in_status_and_runs(tmp_path: Path, monkeypatc
     run_dir = Path(res["receipt_path"]).parent
     raw = (run_dir / "status.json").read_text(encoding="utf-8")
     assert _FAKE_TOKEN not in raw and "C:/Users/someone" not in raw
-    assert json.loads(raw)["heartbeats"] >= 1
-    log_line = run_status.tail_last_line([run_dir / "missing.log", tmp_path / "mock_leak.py"])
-    assert _FAKE_TOKEN not in log_line
-    probe = tmp_path / "probe.log"
-    probe.write_text(f"x\ntoken {_FAKE_TOKEN} at C:/Users/someone/x\n", encoding="utf-8")
-    masked = run_status.tail_last_line([probe])
-    assert "<REDACTED:secret_token>" in masked and "<REDACTED:hardcoded_personal_user_path>" in masked
+    doc = json.loads(raw)
+    assert doc["heartbeats"] >= 1 and doc["output_lines"] >= 1 and "last_output_line" not in doc
     # An older status.json written before redaction is still masked on display.
     status = json.loads(raw)
     status["state"] = "working"
@@ -1435,7 +1431,9 @@ def test_driver_output_is_redacted_in_status_and_runs(tmp_path: Path, monkeypatc
     (run_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
     (run_dir / "receipt.json").unlink()
     row = run_status.summarize_run(run_dir)
-    assert _FAKE_TOKEN not in row["last_output_line"] and "<REDACTED:secret_token>" in row["last_output_line"]
+    assert "last_output_line" not in row and _FAKE_TOKEN not in json.dumps(row)
+    _row, detail = run_status.read_status(root, run_dir.name)
+    assert detail is not None and "last_output_line" not in detail
 
 
 def _grandchild_script(tmp_path: Path, pid_file: Path) -> Path:
@@ -1487,7 +1485,8 @@ def test_cleanup_failure_is_recorded_in_status_and_receipt(tmp_path: Path, monke
     assert "Driver cleanup FAILED" in res["error"]
     status = json.loads((Path(res["receipt_path"]).parent / "status.json").read_text(encoding="utf-8"))
     assert status["state"] == "timeout" and status["cleanup"]["ok"] is False
-    assert "Driver cleanup FAILED" in status["error"]
+    assert "error" not in status and status["error_kind"] == "timeout"
+    assert set(status["cleanup"]) <= {"ok", "scope", "contained", "main_exited", "tree_verified"}
 
 
 def test_interrupted_wait_kills_driver_and_writes_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1602,7 +1601,7 @@ def test_rejected_final_bus_message_still_writes_receipt_and_terminal_state(
     run_dir = Path(res["receipt_path"]).parent
     assert json.loads((run_dir / "receipt.json").read_text(encoding="utf-8"))["bus_error"]
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
-    assert status["state"] == "done" and status["bus_error"]
+    assert status["state"] == "done" and status["bus_rejected"] is True and "bus_error" not in status
 
 
 def test_dry_run_wake_with_recover_never_starts_local_services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1659,7 +1658,7 @@ def test_heartbeat_redacts_json_escaped_paths_and_errors_before_truncation(
     (run_dir / "status.json").write_text(json.dumps(raw), encoding="utf-8")
     assert cross_invoke.main(["runs", res["run_id"], "--root", str(root), "--json"]) == 0
     out = capsys.readouterr().out
-    assert "bobsecret" not in out and "<REDACTED:" in out
+    assert "bobsecret" not in out and "extra" not in out
 
 
 def _child_pid_script(tmp_path: Path, pid_file: Path) -> list[str]:
@@ -1745,3 +1744,86 @@ def test_job_attach_failure_falls_back_unverified(tmp_path: Path, monkeypatch: p
         group.close()
         if _pid_alive(child):
             os.kill(child, 9)
+
+
+# --- Regression tests for the third Mira HOLD (structural fixes) ---
+
+_TAIL_TOKEN = "gh" + "p_" + "A" * 20 + "TAILSECRET"  # Distinctive tail survives a truncate-first cut.
+
+
+def test_token_in_channel_never_reaches_status_json(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_x"
+    tracker = run_status.RunTracker(run_dir, {"run_id": "run_x", "channel": _TAIL_TOKEN.lower(),
+                                              "unknown_field": "C:\\Users\\bobsecret\\x"})
+    tracker.set("queued")
+    tracker.set("done", exit_code=0)
+    raw = (run_dir / "status.json").read_text(encoding="utf-8")
+    assert "tailsecret" not in raw.lower() and "bobsecret" not in raw and "unknown_field" not in raw
+    assert json.loads(raw)["state"] == "done"
+
+
+def test_status_writer_fails_closed_when_redaction_cannot_clear_a_field(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(run_status, "redact_clip", lambda text, limit, keep="head": str(text))  # Simulate a gap.
+    path = tmp_path / "status.json"
+    run_status.write_status(path, {"state": "working", "channel": "C:\\Users\\bobsecret\\x"})
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc == {"schema_version": run_status.STATUS_SCHEMA, "state": "working", "withheld": "forbidden_text"}
+
+
+def test_http_error_body_is_redacted_before_the_800_char_cut(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import urllib.error
+
+    body = ("x" * 779 + " " + _TAIL_TOKEN).encode("utf-8")  # The head-800 cut lands inside the token.
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 500, "boom", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(cross_invoke.urllib.request, "build_opener", lambda *a: _Opener())
+    spec = cross_invoke.AdapterSpec(seat="api", driver="openai_compat_api", base_url="http://127.0.0.1:9/v1",
+                                    model="m", hosting="local", model_family="openai")
+    with pytest.raises(RuntimeError) as exc:
+        cross_invoke._dispatch_openai_compat_api("hi", spec, 5)
+    assert "AAAAAAAAAA" not in str(exc.value) and "ghp_" not in str(exc.value)
+
+
+def test_cli_error_is_redacted_before_the_1200_char_cut(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _make_workspace(tmp_path)
+    script = _write_mock_cli(tmp_path, "tailtok", (
+        "import sys\n"
+        "sys.stdin.read()\n"
+        f"sys.stderr.write({_TAIL_TOKEN!r} + 'y' * 1190)\n"
+        "sys.exit(2)\n"
+    ))
+    _register(root, "tail-peer", script)
+    res = cross_invoke.invoke_seat(root, from_seat="neon", to_seat="tail-peer", repo_arg="priv-proj",
+                                   prompt="go", authorized_by="colin", timeout_sec=30, ignore_alloc=True)
+    assert res["status"] == "FAILED"
+    assert "TAILSECRET" not in res["error"]
+    run_dir = Path(res["receipt_path"]).parent
+    assert "TAILSECRET" not in (run_dir / "receipt.json").read_text(encoding="utf-8")
+    inbox = seat_bus.list_inbox(root, repo_arg="priv-proj", seat="neon", unread_only=True)
+    assert inbox["messages"] and not any("TAILSECRET" in m["body"] for m in inbox["messages"])
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["error_kind"] == "driver_exit"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Job Object handles are Windows-only")
+def test_job_handle_closed_when_resume_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    closed: list[bool] = []
+    real_close = cross_invoke._ProcessGroup.close
+
+    def _close(self):
+        closed.append(self._job is not None)
+        real_close(self)
+
+    def _fail(proc):
+        raise OSError("resume denied")
+
+    monkeypatch.setattr(cross_invoke._ProcessGroup, "close", _close)
+    monkeypatch.setattr(cross_invoke._ProcessGroup, "_resume", staticmethod(_fail))
+    with pytest.raises(OSError, match="resume denied"):
+        cross_invoke._start_contained([sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert closed == [True]

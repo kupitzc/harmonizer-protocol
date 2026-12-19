@@ -286,21 +286,84 @@ def test_unreadable_registry_fails_closed_with_no_subdirectories(tmp_path: Path)
     assert "scratch_local" not in json.dumps(pkt)
 
 
-def test_rel_paths_sanitize_test_cmd_and_posix_manifest_paths(tmp_path: Path) -> None:
+def test_rel_paths_allowlist_drops_free_text_and_keeps_structural_paths(tmp_path: Path) -> None:
     ws = _make_ws(tmp_path / "ws")
+    leaks = [
+        "-I/home/sample/include",
+        "//filesrv/share/secret",
+        '"C:\\Program Files\\Tool Dir\\run.exe"',
+        "\\\\filesrv\\share\\x",
+        str(tmp_path / "outside" / "run.py"),
+    ]
     manifest = json.loads((ws / "projects.json").read_text(encoding="utf-8"))
-    manifest["projects"][0]["test_cmd"] = f"python {tmp_path / 'outside' / 'run.py'} --cfg /home/bob/cfg.toml"
-    manifest["projects"][0]["next_action"] = f"see {ws / 'tools' / 'x.py'} and https://example.org/a/b"
-    manifest["projects"].append({"id": "posix-ext", "path": "/home/bob/posix-ext", "visibility": "private",
-                                 "status": "active"})
+    manifest["projects"][0].update({
+        "name": f"Name {leaks[1]}", "category": f"cat {leaks[0]}",
+        "test_cmd": " ".join(leaks), "milestone": leaks[2], "next_action": leaks[3],
+    })
+    manifest["projects"].append({"id": "posix-ext", "path": "/home/sample/posix-ext", "visibility": "private",
+                                 "status": "active", "test_cmd": leaks[0]})
     (ws / "projects.json").write_text(json.dumps(manifest), encoding="utf-8")
+    agents = ws / "projects" / "ai" / "demo-priv" / "AGENTS.md"
+    agents.write_text(f"# Heading {leaks[1]}\n\nSummary {leaks[0]} {leaks[2]}\n", encoding="utf-8")
+    needles = ("sample", "filesrv", "Program Files", "Tool Dir", str(tmp_path), "outside")
     for repo in ("demo-priv", "_global", "posix-ext"):
-        pkt = cold_boot.build_cold_boot_packet(ws, repo_arg=repo, include_pickup=False, rel_paths=True)
-        dumped = json.dumps(pkt)
-        assert "/home/bob" not in dumped and str(tmp_path) not in dumped
-        assert str(tmp_path).replace("\\", "\\\\") not in dumped
+        pkt = cold_boot.build_cold_boot_packet(ws, repo_arg=repo, seat="neon", include_pickup=True, rel_paths=True)
+        for blob in (json.dumps(pkt), pkt["terse_block"], pkt["markdown"]):
+            for needle in needles:
+                assert needle not in blob and needle.replace("\\", "\\\\") not in blob, (repo, needle)
     pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-priv", include_pickup=False, rel_paths=True)
-    assert pkt["project"]["test_cmd"] == "python <abs-path> --cfg <abs-path>"
-    assert "tools/x.py" in pkt["project"]["next_action"] and "https://example.org/a/b" in pkt["project"]["next_action"]
+    assert set(pkt["project"]) == {"id", "name", "visibility", "path", "rel_path", "has_project_agents_md"}
+    assert pkt["project"]["path"] == "projects/ai/demo-priv"
+    assert all(set(c) <= {"level", "scope", "path", "rel_path", "dir_rel", "bytes", "sha256_short", "siblings"}
+               for c in pkt["agents_chain"])
+    assert pkt["agents_chain"] and all(not Path(c["rel_path"]).is_absolute() for c in pkt["agents_chain"])
     glob = cold_boot.build_cold_boot_packet(ws, repo_arg="_global", include_pickup=False, rel_paths=True)
     assert {p["id"]: p["path"] for p in glob["active_projects"]}["posix-ext"] == "<external>"
+    # Without --rel-paths the local CLI still shows the full record.
+    full = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-priv", include_pickup=False)
+    assert full["project"]["test_cmd"] == " ".join(leaks)
+
+
+def test_registry_is_read_once_so_a_mid_boot_rename_cannot_split_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _make_ws(tmp_path)
+    manifest = _add_scratch_local(ws)
+    (ws / "projects.json").write_text(json.dumps(manifest), encoding="utf-8")
+    renamed = json.loads(json.dumps(manifest))
+    for p in renamed["projects"]:
+        if p["id"] == "pub-scratch":
+            p["id"] = "renamed-scratch"
+            p["visibility"] = "public"
+    reads: list[int] = []
+    real_read = Path.read_text
+
+    def _flip(self: Path, *args, **kwargs):
+        if self.name == "projects.json":
+            reads.append(1)
+            if len(reads) > 1:  # Any second read sees the attacker's edit.
+                return json.dumps(renamed)
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _flip)
+    pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-pub", include_pickup=False, rel_paths=True)
+    assert len(reads) == 1
+    assert "scratch_local/" not in pkt["core_dirs"]["project"]
+
+
+def test_call_envelope_reuses_the_callers_registry_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import cross_invoke
+    import hzm_paths
+
+    ws = _make_ws(tmp_path)
+    manifest = _add_scratch_local(ws)
+    (ws / "projects.json").write_text(json.dumps(manifest), encoding="utf-8")
+    snapshot = hzm_paths.load_projects_index(ws)
+    (ws / "projects.json").write_text("{}", encoding="utf-8")  # Edited after the call's privacy check.
+    monkeypatch.setattr(cold_boot, "load_registry_snapshot",
+                        lambda root: (_ for _ in ()).throw(AssertionError("must reuse the caller's snapshot")))
+    lines = cross_invoke._build_cold_boot_context_lines(ws, repo_id="demo-pub", cwd=ws / "projects" / "ai" / "demo-pub",
+                                                        prompt="audit", session_id=None, vis="public",
+                                                        projects=snapshot)
+    text = "\n".join(lines)
+    assert "pkg/" in text and "scratch_local" not in text

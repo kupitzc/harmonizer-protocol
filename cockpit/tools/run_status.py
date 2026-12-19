@@ -4,8 +4,13 @@
 Each ``hzm call`` run directory (``.hzm/runs/<run_id>/``) gets a ``status.json`` that moves
 through ``queued -> started -> working -> done | timeout | failed`` (plus ``queued_manual`` and
 ``dispatched_async`` for mailbox and async drivers). While the driver runs, a heartbeat thread
-rewrites it every ``HZM_CALL_HEARTBEAT_SEC`` seconds (default 30) with elapsed seconds and the
-last line of partial driver output. ``receipt.json`` is unchanged and still written at the end.
+rewrites it every ``HZM_CALL_HEARTBEAT_SEC`` seconds (default 30) with elapsed seconds and output
+*counters* (bytes, lines, last-output time). ``receipt.json`` is unchanged and still written at the end.
+
+Leak-proof by construction: status.json never carries driver output or free-text errors. Every
+write and every read goes through ``sanitize_status``, which keeps only allowlisted keys holding
+IDs, enums, numbers and timestamps, redacts every remaining string, and fails closed if the
+serialized document still matches a forbidden pattern.
 
 Readers (``hzm runs``, the cockpit HUD) only read files; they never touch a running driver.
 """
@@ -14,14 +19,20 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import threading
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from hzm_paths import FORBIDDEN_PATTERNS, atomic_write_json, runs_dir, utc_now_str
+from hzm_paths import (
+    atomic_write_json,
+    has_forbidden_text,
+    redact_clip,
+    redact_secrets,
+    runs_dir,
+    utc_now_str,
+)
 
 STATUS_SCHEMA = "harmonizer.run_status.v1"
 DEFAULT_HEARTBEAT_SEC = 30.0
@@ -34,45 +45,60 @@ RECEIPT_TO_STATE = {
     "QUEUED_MANUAL": "queued_manual",
     "DISPATCHED_ASYNC": "dispatched_async",
 }
-LAST_LINE_CHARS = 200
-TAIL_BYTES = 8192
+ERROR_KINDS = ("timeout", "interrupted", "driver_exit", "driver_error", "no_reply", "policy_refusal")
+MAX_FIELD_CHARS = 160
+
+# The only keys status.json may hold. Values must be str/int/float/bool/None (strings are clipped
+# and redacted); "history" and "cleanup" have fixed inner shapes.
+_SCALAR_KEYS = frozenset({
+    "schema_version", "run_id", "from_seat", "to_seat", "repo_id", "role", "mode", "driver", "channel",
+    "request_msg_id", "reply_msg_id", "timeout_sec", "started_utc", "heartbeat_sec", "state", "heartbeats",
+    "heartbeat_utc", "elapsed_sec", "updated_utc", "pid", "kill_scope", "contained", "output_bytes",
+    "output_lines", "last_output_utc", "receipt_status", "exit_code", "driver_elapsed_ms", "finished_utc",
+    "error_kind", "bus_rejected", "withheld",
+    *(f"{st}_utc" for st in (*ACTIVE_STATES, *TERMINAL_STATES)),
+})
+_CLEANUP_KEYS = ("ok", "scope", "contained", "main_exited", "tree_verified")
 
 
-_ESCAPE_FOLDS = (("\\u005c", "\\"), ("\\u005C", "\\"), ("\\u002f", "/"), ("\\u002F", "/"), ("\\/", "/"))
-_MULTI_BACKSLASH_RE = re.compile(r"\\{2,}")
+def redact_text(text: Any) -> str:
+    """Alias of the shared ``hzm_paths.redact_secrets`` (kept for callers of this module)."""
+    return redact_secrets(text)
 
 
-def _fold_escapes(text: str) -> str:
-    """Undo JSON/unicode escaping of path separators so escaped home paths match the patterns."""
-    for old, new in _ESCAPE_FOLDS:
-        text = text.replace(old, new)
-    return _MULTI_BACKSLASH_RE.sub(lambda _m: "\\", text)
+def _scalar(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return redact_clip(str(value), MAX_FIELD_CHARS, keep="head")
 
 
-def redact_text(text: str) -> str:
-    """Mask anything check_safe_text would refuse (home paths, local_private, keys, tokens).
-
-    Matching runs on a copy with separator escapes folded (``C:\\\\Users\\\\x`` -> ``C:\\Users\\x``), so JSON
-    driver output cannot slip a home path past the patterns. Returns the redacted original text.
-    """
-    out = str(text or "")
-    folded = _fold_escapes(out)
-    for pat, label in FORBIDDEN_PATTERNS:
-        if pat.search(folded):
-            # Redact on the folded form: it is the only form the patterns can see.
-            out = folded = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", folded)
+def sanitize_status(doc: dict[str, Any]) -> dict[str, Any]:
+    """The single choke point for status documents (used on every write and every read)."""
+    out: dict[str, Any] = {}
+    for key, value in doc.items():
+        if key in _SCALAR_KEYS and not isinstance(value, (dict, list)):
+            out[key] = _scalar(value)
+        elif key == "history" and isinstance(value, list):
+            out[key] = [{"state": _scalar(h.get("state")), "utc": _scalar(h.get("utc"))}
+                        for h in value if isinstance(h, dict)]
+        elif key == "cleanup" and isinstance(value, dict):
+            out[key] = {k: _scalar(value.get(k)) for k in _CLEANUP_KEYS if k in value}
+    if has_forbidden_text(json.dumps(out, ensure_ascii=False)):
+        # Fail closed: nothing that still matches a forbidden pattern ever reaches disk or a reader.
+        return {"schema_version": STATUS_SCHEMA, "state": out.get("state") if out.get("state") in
+                (*ACTIVE_STATES, *TERMINAL_STATES) else "unknown", "withheld": "forbidden_text"}
     return out
 
 
-def redact_tree(value: Any) -> Any:
-    """Recursively redact every string in a JSON-like value (keys included)."""
-    if isinstance(value, str):
-        return redact_text(value)
-    if isinstance(value, list):
-        return [redact_tree(v) for v in value]
-    if isinstance(value, dict):
-        return {redact_text(str(k)): redact_tree(v) for k, v in value.items()}
-    return value
+def write_status(path: Path, doc: dict[str, Any]) -> None:
+    """The only function that writes status.json."""
+    safe = sanitize_status(doc)
+    for _ in range(3):
+        try:
+            atomic_write_json(path, safe)
+            return
+        except OSError:  # Windows: a reader may briefly hold the file open.
+            time.sleep(0.05)
 
 
 def heartbeat_interval() -> float:
@@ -93,27 +119,26 @@ def _parse_utc(text: str | None) -> float | None:
         return None
 
 
-def tail_last_line(paths: list[Path]) -> str:
-    """Return the last non-empty line across the given files (first file that has one wins)."""
+def output_stats(paths: list[Path]) -> dict[str, Any]:
+    """Byte count, line count and last-write time of the driver's logs; never their content."""
+    total = 0
+    lines = 0
+    last_mtime = 0.0
     for path in paths:
         try:
-            size = path.stat().st_size
+            st = path.stat()
         except OSError:
             continue
-        if size <= 0:
-            continue
+        total += st.st_size
+        last_mtime = max(last_mtime, st.st_mtime)
         try:
             with path.open("rb") as handle:
-                handle.seek(max(0, size - TAIL_BYTES))
-                chunk = handle.read().decode("utf-8", errors="replace")
+                for chunk in iter(lambda h=handle: h.read(65536), b""):
+                    lines += chunk.count(b"\n")
         except OSError:
             continue
-        for line in reversed(chunk.replace("\r", "\n").split("\n")):
-            line = line.strip()
-            if line:
-                # Redact the whole line before trimming so a cut cannot split a secret past the pattern.
-                return redact_text(line)[-LAST_LINE_CHARS:]
-    return ""
+    last = datetime.fromtimestamp(last_mtime, UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if total else None
+    return {"output_bytes": total, "output_lines": lines, "last_output_utc": last}
 
 
 class RunTracker:
@@ -133,7 +158,8 @@ class RunTracker:
             "heartbeats": 0,
             "heartbeat_sec": heartbeat_interval(),
             "elapsed_sec": 0.0,
-            "last_output_line": "",
+            "output_bytes": 0,
+            "output_lines": 0,
         }
 
     def set(self, state: str | None = None, **fields: Any) -> None:
@@ -143,18 +169,13 @@ class RunTracker:
                 self.doc["state"] = state
                 self.doc["history"].append({"state": state, "utc": now})
                 self.doc[f"{state}_utc"] = now
-            self.doc.update(redact_tree(fields))
+            self.doc.update(fields)
             self.doc["elapsed_sec"] = round(time.monotonic() - self._t0, 1)
             self.doc["updated_utc"] = now
             self._write()
 
     def _write(self) -> None:
-        for _ in range(3):
-            try:
-                atomic_write_json(self.path, self.doc)
-                return
-            except OSError:  # Windows: a reader may briefly hold the file open.
-                time.sleep(0.05)
+        write_status(self.path, self.doc)
 
     def start_heartbeat(self, tail_paths: list[Path]) -> None:
         interval = float(self.doc["heartbeat_sec"])
@@ -165,7 +186,7 @@ class RunTracker:
                     "working",
                     heartbeats=int(self.doc.get("heartbeats", 0)) + 1,
                     heartbeat_utc=utc_now_str(),
-                    last_output_line=tail_last_line(tail_paths) or self.doc.get("last_output_line", ""),
+                    **output_stats(tail_paths),
                 )
 
         self._thread = threading.Thread(target=_beat, name="hzm-call-heartbeat", daemon=True)
@@ -189,7 +210,8 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
     """Return one run's live summary from status.json, falling back to receipt/request for older runs."""
     now = time.time() if now is None else now
-    status = _read_json(run_dir / "status.json")
+    raw_status = _read_json(run_dir / "status.json")
+    status = sanitize_status(raw_status) if raw_status is not None else None
     receipt = _read_json(run_dir / "receipt.json")
     request = _read_json(run_dir / "request.json") or {}
     src = status or receipt or request
@@ -203,8 +225,11 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
         "timeout_sec": src.get("timeout_sec"),
         "channel": src.get("channel"),
         "started_utc": src.get("started_utc") or request.get("started_utc"),
-        "last_output_line": (status or {}).get("last_output_line", ""),
         "heartbeat_utc": (status or {}).get("heartbeat_utc"),
+        "output_bytes": (status or {}).get("output_bytes"),
+        "output_lines": (status or {}).get("output_lines"),
+        "last_output_utc": (status or {}).get("last_output_utc"),
+        "error_kind": (status or {}).get("error_kind"),
         "has_status": status is not None,
     }
     if status is not None:
@@ -243,7 +268,7 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
             state = "stale"
     out["state"] = state
     out["active"] = state in ACTIVE_STATES
-    return redact_tree(out)
+    return {k: (_scalar(v) if not isinstance(v, (dict, list)) else None) for k, v in out.items()}
 
 
 def _run_dirs(root: Path) -> list[Path]:
@@ -292,8 +317,9 @@ def format_runs_table(rows: list[dict[str, Any]]) -> str:
             f"{r['state']:<16} {_fmt_secs(r.get('elapsed_sec')):>8} / {_fmt_secs(r.get('timeout_sec')):<7} "
             f"{pair:<20} {r.get('role') or '-'!s:<9} {r['run_id']}"
         )
-        if r.get("active") and r.get("last_output_line"):
-            lines.append(f"{'':<16}   last: {r['last_output_line'][:110]}")
+        if r.get("active") and r.get("output_bytes"):
+            lines.append(f"{'':<16}   output: {r.get('output_lines') or 0} lines, {r['output_bytes']} bytes, "
+                         f"last at {r.get('last_output_utc') or '-'}")
     return "\n".join(lines)
 
 
@@ -302,8 +328,11 @@ def format_run_detail(row: dict[str, Any], status: dict[str, Any] | None) -> str
             "started_utc", "heartbeat_utc", "finished_utc", "exit_code")
     lines = [f"{k:<15} {row.get(k)}" for k in keys if row.get(k) is not None]
     lines.append(f"{'elapsed':<15} {_fmt_secs(row.get('elapsed_sec'))} of {_fmt_secs(row.get('timeout_sec'))}")
-    if row.get("last_output_line"):
-        lines.append(f"{'last output':<15} {row['last_output_line']}")
+    if row.get("output_bytes") is not None:
+        lines.append(f"{'output':<15} {row.get('output_lines') or 0} lines, {row.get('output_bytes')} bytes, "
+                     f"last at {row.get('last_output_utc') or '-'}")
+    if row.get("error_kind"):
+        lines.append(f"{'error kind':<15} {row['error_kind']}")
     for h in (status or {}).get("history", []):
         lines.append(f"  {h.get('utc')}  {h.get('state')}")
     return "\n".join(lines)
@@ -316,7 +345,7 @@ def read_status(root: Path, run_id: str) -> tuple[dict[str, Any], dict[str, Any]
     if not run_dir.is_dir():
         raise ValueError(f"No run directory for {run_id!r}")
     status = _read_json(run_dir / "status.json")
-    return summarize_run(run_dir), (redact_tree(status) if status is not None else None)
+    return summarize_run(run_dir), (sanitize_status(status) if status is not None else None)
 
 
 __all__ = [
@@ -330,8 +359,10 @@ __all__ = [
     "heartbeat_interval",
     "list_active_runs",
     "list_runs",
+    "output_stats",
     "read_status",
     "redact_text",
+    "sanitize_status",
     "summarize_run",
-    "tail_last_line",
+    "write_status",
 ]

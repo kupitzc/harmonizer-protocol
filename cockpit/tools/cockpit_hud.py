@@ -384,12 +384,10 @@ def _scan_live_calls(root: Path, recent_sec: float = 600.0) -> list[dict[str, An
         fin = _ts_epoch(str(r.get("finished_utc") or "")) if r.get("finished_utc") else 0.0
         if fin and now - fin <= recent_sec:
             keep.append(r)
+    # Counters only: the HUD never receives driver output, so it cannot display a leaked line.
     fields = ("run_id", "state", "active", "from_seat", "to_seat", "role", "elapsed_sec",
-              "timeout_sec", "last_output_line", "finished_utc")
-    rows = [{k: r.get(k) for k in fields} for r in keep[:8]]
-    for row in rows:
-        row["last_output_line"] = run_status.redact_text(str(row.get("last_output_line") or ""))
-    return rows
+              "timeout_sec", "output_bytes", "output_lines", "last_output_utc", "error_kind", "finished_utc")
+    return [{k: r.get(k) for k in fields} for r in keep[:8]]
 
 
 def _scan_active_freezes(root: Path) -> list[dict[str, Any]]:
@@ -2259,7 +2257,9 @@ function renderLiveCalls(calls) {
   return calls.map(r => {
     const col = seatColor(r.to_seat || "");
     const tcls = r.active ? "tag-active" : (r.state === "done" ? "tag-idle" : "tag-blocked");
-    const desc = r.active && r.last_output_line ? r.last_output_line : r.run_id;
+    const desc = r.active && r.output_bytes
+      ? `${r.output_lines || 0} lines · ${r.output_bytes} bytes · last output ${fmtRelTime(r.last_output_utc)}`
+      : (r.error_kind ? `${r.error_kind} · ${r.run_id}` : r.run_id);
     return `<div class="row-item" style="--row-accent:${col}" title="hzm runs ${esc(r.run_id)}">
       <div class="row-main">
         <div class="row-title">CALL ${esc(r.from_seat || "?")} → <span style="color:${col}">${esc(r.to_seat || "?")}</span> · ${esc(r.role || "")}</div>

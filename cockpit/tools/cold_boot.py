@@ -108,40 +108,29 @@ def _is_blocked(path: Path, root: Path, policy: privacy_policy.PrivacyPolicy) ->
     return bool(rel is not None and rel not in ("", ".") and policy.is_forbidden_path(rel))
 
 
-def _load_registry(root: Path) -> list[dict[str, Any]] | None:
-    """Read projects.json through the canonical parser (utf-8-sig, validated visibility).
+def load_registry_snapshot(root: Path) -> dict[str, dict[str, Any]] | None:
+    """Read projects.json exactly once and validate it in memory (canonical parser, utf-8-sig).
 
-    Returns the raw rows with normalized visibility, or ``None`` when the registry is missing or
-    unreadable. Callers must treat ``None`` as "visibility unknown" and fail closed.
+    Enumeration and visibility are both derived from this one snapshot, so a registry edited
+    mid-boot cannot split them. ``None`` means "visibility unknown": callers fail closed.
     """
     manifest = root / "projects.json"
     if not manifest.is_file():
         return None
     try:
-        index = hzm_paths.load_projects_index(root)
-        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        data = json.loads(manifest.read_text(encoding="utf-8-sig"))  # The only read.
+        return hzm_paths.parse_projects_index(data, root)
     except (OSError, ValueError, TypeError) as exc:
         _note_skip("projects.json (visibility unknown, listing no subdirectories)", exc)
         return None
-    rows: list[dict[str, Any]] = []
-    for raw in data.get("projects") or []:
-        if not isinstance(raw, dict):
-            continue
-        pid = str(raw.get("id") or "").strip().lower()
-        if pid in index:
-            rows.append(dict(raw, id=pid, visibility=index[pid]["visibility"]))
-    return rows
+
+
+def _snapshot_rows(snapshot: dict[str, dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return [dict(row, id=pid) for pid, row in (snapshot or {}).items()]
 
 
 def _load_projects(root: Path) -> list[dict[str, Any]]:
-    return _load_registry(root) or []
-
-
-_ABS_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])[A-Za-z]:(?:\\\\|\\|/)[^\s\"'`|,;]*"  # Windows drive path, raw or JSON-escaped
-    r"|\\\\[^\s\"'`|,;]+"  # UNC path
-    r"|(?<![\w.:/~-])/(?:[^\s\"'`|,;/]+/?)+)"  # POSIX absolute path (not URLs, not a/b words)
-)
+    return _snapshot_rows(load_registry_snapshot(root))
 
 
 def _is_abs_any(raw: str) -> bool:
@@ -153,28 +142,92 @@ def _is_abs_any(raw: str) -> bool:
     )
 
 
-def _sanitize_rel_text(text: str, root: Path) -> str:
-    """Replace every absolute path in ``text`` with its workspace-relative form or ``<abs-path>``."""
-
-    def _sub(m: re.Match[str]) -> str:
-        token = m.group(0).replace("\\\\", "\\")
-        try:
-            rel = Path(token).resolve().relative_to(root.resolve()).as_posix() if Path(token).is_absolute() else None
-        except (OSError, ValueError):
-            rel = None
-        return rel if rel else "<abs-path>"
-
-    return _ABS_PATH_RE.sub(_sub, text)
+_HEX_RE = re.compile(r"\A[0-9a-f]{4,40}\Z")
+_PATH_SAFE_SCOPES = ("root", "intermediate", "project")
 
 
-def _sanitize_rel_tree(value: Any, root: Path) -> Any:
-    if isinstance(value, str):
-        return _sanitize_rel_text(value, root)
-    if isinstance(value, list):
-        return [_sanitize_rel_tree(v, root) for v in value]
-    if isinstance(value, dict):
-        return {k: _sanitize_rel_tree(v, root) for k, v in value.items()}
-    return value
+def _allowlisted_packet(packet: dict[str, Any], snapshot: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Project a packet onto fields that are structurally safe for --rel-paths / cloud / public peers.
+
+    Kept: validated IDs, enums, counts, hashes, single directory-entry names from enumeration,
+    and workspace-relative paths computed from Path objects (or fixed placeholders). Every free-text
+    field (project name, test_cmd, milestone, next_action, category, AGENTS.md headings and summaries,
+    git branch, seat task notes, freeze scopes) is dropped, not filtered.
+    """
+    proj = packet["project"]
+    pid = proj["id"] if (proj["id"] in snapshot or proj["id"] == hzm_paths.GLOBAL_REPO_ID) else "<unregistered>"
+    vis = str(proj.get("visibility") or "")
+    vis = vis if vis in ("public", "private", "commercial", "zone_only", "local_only", "local-only", "workspace") else "unknown"
+    seat = packet.get("seat")
+    seat = seat if isinstance(seat, str) and hzm_paths.SEAT_RE.fullmatch(seat) else None
+    core = packet.get("core_dirs") or {}
+    delta = packet.get("live_delta") or {}
+    git_st = delta.get("git") or {}
+
+    def _seat_names(labels: list[str]) -> list[str]:
+        names = [str(lbl).split("(", 1)[0] for lbl in labels or []]
+        return [n for n in names if hzm_paths.SEAT_RE.fullmatch(n)]
+
+    safe_delta: dict[str, Any] = {}
+    if delta:
+        safe_delta = {
+            "git": {
+                "is_git": bool(git_st.get("is_git")),
+                "head": git_st.get("head") if _HEX_RE.fullmatch(str(git_st.get("head") or "")) else None,
+                "dirty_count": int(git_st.get("dirty_count") or 0),
+            },
+            "active_seats": _seat_names(delta.get("active_seats") or []),
+            "blocked_seats": _seat_names(delta.get("blocked_seats") or []),
+            "freeze_count": len(delta.get("freezes") or []),
+            "unread_bus": int(delta.get("unread_bus") or 0),
+            "delta_doc": delta.get("delta_doc"),  # Computed by _safe_rel or a fixed placeholder.
+        }
+    cmd_repo = pid if pid not in ("<unregistered>", hzm_paths.GLOBAL_REPO_ID) else "<ID>"
+    cmd_seat = seat or "SEAT"
+    return {
+        "schema_version": packet["schema_version"],
+        "workspace_root": ".",
+        "seat": seat,
+        "project": {
+            "id": pid,
+            "name": pid,
+            "visibility": vis,
+            "path": proj.get("path"),  # Computed by _safe_rel or a fixed placeholder.
+            "rel_path": proj.get("rel_path"),
+            "has_project_agents_md": bool(proj.get("has_project_agents_md")),
+        },
+        "core_dirs": {
+            "workspace": list(core.get("workspace") or []),
+            "project": list(core.get("project") or []),
+            "project_entry_files": list(core.get("project_entry_files") or []),
+            **({"withheld": core["withheld"]} if core.get("withheld") else {}),
+        },
+        "agents_chain": [
+            {
+                "level": int(item.get("level") or 0),
+                "scope": item["scope"] if item.get("scope") in _PATH_SAFE_SCOPES else "intermediate",
+                "path": item.get("rel_path"),
+                "rel_path": item.get("rel_path"),
+                "dir_rel": item.get("dir_rel"),
+                "bytes": int(item.get("bytes") or 0),
+                "sha256_short": item.get("sha256_short") if _HEX_RE.fullmatch(str(item.get("sha256_short") or "")) else None,
+                "siblings": [n for n in item.get("siblings") or [] if n in _SIBLING_AGENT_FILES],
+            }
+            for item in packet.get("agents_chain") or []
+        ],
+        "live_delta": safe_delta,
+        "active_projects": [
+            {"id": p["id"], "visibility": p.get("visibility"), "path": p.get("path")}
+            for p in packet.get("active_projects") or [] if p.get("id") in snapshot
+        ],
+        "commands": {
+            "boot": f"hzm-boot --repo {cmd_repo} --seat {cmd_seat}",
+            "pickup": f"hzm-flag pickup --seat {cmd_seat} --repo {cmd_repo} --packet",
+            "start": f'hzm-flag start --seat {cmd_seat} --repo {cmd_repo} --task "TASK" --json',
+            "stop": f'hzm-flag stop --seat {cmd_seat} --repo {cmd_repo} --run-id RUN_ID --knows "..." --last-action "..."',
+            "find": f"hzm-where find WORDS --project {cmd_repo}",
+        },
+    }
 
 
 def _projects_index(projects: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -573,12 +626,17 @@ def build_cold_boot_packet(
     include_pickup: bool = True,
     terse: bool = True,
     rel_paths: bool = False,
+    registry_snapshot: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Assemble the complete hierarchical cold-boot packet for a project or workspace."""
+    """Assemble the complete hierarchical cold-boot packet for a project or workspace.
+
+    Pass ``registry_snapshot`` (a ``hzm_paths.parse_projects_index`` result) to reuse the caller's
+    already-validated registry, so a call's privacy decision and its boot context share one read.
+    """
     root_res = root.resolve()
     policy = privacy_policy.load_policy(root_res)
-    registry = _load_registry(root_res)
-    projects = registry or []
+    registry = registry_snapshot if registry_snapshot is not None else load_registry_snapshot(root_res)
+    projects = _snapshot_rows(registry)
     idx = _projects_index(projects)
 
     explicit_global = (repo_arg or "").strip() == hzm_paths.GLOBAL_REPO_ID
@@ -666,9 +724,9 @@ def build_cold_boot_packet(
             if vis in ("local-only", "local_only") or str(p.get("status") or "").lower() != "active":
                 continue
             raw_path = str(p.get("path") or "")
-            if rel_paths and raw_path and _is_abs_any(raw_path):
-                raw_path = _safe_rel(Path(raw_path), root_res) if Path(raw_path).is_absolute() else None
-                raw_path = raw_path or "<external>"
+            if raw_path and _is_abs_any(raw_path):
+                rel = _safe_rel(Path(raw_path), root_res) if Path(raw_path).is_absolute() else None
+                raw_path = rel or ("<external>" if rel_paths else raw_path)
             active_projects.append(
                 {
                     "id": str(p["id"]),
@@ -705,13 +763,10 @@ def build_cold_boot_packet(
         "commands": commands,
     }
     if rel_paths:
-        # Every path-bearing field (test_cmd, milestone, manifest paths, delta docs...) leaves workspace-relative.
-        packet = _sanitize_rel_tree(packet, root_res)
+        # Allowlist, not filter: only structurally safe fields survive (see _allowlisted_packet).
+        packet = _allowlisted_packet(packet, registry or {})
     packet["terse_block"] = render_cold_boot_card(packet, terse=True)
     packet["markdown"] = render_cold_boot_card(packet, terse=False)
-    if rel_paths:
-        packet["terse_block"] = _sanitize_rel_text(packet["terse_block"], root_res)
-        packet["markdown"] = _sanitize_rel_text(packet["markdown"], root_res)
     packet["bytes"] = len(packet["terse_block"].encode("utf-8"))
     return packet
 
@@ -733,7 +788,8 @@ def render_cold_boot_card(packet: dict[str, Any], *, terse: bool = True) -> str:
     status_bits: list[str] = []
     if git_st.get("is_git"):
         dirty = f"{git_st['dirty_count']} dirty" if git_st.get("dirty_count") else "clean"
-        status_bits.append(f"git={git_st['branch']}@{git_st['head']} ({dirty})")
+        branch = git_st.get("branch")
+        status_bits.append(f"git={branch + '@' if branch else ''}{git_st.get('head') or '?'} ({dirty})")
     if proj.get("test_cmd"):
         status_bits.append(f"test=`{proj['test_cmd']}`")
     if status_bits:
@@ -762,10 +818,10 @@ def render_cold_boot_card(packet: dict[str, Any], *, terse: bool = True) -> str:
     if chain:
         for idx, item in enumerate(chain, 1):
             sib = f" [+{','.join(item['siblings'])}]" if (item.get("siblings") and not terse) else ""
-            brief = item["heading"]
+            brief = item.get("heading") or ""
             if not terse and item.get("summary"):
-                brief = f"{item['heading']} — {item['summary']}"
-            lines.append(f"  {idx}. [{item['scope'].upper()}] {item['path']} — {brief}{sib}")
+                brief = f"{brief} — {item['summary']}"
+            lines.append(f"  {idx}. [{item['scope'].upper()}] {item['path']}{' — ' + brief if brief else ''}{sib}")
     else:
         lines.append("  (no AGENTS.md files found along path)")
 
@@ -788,6 +844,8 @@ def render_cold_boot_card(packet: dict[str, Any], *, terse: bool = True) -> str:
         delta_bits.append("blocked=" + ",".join(delta["blocked_seats"][:3]))
     if delta.get("freezes"):
         delta_bits.append("freezes=" + ",".join(delta["freezes"][:4]))
+    elif delta.get("freeze_count"):
+        delta_bits.append(f"freezes={delta['freeze_count']}")
     if delta.get("unread_bus"):
         delta_bits.append(f"unread_bus={delta['unread_bus']}")
     if delta.get("delta_doc"):

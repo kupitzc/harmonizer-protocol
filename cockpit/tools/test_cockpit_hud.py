@@ -1085,7 +1085,8 @@ def test_scan_live_calls_shows_active_and_recent_runs_only(tmp_path: Path) -> No
                                                   "elapsed_ms": 1000}), encoding="utf-8")
     calls = cockpit_hud._scan_live_calls(tmp_path)
     assert [c["run_id"] for c in calls] == [active.name]
-    assert calls[0]["active"] and calls[0]["last_output_line"] == "reading section 3"
+    assert calls[0]["active"] and "last_output_line" not in calls[0]
+    assert "reading section 3" not in json.dumps(calls)
 
 
 def test_scan_live_calls_keeps_active_row_and_redacts(tmp_path: Path) -> None:
@@ -1106,7 +1107,7 @@ def test_scan_live_calls_keeps_active_row_and_redacts(tmp_path: Path) -> None:
                                                     "elapsed_ms": 1}), encoding="utf-8")
     calls = cockpit_hud._scan_live_calls(tmp_path)
     assert calls[0]["run_id"] == active.name and calls[0]["active"]
-    assert token not in json.dumps(calls) and "<REDACTED:secret_token>" in calls[0]["last_output_line"]
+    assert token not in json.dumps(calls) and "last_output_line" not in calls[0]
 
 
 def test_scan_live_calls_puts_active_before_newer_stale_runs(tmp_path: Path) -> None:
