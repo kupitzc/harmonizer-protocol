@@ -24,6 +24,7 @@ from hzm_paths import (
     GLOBAL_REPO_ID,
     REPO_ID_RE,
     WINDOWS_RESERVED_RE,
+    InputRefusedError,
     atomic_write_json,
     check_safe_text,
     file_lock,
@@ -44,17 +45,17 @@ PRIVATE_PARTS = {".git", ".hzm", ".human-ai-cockpit", "local_private", "audit_la
 def _project_id(value: str) -> str:
     if (not REPO_ID_RE.fullmatch(value) or WINDOWS_RESERVED_RE.fullmatch(value)
             or ".." in value or value.endswith(".")):
-        raise ValueError("Select a canonical project ID.")
+        raise InputRefusedError("Select a canonical project ID.")
     return value
 
 
 def _guard(path: Path) -> Path:
     """Check the lexical path, including missing leaves, before any resolution."""
     if PureWindowsPath(path).drive.startswith("\\\\"):
-        raise ValueError("Select a local path outside network and device namespaces.")
+        raise InputRefusedError("Select a local path outside network and device namespaces.")
     path = path.absolute()
     if ".." in path.parts:
-        raise ValueError("Parent traversal is not a guide path.")
+        raise InputRefusedError("Parent traversal is not a guide path.")
     for part in (*reversed(path.parents), path):
         try:
             info = part.lstat()
@@ -62,7 +63,7 @@ def _guard(path: Path) -> Path:
             break
         if (stat.S_ISLNK(info.st_mode)
                 or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-            raise ValueError("A project-guide path is redirected.")
+            raise InputRefusedError("A project-guide path is redirected.")
     resolved = path.resolve(strict=False)
     # Win32 can retain its extended drive prefix if a lock marker disappears
     # during realpath's final existence check. Ignore only that OS-added prefix.
@@ -70,7 +71,7 @@ def _guard(path: Path) -> Path:
     if os.name == "nt" and resolved.drive.casefold() == "\\\\?\\" + path.drive.casefold():
         resolved = Path(str(resolved)[4:])
     if resolved != path:
-        raise ValueError("A project-guide path has an alternate spelling or redirect.")
+        raise InputRefusedError("A project-guide path has an alternate spelling or redirect.")
     return path
 
 
@@ -87,12 +88,12 @@ def _source_name(value: str) -> str:
     win = PureWindowsPath(value)
     if (win.drive or win.root or _private_parts(Path(value))
             or win.suffix.lower() not in {".md", ".markdown", ".txt"}):
-        raise ValueError("Select a relative Markdown or text guide outside private runtime data.")
+        raise InputRefusedError("Select a relative Markdown or text guide outside private runtime data.")
     for part in value.split("/"):
         if (not part or part in {".", ".."} or part.endswith((" ", ".")) or not part.isprintable()
                 or WINDOWS_RESERVED_RE.fullmatch(part) or re.search(r'[<>:"|?*]|~[0-9]', part)
                 or unicodedata.normalize("NFKC", part) != part):
-            raise ValueError("A guide filename contains an ambiguous path component.")
+            raise InputRefusedError("A guide filename contains an ambiguous path component.")
     return value
 
 
@@ -138,7 +139,7 @@ def _manifest_hashes(folder: Path, project: str) -> dict:
             or data != _manifest(project, digests)
             or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v)
                    for v in digests.values())):
-        raise ValueError("Invalid or mismatched project-guide manifest.")
+        raise InputRefusedError("Invalid or mismatched project-guide manifest.")
     return digests
 
 
@@ -147,7 +148,7 @@ def _mirror_docs(mirror: Path, project: str) -> dict[str, bytes]:
     digests = _manifest_hashes(folder, project)
     docs = {role: _document(folder / f"{role}.md") for role in ROLES}
     if digests != _hashes(docs):
-        raise ValueError("The mirrored documents differ from their project manifest.")
+        raise InputRefusedError("The mirrored documents differ from their project manifest.")
     return docs
 
 
@@ -175,7 +176,7 @@ def _binding(path: Path, project: str) -> dict:
             or any(not isinstance(name, str) for name in data["sources"].values())
             or any(not isinstance(data[k], str) or not Path(data[k]).is_absolute()
                    for k in ("project_path", "mirror"))):
-        raise ValueError("Invalid machine-local project-guide registration.")
+        raise InputRefusedError("Invalid machine-local project-guide registration.")
     return data
 
 
@@ -190,7 +191,7 @@ def _locations(root: Path, project: str, mirror: Path, sources: dict,
         idx = hzm_paths.ensure_index(projects)
         row = idx.get(project)
         if row is None or idx.effective_visibility(Path(row["path"])) == "local_only":
-            raise ValueError("Select a registered project eligible for a private Git mirror.")
+            raise InputRefusedError("Select a registered project eligible for a private Git mirror.")
         registry = [{"id": pid, "path": r.get("registry_path", r["path"]), "visibility": r["visibility"]}
                     for pid, r in idx.items()]
         registry += [{"id": "", "path": str(p), "visibility": "local_only"}
@@ -200,29 +201,29 @@ def _locations(root: Path, project: str, mirror: Path, sources: dict,
         registry = load_manifest(root)
         matches = [row for row in registry if row["id"] == project]
         if len(matches) != 1 or is_local_only(matches[0]):
-            raise ValueError("Select a registered project eligible for a private Git mirror.")
+            raise InputRefusedError("Select a registered project eligible for a private Git mirror.")
     root = root.absolute()
     source_dir = root / matches[0]["path"]
     output = mirror / "projects" / project
     if (_private_parts(source_dir) or _private_parts(mirror) or mirror.is_relative_to(source_dir)
             or source_dir.is_relative_to(mirror) or root.is_relative_to(mirror)):
-        raise ValueError("Select separate source and private mirror directories.")
+        raise InputRefusedError("Select separate source and private mirror directories.")
     docs = {role: source_dir / _source_name(sources[role]) for role in ROLES}
     if docs["description"] == docs["usage"]:
-        raise ValueError("Select two distinct guide files.")
+        raise InputRefusedError("Select two distinct guide files.")
     for row in registry:
         # Check lexical boundaries without opening or walking any other project.
         location = Path(os.path.abspath(root / row["path"]))
         if is_local_only(row) and any(path.is_relative_to(location) for path in docs.values()):
-            raise ValueError("A selected document belongs to a local-only project.")
+            raise InputRefusedError("A selected document belongs to a local-only project.")
         if (location != source_dir and location.is_relative_to(source_dir)
                 and any(path.is_relative_to(location) for path in docs.values())):
-            raise ValueError("A selected document belongs to another registered project.")
+            raise InputRefusedError("A selected document belongs to another registered project.")
         visibility = str(row.get("visibility", "")).strip().lower()
         if output.is_relative_to(location) and visibility not in {"private", "commercial"}:
-            raise ValueError("Mirror output is inside a public or local-only project.")
+            raise InputRefusedError("Mirror output is inside a public or local-only project.")
     if not _guard(mirror).is_dir() or not _guard(source_dir).is_dir():
-        raise ValueError("The guide source project and its private mirror must exist.")
+        raise InputRefusedError("The guide source project and its private mirror must exist.")
     return source_dir, docs
 
 
@@ -241,24 +242,24 @@ def load_project_guide(root: Path, project_id: str, projects: dict | None = None
     mirror = Path(data["mirror"])
     source_dir, paths = _locations(root, project_id, mirror, data["sources"], projects)
     if source_dir != Path(data["project_path"]):
-        raise ValueError("Project location changed. Register the guides again.")
+        raise InputRefusedError("Project location changed. Register the guides again.")
     docs = _source_docs(paths)
     if docs != _mirror_docs(mirror, project_id):
-        raise ValueError("Local project guides changed. Refresh the mirror before invoking.")
+        raise InputRefusedError("Local project guides changed. Refresh the mirror before invoking.")
     return _view(project_id, docs)
 
 
 def _git_dir(mirror: Path) -> Path:
     _guard(mirror / ".git")
     if not (mirror / ".git").exists():
-        raise ValueError("Select the root of an existing private Git checkout.")
+        raise InputRefusedError("Select the root of an existing private Git checkout.")
     env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
     result = subprocess.run(["git", "-C", str(mirror), "rev-parse", "--show-toplevel",
                              "--absolute-git-dir"], capture_output=True, env=env, check=False,
                             creationflags=HIDDEN_CONSOLE)
     lines = os.fsdecode(result.stdout).splitlines()
     if result.returncode or len(lines) != 2 or _guard(Path(lines[0])) != mirror:
-        raise ValueError("Select the root of an existing private Git checkout.")
+        raise InputRefusedError("Select the root of an existing private Git checkout.")
     return _guard(Path(lines[1]))
 
 
@@ -282,7 +283,7 @@ def _publish(mirror: Path, project: str, docs: dict[str, bytes]) -> None:
         previous = _manifest_hashes(folder, project)
     else:
         if any(path.exists() for path in targets.values()):
-            raise ValueError("Refusing to overwrite an existing unregistered guide file.")
+            raise InputRefusedError("Refusing to overwrite an existing unregistered guide file.")
         # Claim only the three fixed names. An interrupted first sync can now be
         # resumed; readers require both complete documents and their exact digests.
         atomic_write_json(manifest, _manifest(project, digests))
@@ -297,7 +298,7 @@ def _publish(mirror: Path, project: str, docs: dict[str, bytes]) -> None:
     if previous != digests:
         atomic_write_json(manifest, _manifest(project, digests))
     if _mirror_docs(mirror, project) != docs:
-        raise ValueError("Guide publication changed during verification.")
+        raise InputRefusedError("Guide publication changed during verification.")
 
 
 def sync(root: Path, project: str, description: str, usage: str, mirror: Path) -> dict:
@@ -315,7 +316,7 @@ def _sync(root: Path, project: str, description: str, usage: str, mirror: Path, 
     mirror = _guard(mirror)
     source_dir, paths = _locations(root, project, mirror, sources)
     if expected_source is not None and source_dir != Path(expected_source):
-        raise ValueError("Project location changed. Register the guides again.")
+        raise InputRefusedError("Project location changed. Register the guides again.")
     docs = _source_docs(paths)
     lock = _guard(_git_dir(mirror) / "hzm-project-guides" / f"{project}.lock")
     with file_lock(lock):
@@ -366,21 +367,21 @@ def _snapshot_commit(mirror, project, base, docs):
     changed = set(_git(mirror, "diff-tree", "--no-commit-id", "-r", "--name-only",
                        base, tree).splitlines())
     if not changed <= {f"{folder}/{name}" for name in entries}:
-        raise ValueError("Unexpected paths in the proposed guide snapshot.")
+        raise InputRefusedError("Unexpected paths in the proposed guide snapshot.")
     return _git(mirror, "commit-tree", tree, "-p", base, "-m", f"Refresh {project} guides")
 
 
 def publish(root: Path, project: str, github: str, *, if_changed: bool = False) -> dict:
     """Publish one registered pair to an explicitly named private GitHub repository."""
     if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", github):
-        raise ValueError("Name the private GitHub repository as OWNER/REPO.")
+        raise InputRefusedError("Name the private GitHub repository as OWNER/REPO.")
     binding = _binding_path(root, project)
     with file_lock(_guard(binding.with_suffix(".lock"))):
         data = _binding(binding, project)
         mirror = _guard(Path(data["mirror"]))
         source, paths = _locations(root, project, mirror, data["sources"])
         if source != Path(data["project_path"]):
-            raise ValueError("Project location changed. Register the guides again.")
+            raise InputRefusedError("Project location changed. Register the guides again.")
         lock = _guard(_git_dir(mirror) / "hzm-project-guides" / "publisher.lock")
         with file_lock(lock):
             docs = _source_docs(paths)
@@ -396,15 +397,15 @@ def publish(root: Path, project: str, github: str, *, if_changed: bool = False) 
             for flags in ([], ["--push"]):
                 actual = _git(mirror, "remote", "get-url", *flags, "--all", "origin")
                 if actual.removesuffix(".git").casefold() != url[:-4].casefold():
-                    raise ValueError("Mirror origin differs from the named GitHub destination.")
+                    raise InputRefusedError("Mirror origin differs from the named GitHub destination.")
             check = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{github}"],
                                    check=False, capture_output=True, timeout=45, stdin=subprocess.DEVNULL,
                                    creationflags=HIDDEN_CONSOLE)
             if check.returncode:
-                raise ValueError("Cannot verify GitHub repository visibility.")
+                raise InputRefusedError("Cannot verify GitHub repository visibility.")
             repo = json.loads(check.stdout)
             if repo["private"] is not True or repo["full_name"].casefold() != github.casefold():
-                raise ValueError("Only the named private GitHub repository can receive these guides.")
+                raise InputRefusedError("Only the named private GitHub repository can receive these guides.")
             branch = repo["default_branch"]
             ref = f"refs/heads/{branch}"
             tracking = f"{ref}:refs/remotes/origin/{branch}"
@@ -418,7 +419,7 @@ def publish(root: Path, project: str, github: str, *, if_changed: bool = False) 
                 _git(mirror, "fetch", "--no-tags", url, tracking)
             remote = _git(mirror, "ls-remote", "--exit-code", url, ref).split()
             if not remote or remote[0] != revision:
-                raise ValueError("Remote head changed during verification. Retry the sync.")
+                raise InputRefusedError("Remote head changed during verification. Retry the sync.")
             # Update clean, fast-forwardable worktrees. Never absorb the operator's edits.
             if (_git(mirror, "rev-parse", "--abbrev-ref", "HEAD") == branch
                     and not _git(mirror, "status", "--porcelain")

@@ -289,7 +289,7 @@ def test_bound_guide_call_reads_the_registry_once(tmp_path: Path, monkeypatch: p
     cross_invoke.register_adapter(ws, cross_invoke.AdapterSpec(
         seat="reader", driver="command", hosting="local", cmd_template=["{python}", str(script)]))
     reads = _count_registry_reads(monkeypatch)
-    kwargs = {"context_mode": mode} if "context_mode" in cross_invoke.invoke_seat.__code__.co_varnames else {}
+    kwargs = {"guide_mode": mode}
     cross_invoke.invoke_seat(ws, from_seat="claude", to_seat="reader", repo_arg="pub", prompt="p",
                              authorized_by="Colin", **kwargs)
     assert reads[0] == 1

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import cross_invoke
+import hzm_paths
 import project_guide
 import pytest
 import run_status
@@ -140,11 +141,13 @@ print(json.dumps({"result": json.dumps([Path("marker.txt").read_text(), os.envir
     assert second["parent_run_id"] == first["run_id"]
     assert (first["depth"], second["depth"]) == (1, 2)
     assert (second["from_seat"], second["to_seat"]) == ("middle", "reader")
-    assert first["cwd"] == second["cwd"] == str(root / "pub")
+    # CLI stdout is redacted, so a workspace under a home directory prints masked.
+    assert first["cwd"] == second["cwd"] == hzm_paths.redact_secrets(str(root / "pub"))
     assert json.loads(second["reply_text"]) == ["receipt-421", "pub-proj"]
     for receipt in (first, second):
         assert receipt["request_msg_id"] and receipt["reply_msg_id"]
-        assert json.loads(Path(receipt["receipt_path"]).read_text(encoding="utf-8")) == receipt
+        on_disk = json.loads((hzm_paths.runs_dir(root) / receipt["run_id"] / "receipt.json").read_text(encoding="utf-8"))
+        assert json.loads(hzm_paths.redact_secrets(json.dumps(on_disk))) == receipt
 
 
 def test_project_call_selection(tmp_path, monkeypatch):
@@ -697,7 +700,7 @@ def test_openai_compat_api_security_and_local_loopback_audit(tmp_path: Path, mon
                 hosting="local",
             ),
         )
-        with pytest.raises(cross_invoke.PolicyRefusalError, match="Refusing HTTP 302 redirect"):
+        with pytest.raises(cross_invoke.PolicyRefusalError, match="Refusing an HTTP redirect"):
             cross_invoke.invoke_seat(
                 root, from_seat="neon", to_seat="mock-redir", repo_arg="priv-proj",
                 prompt="Test redirect", authorized_by="colin",

@@ -15,6 +15,7 @@ Privacy boundary (identical to seat_flag.py):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import json
@@ -39,10 +40,18 @@ WINDOWS_RESERVED_RE = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*
 
 VALID_VISIBILITIES = frozenset({"public", "private", "commercial", "zone_only", "local_only"})
 
+# A path separator in any encoding: backslash runs (raw or JSON-escaped any number of times), slash
+# runs, \\u005c / \\x5c / %5C, and the forward-slash forms \\u002f / \\x2f / %2F. Home paths are matched
+# on the ORIGINAL text with this separator, so no decoding step is needed to see them.
+SEP = r"(?:\\+u005[cC]|\\+x5[cC]|\\+u002[fF]|\\+x2[fF]|%5[cC]|%2[fF]|\\+|/+)+"
+_COLON = r"(?::|%3[aA]|\\+u003[aA]|\\+x3[aA])"
+# A user-name segment ends at a separator, whitespace, a quote, backtick or angle bracket, or at an escape start.
+_NAME = r"[^/\\\s%\"'<>`]+"
+
 FORBIDDEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Home paths need no leading boundary: a path glued to a flag (-I/home/x, -LC:/Users/x) is caught.
-    (re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s]+", re.IGNORECASE), "hardcoded personal user path"),
-    (re.compile(r"/(?:Users|home)/[^/\s]+"), "hardcoded POSIX home path"),
+    (re.compile(rf"[A-Za-z]{_COLON}{SEP}(?i:Users){SEP}{_NAME}"), "hardcoded personal user path"),
+    (re.compile(rf"{SEP}(?:Users|home){SEP}{_NAME}"), "hardcoded POSIX home path"),
     (re.compile(r"local_private", re.IGNORECASE), "local_private path reference"),
     (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY", re.IGNORECASE), "private key material"),
     (
@@ -116,7 +125,7 @@ def clean_seat(value: str) -> str:
     name = value.lower().strip()
     if not SEAT_RE.fullmatch(name) or WINDOWS_RESERVED_RE.fullmatch(name) or not _identifier_is_clean(value) \
             or not _identifier_is_clean(name):
-        raise ValueError("Invalid seat ID (pattern or forbidden content).")
+        raise InputRefusedError("Invalid seat ID (pattern or forbidden content).")
     return name
 
 
@@ -124,7 +133,7 @@ def clean_channel(value: str) -> str:
     name = value.lower().strip()
     if (not CHANNEL_RE.fullmatch(name) or ".." in name or WINDOWS_RESERVED_RE.fullmatch(name)
             or not _identifier_is_clean(value) or not _identifier_is_clean(name)):
-        raise ValueError("Invalid channel ID (pattern or forbidden content).")
+        raise InputRefusedError("Invalid channel ID (pattern or forbidden content).")
     return name
 
 
@@ -132,7 +141,7 @@ def clean_repo_id(value: str) -> str:
     name = value.lower().strip()
     if (not REPO_ID_RE.fullmatch(name) or WINDOWS_RESERVED_RE.fullmatch(name)
             or not _identifier_is_clean(value) or not _identifier_is_clean(name)):
-        raise ValueError("Invalid project ID (pattern or forbidden content).")
+        raise InputRefusedError("Invalid project ID (pattern or forbidden content).")
     return name
 
 
@@ -140,7 +149,7 @@ def clean_slug(value: str, label: str = "identifier") -> str:
     name = value.lower().strip()
     if (not SLUG_RE.fullmatch(name) or WINDOWS_RESERVED_RE.fullmatch(name)
             or not _identifier_is_clean(value) or not _identifier_is_clean(name)):
-        raise ValueError(f"Invalid {label} (pattern or forbidden content).")
+        raise InputRefusedError(f"Invalid {label} (pattern or forbidden content).")
     return name
 
 
@@ -168,23 +177,54 @@ _MULTI_BACKSLASH_RE = re.compile(r"\\{2,}")
 _FOLD_MAX_ROUNDS = 8
 
 
-def _fold_once(text: str) -> str:
-    text = _MULTI_BACKSLASH_RE.sub(lambda _m: "\\", text)
-    text = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
-    text = _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
-    text = _PERCENT_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+def _collapse_backslashes(text: str) -> str:
+    return _MULTI_BACKSLASH_RE.sub(lambda _m: "\\", text)
+
+
+def _decode_unicode(text: str) -> str:
+    return _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
+def _decode_hex(text: str) -> str:
+    return _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
+def _decode_percent(text: str) -> str:
+    return _PERCENT_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
+def _decode_json_punct(text: str) -> str:
     return text.replace("\\/", "/").replace('\\"', '"')
 
 
-def fold_stages(text: str) -> list[str]:
-    """The original text and every intermediate folding stage, ending at the fixed point."""
-    stages = [text]
+# Each folding step does ONE kind of transformation, and every intermediate result is checked.
+_FOLD_STEPS = (_collapse_backslashes, _decode_unicode, _decode_hex, _decode_percent, _decode_json_punct)
+
+
+def _fold_once(text: str) -> str:
+    """One full round: every step once, in order (used only to find the fixed point)."""
+    for step in _FOLD_STEPS:
+        text = step(text)
+    return text
+
+
+def _fold_steps(text: str):
+    """Yield (step, result) pairs, one transformation kind at a time, until a full round changes nothing."""
     for _ in range(_FOLD_MAX_ROUNDS):
-        nxt = _fold_once(stages[-1])
-        if nxt == stages[-1]:
-            break
-        stages.append(nxt)
-    return stages
+        changed = False
+        for step in _FOLD_STEPS:
+            nxt = step(text)
+            if nxt != text:
+                changed = True
+                text = nxt
+                yield text
+        if not changed:
+            return
+
+
+def fold_stages(text: str) -> list[str]:
+    """The original text and every intermediate folding stage (one transformation kind per stage)."""
+    return [text, *_fold_steps(text)]
 
 
 def fold_separator_escapes(text: str) -> str:
@@ -202,28 +242,77 @@ def fold_separator_escapes(text: str) -> str:
     return text
 
 
-_LOCAL_PATH_LABELS = frozenset({"hardcoded personal user path", "hardcoded POSIX home path"})
+_LOCAL_PATH_LABELS = frozenset({"hardcoded personal user path", "hardcoded POSIX home path", "operator home path"})
+_OPERATOR_CACHE: dict[tuple, list[tuple[re.Pattern[str], str]]] = {}
+
+
+def _operator_patterns() -> list[tuple[re.Pattern[str], str]]:
+    """Runtime-only patterns for THIS machine's operator: the literal home directory and user name in
+    any separator encoding. Built from Path.home(), USERPROFILE, HOME, USERNAME and USER at call time;
+    no real value is ever written into source."""
+    try:
+        home_dirs = {str(Path.home())}
+    except (RuntimeError, OSError):
+        home_dirs = set()
+    home_dirs |= {os.environ.get(k, "") for k in ("USERPROFILE", "HOME")}
+    names = {os.environ.get(k, "") for k in ("USERNAME", "USER")}
+    names |= {Path(h).name for h in home_dirs if h}
+    key = (tuple(sorted(home_dirs)), tuple(sorted(names)))
+    cached = _OPERATOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pats: list[tuple[re.Pattern[str], str]] = []
+    for home in sorted(h for h in home_dirs if h):
+        parts = [p for p in re.split(r"[/\\]+", home) if p]
+        if len(parts) < 2:
+            continue
+        drive = re.escape(parts[0][:-1]) + _COLON if parts[0].endswith(":") else re.escape(parts[0])
+        body = SEP.join(re.escape(p) for p in parts[1:])
+        prefix = drive + SEP if parts[0].endswith(":") else SEP + drive + SEP
+        pats.append((re.compile(prefix + body, re.IGNORECASE), "operator home path"))
+    for name in sorted(n for n in names if len(n) >= 3):
+        pats.append((re.compile(SEP + re.escape(name) + r"(?![A-Za-z0-9_.-])", re.IGNORECASE),
+                     "operator home path"))
+    _OPERATOR_CACHE.clear()
+    _OPERATOR_CACHE[key] = pats
+    return pats
+
+
+def _all_patterns() -> list[tuple[re.Pattern[str], str]]:
+    return [*FORBIDDEN_PATTERNS, *_operator_patterns()]
 
 
 def redact_secrets(text: Any, *, keep_local_paths: bool = False) -> str:
     """Mask everything check_safe_text refuses.
 
-    Matching covers the original text and every folding stage. When nothing matches at any stage the
-    text is returned unchanged. Otherwise matches are masked in the original, then the text is folded
-    one round and masked again, until a fixed point: whatever any stage flags is masked.
+    Matching covers the original text and every single-kind folding stage. When nothing matches the
+    text is returned unchanged. Matches are masked in place in the original first; only if something
+    is still flagged after that (a token visible only once decoded) is one folding step applied and the
+    result masked again, step by step, until nothing changes.
     """
     out = str(text or "")
     if forbidden_label(out, allow_local_paths=keep_local_paths) is None:
         return out
-    pats = [(pat, label) for pat, label in FORBIDDEN_PATTERNS
+    pats = [(pat, label) for pat, label in _all_patterns()
             if not (keep_local_paths and label in _LOCAL_PATH_LABELS)]
-    for _ in range(_FOLD_MAX_ROUNDS + 1):
+
+    def _mask(value: str) -> str:
         for pat, label in pats:
-            out = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", out)
-        nxt = _fold_once(out)
-        if nxt == out:
+            value = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", value)
+        return value
+
+    out = _mask(out)
+    if forbidden_label(out, allow_local_paths=keep_local_paths) is None:
+        return out  # masked in place: the rest of the text (e.g. JSON escaping) is untouched
+    for _ in range(_FOLD_MAX_ROUNDS):
+        changed = False
+        for step in _FOLD_STEPS:
+            nxt = step(out)
+            if nxt != out:
+                changed = True
+                out = _mask(nxt)
+        if not changed:
             break
-        out = nxt
     return out
 
 
@@ -246,7 +335,7 @@ def has_forbidden_text(text: str) -> bool:
 def check_safe_text(fields: list[str], *, allow_local_paths: bool = False) -> None:
     label = forbidden_label("\n".join(f for f in fields if f), allow_local_paths=allow_local_paths)
     if label is not None:
-        raise ValueError(f"Refusing to write record containing {label}.")
+        raise InputRefusedError(f"Refusing to write record containing {label}.")
 
 
 def load_projects_index(root: Path) -> dict[str, dict[str, Any]]:
@@ -363,7 +452,7 @@ def parse_projects_index(data: Any, root: Path) -> ProjectIndex:
     public = list(idx.public_paths)
     for path, vis in idx.path_visibility.items():
         if vis in ("private", "commercial") and any(path != pub and path.is_relative_to(pub) for pub in public):
-            raise ValueError("A private project is nested inside a public checkout in projects.json")
+            raise InputRefusedError("A private project is nested inside a public checkout in projects.json")
     # Pass 2: which IDs resolve. The original value is validated before it is normalized.
     names: list[str | None] = []
     for raw_id, _path, _inv, _row in cands:
@@ -406,18 +495,17 @@ def _identifier_is_clean_or_reserved(raw_id: str) -> bool:
 
 
 def forbidden_label(text: str, *, allow_local_paths: bool = False) -> str | None:
-    """The first forbidden class found in ``text`` or in ANY of its folding stages, or None.
+    """The first forbidden class found in ``text`` or in ANY single-kind folding stage, or None.
 
-    Checking every stage (not only the fixed point) matters: folding can also break a match, e.g. a
-    home directory named ``u1234...`` whose separator looks like a ``\\u1234`` escape."""
+    Home paths are matched on the original text with an encoding-tolerant separator; folding stages
+    are checked too (one transformation kind per stage), mainly for tokens."""
+    pats = [(pat, label) for pat, label in _all_patterns()
+            if not (allow_local_paths and label in _LOCAL_PATH_LABELS)]
     for stage in fold_stages(text):
-        for pat, label in FORBIDDEN_PATTERNS:
-            if allow_local_paths and label in _LOCAL_PATH_LABELS:
-                continue
+        for pat, label in pats:
             if pat.search(stage):
                 return label
     return None
-
 
 def outbound_gate(value: Any, kind: str, *, allow_local_paths: bool = False) -> None:
     """The final gate on a fully assembled outbound object (envelope, bus record, flag file, HUD row).
@@ -428,7 +516,7 @@ def outbound_gate(value: Any, kind: str, *, allow_local_paths: bool = False) -> 
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     label = forbidden_label(text, allow_local_paths=allow_local_paths)
     if label is not None:
-        raise ValueError(f"Refusing outbound {kind}: it contains {label}.")
+        raise InputRefusedError(f"Refusing outbound {kind}: it contains {label}.")
 
 
 def refuse_forbidden_inputs(fields: dict[str, Any], *, allow_local_paths: bool = False) -> None:
@@ -442,31 +530,83 @@ def refuse_forbidden_inputs(fields: dict[str, Any], *, allow_local_paths: bool =
             if item is None:
                 continue
             if forbidden_label(str(item), allow_local_paths=allow_local_paths) is not None:
-                raise ValueError(f"Refusing {name}: it contains forbidden content.")
+                raise InputRefusedError(f"Refusing {name}: it contains forbidden content.")
 
 
-def safe_cli_error(message: Any, argv: list[str] | None = None) -> str:
-    """The one formatter for CLI error text: every argument value the user passed is replaced by
-    ``<input>`` and the rest is redacted, so an error can name a field but never echo a value."""
-    text = str(message)
-    for value in sorted({a.split("=", 1)[-1] for a in (argv if argv is not None else sys.argv[1:])},
-                        key=len, reverse=True):
-        if len(value) >= 3 and not value.startswith("-"):
-            text = text.replace(value, "<input>").replace(value.lower(), "<input>")
-    return redact_secrets(text)
+class FixedMessageError(Exception):
+    """An error whose message is a fixed template written in code: a literal, or a literal with only
+    code-supplied field names in it, never caller input. Only these messages reach CLI output; a
+    test checks every raise site."""
+
+
+class InputRefusedError(FixedMessageError, ValueError):
+    """A refused or invalid input, with a fixed message."""
+
+
+class OperationRefusedError(FixedMessageError, RuntimeError):
+    """A refused operation, with a fixed message."""
+
+
+_ERROR_TEMPLATES: tuple[tuple[type[BaseException], str], ...] = (
+    (FileNotFoundError, "A required file or directory was not found."),
+    (PermissionError, "Permission denied."),
+    (TimeoutError, "The operation timed out."),
+    (OSError, "A file system or network error occurred."),
+    (KeyError, "An unknown name was given."),
+    (TypeError, "An input had the wrong type."),
+    (ValueError, "An input was invalid."),
+    (RuntimeError, "The operation failed."),
+)
+
+
+def cli_error_text(exc: BaseException) -> str:
+    """The one source of CLI error text. A FixedMessageError shows its fixed message; any other
+    exception shows only a fixed template for its type plus the type name, never its text."""
+    if isinstance(exc, FixedMessageError):
+        return redact_secrets(str(exc))
+    for kind, template in _ERROR_TEMPLATES:
+        if isinstance(exc, kind):
+            return f"{template} ({type(exc).__name__})"
+    return f"The operation failed. ({type(exc).__name__})"
+
+
+class RedactingStream:
+    """Wraps stdout/stderr for a CLI run: every write is redacted (the one output choke point)."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def write(self, text: str) -> int:
+        self._inner.write(redact_secrets(text))
+        return len(text)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+@contextlib.contextmanager
+def redacting_output():
+    """For the duration of a CLI run, every stdout and stderr write is redacted; restored after."""
+    saved = sys.stdout, sys.stderr
+    sys.stdout = saved[0] if isinstance(saved[0], RedactingStream) else RedactingStream(saved[0])
+    sys.stderr = saved[1] if isinstance(saved[1], RedactingStream) else RedactingStream(saved[1])
+    try:
+        yield
+    finally:
+        sys.stdout, sys.stderr = saved
 
 
 class SafeArgumentParser(argparse.ArgumentParser):
     """argparse that never prints argument values in its errors (subparsers inherit the class)."""
 
     def error(self, message: str) -> NoReturn:
-        m = re.match(r"(argument [^:]+):", message)
+        m = re.match(r"(argument (?:-{1,2}[A-Za-z0-9][A-Za-z0-9-]*|[a-z_]+)(?:/-{1,2}[A-Za-z0-9-]+)*):", message)
         if m:
             text = f"{m.group(1)}: invalid value"
-        elif message.startswith("unrecognized arguments"):
-            text = "unrecognized arguments"
+        elif message.startswith("the following arguments are required"):
+            text = "a required argument is missing"
         else:
-            text = safe_cli_error(message)
+            text = "invalid arguments"
         self.print_usage(sys.stderr)
         self.exit(2, f"{self.prog}: error: {text}\n")
 
@@ -496,7 +636,7 @@ def resolve_repo_in(root: Path, repo_arg: str | None, projects: dict[str, dict[s
     idx = ensure_index(projects)
     key = repo_arg.strip().lower()
     if key in idx.blocked_ids:
-        raise ValueError("Ambiguous project ID: several projects.json rows share it. Fix the registry.")
+        raise InputRefusedError("Ambiguous project ID: several projects.json rows share it. Fix the registry.")
     candidate = (root / repo_arg).resolve()
     if key not in idx:
         key = next((pid for pid, row in idx.items() if Path(row["path"]) == candidate), "")
@@ -504,7 +644,7 @@ def resolve_repo_in(root: Path, repo_arg: str | None, projects: dict[str, dict[s
         path = Path(idx[key]["path"])
         return key, path, idx.effective_visibility(path)
     if not candidate.is_dir():
-        raise ValueError("Unknown project. Check --root and projects.json.")  # never echo the input
+        raise InputRefusedError("Unknown project. Check --root and projects.json.")  # never echo the input
     name = re.sub(r"[^a-z0-9._-]+", "-", candidate.name.lower()).strip("-.") or "workspace"
     digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
     # An unregistered path is never less private than zone_only, nor than any registry row over it.
@@ -512,7 +652,7 @@ def resolve_repo_in(root: Path, repo_arg: str | None, projects: dict[str, dict[s
     if visibility in ("private", "commercial"):
         visibility = "zone_only"  # unregistered: never in-repo storage, never evidence of a private checkout
     if not _identifier_is_clean(candidate.name):
-        raise ValueError("Unregistered project path has a name that cannot be used as an ID.")
+        raise InputRefusedError("Unregistered project path has a name that cannot be used as an ID.")
     return clean_repo_id(f"{name[:48]}-{digest}"), candidate, visibility
 
 
@@ -535,9 +675,7 @@ def hzm_state_dir(root: Path, repo_id: str, repo_path: Path, visibility: str) ->
     else:
         path, placement = root / "audit_lane" / "seat_flags" / repo_id, "zone_private"
         if path.resolve().is_relative_to(repo_path.resolve()):
-            raise ValueError(
-                "Private Zone would be inside the target. Select an external workspace root."
-            )
+            raise InputRefusedError("Private Zone would be inside the target. Select an external workspace root.")
     _reject_symlink_chain(path, root if placement != "in_repo" else repo_path)
     return path, placement
 

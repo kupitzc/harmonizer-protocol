@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from hzm_paths import (
+    InputRefusedError,
     _identifier_is_clean,
     atomic_write_json,
     file_lock,
@@ -89,6 +90,27 @@ def _num(value: Any) -> Any:
     if isinstance(value, int):
         return value if 0 <= value < _MAX_INT else _DROP
     return value if math.isfinite(value) and 0 <= value < _MAX_INT else _DROP
+
+
+_MAX_INT_DIGITS = 18
+
+
+def _parse_int(text: str) -> int | None:
+    digits = text.lstrip("-")
+    return int(text) if len(digits) <= _MAX_INT_DIGITS else None
+
+
+def _parse_float(text: str) -> float | None:
+    if len(text) > 64:
+        return None
+    val = float(text)
+    return val if math.isfinite(val) else None
+
+
+def bounded_json_loads(text: str) -> Any:
+    """json.loads with bounded numbers: an integer longer than 18 digits, a non-finite or overlong
+    float, and NaN/Infinity all parse as None, so no number in untrusted output can raise."""
+    return json.loads(text, parse_int=_parse_int, parse_float=_parse_float, parse_constant=lambda _c: None)
 
 
 def bounded_number(value: Any) -> int | float | None:
@@ -479,7 +501,7 @@ def format_run_detail(row: dict[str, Any], status: dict[str, Any] | None) -> str
 
 def read_status(root: Path, run_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
     if _run_id(run_id) is _DROP:
-        raise ValueError("Invalid run_id (expected run_<UTC>_<seat>_to_<seat>_<hex8>, clean IDs only)")
+        raise InputRefusedError("Invalid run_id (expected run_<UTC>_<seat>_to_<seat>_<hex8>, clean IDs only)")
     run_dir = runs_dir(root) / run_id
     if not run_dir.is_dir():
         raise ValueError(f"No run directory for {run_id}")

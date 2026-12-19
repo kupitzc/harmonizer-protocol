@@ -670,17 +670,17 @@ def test_collect_telemetry_readonly_alloc_and_5s_cache(
     orig_get_status = alloc_watch.get_status
     alloc_calls: list[dict[str, object]] = []
 
-    def _wrap_seats(r: Path) -> list[dict[str, object]]:
+    def _wrap_seats(r: Path, projects=None) -> list[dict[str, object]]:
         counts["seats"] += 1
-        return orig_seats(r)
+        return orig_seats(r, projects)
 
     def _wrap_freezes(r: Path) -> list[dict[str, object]]:
         counts["freezes"] += 1
         return orig_freezes(r)
 
-    def _wrap_campaigns(r: Path) -> dict[str, object]:
+    def _wrap_campaigns(r: Path, projects=None) -> dict[str, object]:
         counts["campaigns"] += 1
-        return orig_campaigns(r)
+        return orig_campaigns(r, projects)
 
     def _wrap_usage(hours: float = 24.0) -> dict[str, dict[str, object]]:
         counts["usage"] += 1

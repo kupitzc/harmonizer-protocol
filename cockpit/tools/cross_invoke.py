@@ -65,6 +65,9 @@ import run_status
 import seat_bus
 from hzm_paths import (
     GLOBAL_REPO_ID,
+    FixedMessageError,
+    InputRefusedError,
+    OperationRefusedError,
     SafeArgumentParser,
     adapters_registry_path,
     atomic_write_json,
@@ -73,53 +76,75 @@ from hzm_paths import (
     clean_repo_id,
     clean_seat,
     clean_slug,
+    cli_error_text,
     discover_root,
+    ensure_index,
     is_local_only_path,
     load_projects_index,
     outbound_gate,
     outbound_repo_id,
     redact_clip,
     redact_secrets,
+    redacting_output,
     refuse_forbidden_inputs,
     resolve_repo_in,
     runs_dir,
-    safe_cli_error,
     use_utf8_output,
     utc_compact_str,
     utc_now_str,
     win_to_wsl_path,
 )
+from run_status import bounded_json_loads
 
 REGISTRY_SCHEMA = "harmonizer.adapter_registry.v1"
-_CLI_ARGV: list[str] = []
+_ALLOC_BLOCK_MESSAGES = {
+    None: "Allocation guard blocked the target seat (see hzm-alloc).",
+    "EXHAUSTED": "Allocation guard blocked the target seat: allocation is EXHAUSTED (see hzm-alloc).",
+    "CRITICAL": "Allocation guard blocked the target seat: allocation is CRITICAL (see hzm-alloc).",
+    "WARN": "Allocation guard blocked the target seat: allocation is WARN (see hzm-alloc).",
+}
 _ADAPTER_STRICT_FIELDS = ("seat", "model", "model_family", "base_url", "api_key_env", "notes", "hosting", "driver")
 _PARENT_RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{3,159}$")
 
 
-def _normalize_owned_files(files: list[Any], repo_path: Path) -> list[str]:
+def _owned_form_refused(value: str) -> bool:
+    """True for any form owned_files may not take: absolute, drive, UNC, a colon, or a leading ~."""
+    unified = value.replace("\\", "/")
+    return (_is_abs_any_path(value) or _is_abs_any_path(unified) or ":" in unified
+            or unified.startswith("~"))
+
+
+def _normalize_owned_files(files: list[Any] | None, repo_path: Path) -> list[str]:
     """Owned files are repository-relative POSIX paths that stay inside the repository.
 
-    Each entry is stripped and normalized; absolute, drive, UNC and home-relative paths and any
-    ``..`` segment are refused, and the resolved path must sit inside the repository.
+    Each entry is stripped and normalized, and the refused forms (absolute, drive, UNC, ``~`` and
+    any ``..`` segment) are checked on the raw entry AND on the normalized result. An explicitly
+    supplied scope that normalizes to nothing is refused: it would otherwise mean "unscoped".
     """
     from pathlib import PurePosixPath
 
+    if files is None:
+        return []
     out: list[str] = []
     base = repo_path.resolve()
     for item in files:
         raw = str(item).strip()
         if not raw:
             continue
-        unified = raw.replace("\\", "/")
-        if _is_abs_any_path(raw) or _is_abs_any_path(unified) or ":" in unified:
-            raise ValueError("owned_files must be repository-relative paths.")
-        parts = PurePosixPath(unified).parts
-        if any(p == ".." for p in parts):
-            raise ValueError("owned_files may not contain '..' segments.")
-        rel = PurePosixPath(*[p for p in parts if p not in (".", "")])
-        if not rel.parts or not (base / Path(*rel.parts)).resolve().is_relative_to(base):
-            raise ValueError("owned_files must stay inside the repository.")
-        out.append(rel.as_posix())
+        if _owned_form_refused(raw):
+            raise InputRefusedError("owned_files must be repository-relative paths.")
+        parts = PurePosixPath(raw.replace("\\", "/")).parts
+        if any(p.strip() == ".." for p in parts):
+            raise InputRefusedError("owned_files may not contain '..' segments.")
+        rel = PurePosixPath(*[p for p in parts if p.strip() not in (".", "")])
+        norm = rel.as_posix() if rel.parts else ""
+        if not norm or _owned_form_refused(norm) or any(p.strip() == ".." for p in rel.parts):
+            raise InputRefusedError("owned_files must be repository-relative paths.")
+        if not (base / Path(*rel.parts)).resolve().is_relative_to(base):
+            raise InputRefusedError("owned_files must stay inside the repository.")
+        out.append(norm)
+    if files and not out:
+        raise InputRefusedError("owned_files was given but names no file; omit it or name files.")
     return out
 
 
@@ -223,10 +248,10 @@ def call_workspace(explicit: str | None) -> Path:
     if not value and workspace_binding().is_file():
         value = json.loads(workspace_binding().read_text(encoding="utf-8"))["root"]
     if not value:
-        raise ValueError("Select a trusted cockpit with hzm bind-workspace PATH, --root or HZM_ROOT.")
+        raise InputRefusedError("Select a trusted cockpit with hzm bind-workspace PATH, --root or HZM_ROOT.")
     root = Path(value).expanduser().resolve()
     if not (root / "projects.json").is_file():
-        raise ValueError("The selected cockpit needs a projects.json registry.")
+        raise InputRefusedError("The selected cockpit needs a projects.json registry.")
     return root
 
 
@@ -240,7 +265,7 @@ def call_project(
     inherited = os.environ.get("HZM_PROJECT")
     if (os.environ.get("HZM_PARENT_RUN_ID") and inherited
             and (root != Path(os.environ["HZM_ROOT"]).resolve() or (explicit and explicit.lower() != inherited))):
-        raise PolicyRefusalError("Nested project calls must use their parent's workspace and project.")
+        raise FixedPolicyRefusalError("Nested project calls must use their parent's workspace and project.")
     selected = explicit or inherited
     if selected:
         key = selected.strip().lower()
@@ -254,11 +279,16 @@ def call_project(
             return matches[0]
         if matches:
             break
-    raise ValueError("This prompt has no unique registered project. Specify --repo PROJECT.")
+    raise InputRefusedError("This prompt has no unique registered project. Specify --repo PROJECT.")
 
 
 class PolicyRefusalError(PermissionError):
     """Raised when an invocation violates human-direction, privacy, audit, or depth rules (exit 4)."""
+
+
+class FixedPolicyRefusalError(FixedMessageError, PolicyRefusalError):
+    """A policy refusal raised by this module: its message is always a fixed literal, so the CLI may
+    show it (a test checks every raise site)."""
 
 
 @dataclass
@@ -708,6 +738,15 @@ def auto_discover_adapters(
     return discovered
 
 
+def _validate_adapter_values(val: dict[str, Any]) -> None:
+    """One check for adapter values, at registration and at load. Values that can reach a prompt,
+    request or record must be clean; local binary paths may point into a home directory, but no field
+    may carry a secret. The refusal names the field, never the value."""
+    refuse_forbidden_inputs({f: val.get(f) for f in _ADAPTER_STRICT_FIELDS})
+    refuse_forbidden_inputs({"adapter": json.dumps(val, ensure_ascii=False, default=str)},
+                            allow_local_paths=True)
+
+
 def load_custom_adapters(root: Path) -> dict[str, AdapterSpec]:
     reg_path = adapters_registry_path(root)
     if not reg_path.is_file():
@@ -724,11 +763,7 @@ def load_custom_adapters(root: Path) -> dict[str, AdapterSpec]:
         try:
             if not isinstance(val, dict):
                 raise TypeError("adapter entry must be an object")
-            # Values that can reach a prompt, request or record must be clean; local binary paths may
-            # point into a home directory, but no field may carry a secret.
-            refuse_forbidden_inputs({f: val.get(f) for f in _ADAPTER_STRICT_FIELDS})
-            refuse_forbidden_inputs({"adapter": json.dumps(val, ensure_ascii=False, default=str)},
-                                    allow_local_paths=True)
+            _validate_adapter_values(val)
             out[clean_seat(key)] = AdapterSpec.from_dict({**val, "seat": key})
         except (TypeError, ValueError):
             skipped += 1
@@ -739,6 +774,8 @@ def load_custom_adapters(root: Path) -> dict[str, AdapterSpec]:
 
 
 def register_adapter(root: Path, spec: AdapterSpec) -> dict[str, Any]:
+    _validate_adapter_values({**spec.to_dict(), "seat": spec.seat})
+    clean_seat(spec.seat)
     reg_path = adapters_registry_path(root)
     existing = load_custom_adapters(root) if reg_path.is_file() else {}
     existing[spec.seat] = spec
@@ -1225,7 +1262,7 @@ def build_driver_command(
     if drv == "claude_cli":
         binary = spec.binary or _find_binary(["claude", "claude.exe"])
         if not binary:
-            raise RuntimeError("claude_cli binary not found; run probe or register --binary")
+            raise OperationRefusedError("claude_cli binary not found; run probe or register --binary")
         perm = "plan" if mode == "read-only" else "acceptEdits"
         cmd = [binary, "-p", "--output-format", "json", "--permission-mode", perm]
         if spec.model:
@@ -1244,7 +1281,7 @@ def build_driver_command(
     if drv == "codex_cli":
         binary = spec.binary or _find_binary(["codex", "codex.exe"])
         if not binary:
-            raise RuntimeError("codex_cli binary not found; run probe or register --binary")
+            raise OperationRefusedError("codex_cli binary not found; run probe or register --binary")
         sandbox = "read-only" if mode == "read-only" else "workspace-write"
         cmd = [
             binary,
@@ -1271,7 +1308,7 @@ def build_driver_command(
         wsl_exe = spec.binary or shutil.which("wsl")
         wsl_codex = spec.wsl_binary or _probe_wsl_binary("codex")
         if not wsl_exe or not wsl_codex:
-            raise RuntimeError("wsl_codex_cli requires wsl and codex inside WSL")
+            raise OperationRefusedError("wsl_codex_cli requires wsl and codex inside WSL")
         sandbox = "read-only" if mode == "read-only" else "workspace-write"
         cmd = [wsl_exe]
         if spec.wsl_distro:
@@ -1303,7 +1340,7 @@ def build_driver_command(
     if drv == "agy_cli":
         binary = spec.binary or _find_binary(["agy", "agy.exe"])
         if not binary:
-            raise RuntimeError("agy_cli binary not found; run probe or register --binary")
+            raise OperationRefusedError("agy_cli binary not found; run probe or register --binary")
         agy_mode = "plan" if mode == "read-only" else "accept-edits"
         cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json",
                "--mode", agy_mode, "--print-timeout", f"{int(timeout_sec)}s"]
@@ -1323,7 +1360,7 @@ def build_driver_command(
     if drv == "gemini_cli":
         binary = spec.binary or _find_binary(["gemini", "gemini.exe"])
         if not binary:
-            raise RuntimeError("gemini_cli binary not found; run probe or register --binary")
+            raise OperationRefusedError("gemini_cli binary not found; run probe or register --binary")
         cmd = [binary, "-p", "", "--output-format", "json"]
         if spec.model:
             cmd.extend(["-m", spec.model])
@@ -1333,7 +1370,7 @@ def build_driver_command(
     if drv == "opencode_cli":
         binary = spec.binary or _find_binary(["opencode", "opencode.exe"])
         if not binary:
-            raise RuntimeError("opencode_cli binary not found; install OpenCode or register --binary")
+            raise OperationRefusedError("opencode_cli binary not found; install OpenCode or register --binary")
         cmd = [binary, "run", "--format", "json"]
         if spec.model:
             cmd.extend(["--model", spec.model])
@@ -1345,7 +1382,7 @@ def build_driver_command(
     if drv == "aider_cli":
         binary = spec.binary or _find_binary(["aider", "aider.exe"])
         if not binary:
-            raise RuntimeError("aider_cli binary not found; install aider or register --binary")
+            raise OperationRefusedError("aider_cli binary not found; install aider or register --binary")
         cmd = [
             binary,
             "--message-file",
@@ -1365,13 +1402,13 @@ def build_driver_command(
     if drv == "ollama_cli":
         binary = spec.binary or _find_binary(["ollama", "ollama.exe"])
         if not binary:
-            raise RuntimeError("ollama_cli binary not found")
+            raise OperationRefusedError("ollama_cli binary not found")
         model = spec.model or "qwen3:8b"
         return [binary, "run", model, *spec.extra_args], "stdin"
 
     if drv == "command":
         if not spec.cmd_template:
-            raise ValueError("command driver requires a non-empty cmd_template")
+            raise InputRefusedError("command driver requires a non-empty cmd_template")
         subs = {
             "python": sys.executable,
             "cwd": str(cwd),
@@ -1393,6 +1430,16 @@ def build_driver_command(
     raise ValueError(f"Driver {drv!r} does not use subprocess argv")
 
 
+def _guarded_parse(driver: str, stdout: str, output_file: Path) -> tuple[str, str | None, dict[str, Any]] | None:
+    """parse_driver_output that cannot strand a run: any exception (bounded numbers make the common
+    ones impossible, but deep nesting or odd encodings can still raise) returns None, and the caller
+    settles the run as failed (driver_error) with a receipt."""
+    try:
+        return parse_driver_output(driver, stdout, output_file)
+    except Exception:  # noqa: BLE001 - untrusted driver output; the run must still settle.
+        return None
+
+
 def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[str, str | None, dict[str, Any]]:
     """Normalize heterogeneous CLI outputs into (reply_text, remote_session_id, meta)."""
     meta: dict[str, Any] = {}
@@ -1407,7 +1454,7 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
                 if not line.startswith("{"):
                     continue
                 try:
-                    ev = json.loads(line)
+                    ev = bounded_json_loads(line)
                     if isinstance(ev, dict):
                         sid = ev.get("thread_id") or ev.get("session_id")
                         if isinstance(sid, str):
@@ -1423,7 +1470,7 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
     if driver == "agy_cli":
         for line in reversed(raw.splitlines()):
             try:
-                event = json.loads(line)
+                event = bounded_json_loads(line)
             except json.JSONDecodeError:
                 continue
             if isinstance(event, dict) and event.get("event") == "result":
@@ -1434,7 +1481,7 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
                     return str(reply or "").strip(), result.get("conversation_id"), {"is_error": failed}
         # Older adapters may still emit a single non-streaming result object.
         try:
-            result = json.loads(raw)
+            result = bounded_json_loads(raw)
         except json.JSONDecodeError:
             result = None
         if not isinstance(result, dict) or "event" in result:
@@ -1442,7 +1489,7 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
 
     if driver in ("claude_cli", "agy_cli", "gemini_cli", "command"):
         try:
-            obj = json.loads(raw)
+            obj = bounded_json_loads(raw)
             if isinstance(obj, dict):
                 sid = obj.get("session_id") or obj.get("conversationId") or obj.get("conversation_id") or obj.get("handle")
                 if isinstance(sid, str):
@@ -1466,7 +1513,7 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
             if not line.startswith("{"):
                 continue
             try:
-                ev = json.loads(line)
+                ev = bounded_json_loads(line)
             except json.JSONDecodeError:
                 continue
             if not isinstance(ev, dict):
@@ -1491,7 +1538,7 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
             if not line.startswith("{"):
                 continue
             try:
-                ev = json.loads(line)
+                ev = bounded_json_loads(line)
             except json.JSONDecodeError:
                 continue
             if not isinstance(ev, dict):
@@ -1512,17 +1559,17 @@ def parse_driver_output(driver: str, stdout: str, output_file: Path) -> tuple[st
 def _validate_api_base_url(base_url: str, hosting: str) -> str:
     parsed = urllib.parse.urlparse(base_url)
     if parsed.username or parsed.password:
-        raise PolicyRefusalError("openai_compat_api base_url must not contain embedded URL credentials.")
+        raise FixedPolicyRefusalError("openai_compat_api base_url must not contain embedded URL credentials.")
     host = (parsed.hostname or "").lower()
     is_loopback = host in ("127.0.0.1", "localhost", "::1")
     if hosting == "local":
         if parsed.scheme not in ("http", "https") or not is_loopback:
-            raise PolicyRefusalError(
-                f"Local openai_compat_api adapter requires loopback base_url (127.0.0.1/localhost/::1), got {base_url!r}."
+            raise FixedPolicyRefusalError(
+                "Local openai_compat_api adapter requires a loopback base_url (127.0.0.1, localhost or ::1)."
             )
     else:
         if parsed.scheme != "https" or not host:
-            raise PolicyRefusalError(f"Cloud openai_compat_api adapter requires an https:// base_url, got {base_url!r}.")
+            raise FixedPolicyRefusalError("Cloud openai_compat_api adapter requires an https:// base_url.")
     return base_url.rstrip("/")
 
 
@@ -1530,8 +1577,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse HTTP redirects on API calls so Bearer tokens cannot leak across hosts or downgrade to HTTP."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise PolicyRefusalError(
-            f"Refusing HTTP {code} redirect on openai_compat_api endpoint to protect API credentials."
+        raise FixedPolicyRefusalError(
+            "Refusing an HTTP redirect on an openai_compat_api endpoint to protect API credentials."
         )
 
 
@@ -1583,17 +1630,9 @@ def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int
         "model": spec.model,
         "messages": [{"role": "user", "content": prompt}],
     }
-    outbound_gate(body, "HTTP request", allow_local_paths=(spec.hosting == "local"))
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers=headers,
-    )
-    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with opener.open(req, timeout=timeout_sec) as resp:
-            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        parsed = _post_json(endpoint, body, headers, timeout_sec,
+                            allow_local_paths=(spec.hosting == "local"), follow_redirects=False)
     except PolicyRefusalError:
         raise
     except urllib.error.HTTPError as exc:
@@ -1618,11 +1657,32 @@ def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int
     return text, (str(parsed.get("id")) if isinstance(parsed, dict) and parsed.get("id") else None), meta
 
 
+def _http_open(req: urllib.request.Request, timeout: float, *, follow_redirects: bool = True):
+    """The ONLY place that opens an HTTP connection (a test asserts no other code does). A request
+    with a body is refused here unless it came through _post_json, which gates the body."""
+    if req.data is not None and not getattr(req, "_hzm_gated", False):
+        raise FixedPolicyRefusalError("HTTP request body did not pass the outbound gate.")
+    if follow_redirects:
+        return urllib.request.build_opener().open(req, timeout=timeout)
+    return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+
+
+def _post_json(url: str, body: dict[str, Any], headers: dict[str, str], timeout: float, *,
+               allow_local_paths: bool = False, follow_redirects: bool = True) -> Any:
+    """Every adapter's HTTP POST: the whole body passes outbound_gate, then the reply is parsed with
+    bounded numbers."""
+    outbound_gate(body, "HTTP request", allow_local_paths=allow_local_paths)
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
+    req._hzm_gated = True  # type: ignore[attr-defined]
+    with _http_open(req, timeout, follow_redirects=follow_redirects) as resp:
+        return bounded_json_loads(resp.read().decode("utf-8", errors="replace"))
+
+
 def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[str, str | None, dict[str, Any]]:
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
     if not addr or not csrf:
-        raise RuntimeError("agy_service requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN in environment")
+        raise OperationRefusedError("agy_service requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN in environment")
     body: dict[str, Any] = {
         "title": title[:100],
         "tags": ["hzm-cross-invoke", f"seat:{spec.seat}"],
@@ -1633,19 +1693,10 @@ def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[s
     proj = os.environ.get("ANTIGRAVITY_PROJECT_ID")
     if proj:
         body["projectId"] = proj
-    req = urllib.request.Request(
-        f"http://{addr}/product.v1.ConversationService/CreateConversation",
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        parsed = _post_json(f"http://{addr}/product.v1.ConversationService/CreateConversation", body,
+                            {"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                             "x-antigravity-csrf-token": csrf}, 15)
     except urllib.error.URLError as exc:
         raise RuntimeError(f"ConversationService request failed: {exc}") from exc
     conv = parsed.get("conversation") if isinstance(parsed, dict) else None
@@ -1664,21 +1715,13 @@ def query_agy_service_status(conversation_id: str) -> dict[str, Any]:
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
     if not addr or not csrf:
         return {"reachable": False, "run_state": None, "summary": "ConversationService env unavailable"}
-    req = urllib.request.Request(
-        f"http://{addr}/product.v1.ConversationService/GetConversation",
-        data=json.dumps({"conversationId": conversation_id}).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
-        return {"reachable": False, "run_state": None, "summary": str(exc)}
+        parsed = _post_json(f"http://{addr}/product.v1.ConversationService/GetConversation",
+                            {"conversationId": conversation_id},
+                            {"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                             "x-antigravity-csrf-token": csrf}, 10)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"reachable": False, "run_state": None, "summary": type(exc).__name__}
     state = (parsed.get("state") or {}) if isinstance(parsed, dict) else {}
     return {
         "reachable": True,
@@ -1731,7 +1774,7 @@ def invoke_seat(
     if swarm_id is not None:
         swarm_id = clean_slug(swarm_id, "swarm id")
     if parent_run_id is not None and not _PARENT_RUN_RE.fullmatch(parent_run_id):
-        raise ValueError("Invalid parent_run_id (pattern).")
+        raise InputRefusedError("Invalid parent_run_id (pattern).")
     caller = clean_seat(from_seat)
     target = clean_seat(to_seat)
     if mode not in VALID_MODES:
@@ -1763,11 +1806,14 @@ def invoke_seat(
     if raw_guide_mode not in VALID_GUIDE_MODES:
         raise ValueError(f"Invalid guide_mode {raw_guide_mode!r}; expected one of {', '.join(VALID_GUIDE_MODES)}")
     if not prompt.strip():
-        raise ValueError("Invocation prompt must be non-empty")
+        raise InputRefusedError("Invocation prompt must be non-empty")
 
     # 1. Resolve repo visibility & privacy boundaries (load projects.json at most once)
     projects_idx = projects if projects is not None else load_projects_index(root)
     repo_id, repo_path, vis = _resolve_repo_cached(root, repo_arg, projects_idx)
+    # Public disclosure keys on the public-checkout fact, not the merged visibility: a restricted alias
+    # at the same path moves storage outside the repo but never makes the checkout less public.
+    disclose_public = vis == "public" or ensure_index(projects_idx).is_public_checkout(repo_path)
     if repo_id != GLOBAL_REPO_ID and not (vis == "local_only" and repo_id in projects_idx):
         # Refuse before any ID, path or message is composed from it. A registered local-only
         # project may carry a reserved-word ID: it never leaves the machine, and outbound
@@ -1786,10 +1832,10 @@ def invoke_seat(
         eff_max_depth = min(eff_max_depth, env_max_depth)
     env_allowed_nested = os.environ.get("HZM_ALLOWED_NESTED")
     if env_allowed_nested is not None and int(env_allowed_nested) <= 0 and not dry_run:
-        raise PolicyRefusalError("Nested cross-invocation is disabled for this worker (HZM_ALLOWED_NESTED=0).")
+        raise FixedPolicyRefusalError("Nested cross-invocation is disabled for this worker (HZM_ALLOWED_NESTED=0).")
     if eff_depth > eff_max_depth:
-        raise PolicyRefusalError(
-            f"Call depth {eff_depth} exceeds max_depth={eff_max_depth} (anti-recursion circuit breaker)."
+        raise FixedPolicyRefusalError(
+            "Call depth exceeds max_depth (anti-recursion circuit breaker)."
         )
 
     # 3. Resolve adapter spec (load custom registry once, lazy per-seat probe)
@@ -1806,58 +1852,57 @@ def invoke_seat(
     # 4. Human-direction authorization gate (mandatory for live non-mailbox runs)
     auth = (authorized_by or os.environ.get("HZM_AUTHORIZED_BY") or "").strip()
     if not auth and not dry_run and spec.driver != "mailbox_bridge":
-        raise PolicyRefusalError(
+        raise FixedPolicyRefusalError(
             "Live cross-seat invocation requires explicit human direction (--authorized-by <name> or HZM_AUTHORIZED_BY)."
         )
     auth_label = auth or "(dry-run-unauthorized)"
 
     # 5. Privacy & local-only firewall
     if vis != "local_only" and cwd_override is not None and is_local_only_path(eff_cwd, projects_idx):
-        raise PolicyRefusalError("A local_only working directory requires a local_only project for its receipts.")
+        raise FixedPolicyRefusalError("A local_only working directory requires a local_only project for its receipts.")
     if vis == "local_only" and spec.hosting != "local":
-        raise PolicyRefusalError(
-            f"Privacy firewall: {outbound_repo_id(repo_id)!r} uses a local_only workspace; refusing non-local driver {spec.driver!r} for seat {target!r}. "
+        raise FixedPolicyRefusalError(
+            "Privacy firewall: this project is local_only; refusing a non-local driver. "
             "Route local_only shards to a hosting='local' adapter (e.g. ollama_cli)."
         )
     if vis == "local_only" and spec.driver in ("opencode_cli", "aider_cli"):
         model_low = (spec.model or "").strip().lower()
         if not model_low.startswith(LOCAL_CLI_MODEL_PREFIXES):
-            raise PolicyRefusalError(
-                f"Privacy firewall: {spec.driver!r} on local_only repo {outbound_repo_id(repo_id)!r} requires an explicit local model prefix "
-                f"({', '.join(LOCAL_CLI_MODEL_PREFIXES)}), got {spec.model!r}."
+            raise FixedPolicyRefusalError(
+                "Privacy firewall: this driver on a local_only project requires an explicit local model prefix "
+                "(see LOCAL_CLI_MODEL_PREFIXES)."
             )
-    if vis == "public" and "private-voice" in prompt.lower():
-        raise PolicyRefusalError("Privacy firewall: refusing to pass private voice reference on a public repo.")
+    if disclose_public and "private-voice" in prompt.lower():
+        raise FixedPolicyRefusalError("Privacy firewall: refusing to pass private voice reference on a public repo.")
     check_safe_text([subject or "", prompt, *(coords or []), *(refs or [])], allow_local_paths=(vis == "local_only"))
 
     # 6. Auditor role hard invariants (BEAST_MODE_SWARM_PROTOCOL)
     eff_target_family = _effective_model_family(spec)
     if role == "auditor":
         if mode != "read-only":
-            raise PolicyRefusalError("Auditor role must run in mode='read-only'.")
+            raise FixedPolicyRefusalError("Auditor role must run in mode='read-only'.")
         if max_nested != 0:
-            raise PolicyRefusalError("Auditor role must enforce max_nested=0.")
+            raise FixedPolicyRefusalError("Auditor role must enforce max_nested=0.")
         if target == caller:
-            raise PolicyRefusalError("Auditor seat cannot equal caller seat (no self-audit).")
+            raise FixedPolicyRefusalError("Auditor seat cannot equal caller seat (no self-audit).")
         if not spec.enforceable_read_only and not isolated_readonly_snapshot:
-            raise PolicyRefusalError(
-                f"Adapter {target!r} ({spec.driver}) does not enforce read-only isolation at launch. "
+            raise FixedPolicyRefusalError(
+                "The auditor adapter does not enforce read-only isolation at launch. "
                 "Use an enforceable read-only adapter or run inside an isolated read-only snapshot."
             )
         if spec.model_family in ("multi_vendor", "openrouter") and eff_target_family in AMBIGUOUS_FAMILIES:
-            raise PolicyRefusalError(
-                f"Cross-model audit disjointness requires a concrete provider model family for gateway/multi-vendor "
-                f"adapter {target!r}; pass --model <provider/model> (got {spec.model!r})."
+            raise FixedPolicyRefusalError(
+                "Cross-model audit disjointness requires a concrete provider model family for a gateway/multi-vendor "
+                "adapter; pass --model <provider/model>."
             )
         caller_family = _caller_model_family(root, caller, custom_adapters=custom_adapters)
         if caller_family != "unknown" and eff_target_family not in AMBIGUOUS_FAMILIES and caller_family == eff_target_family:
-            raise PolicyRefusalError(
-                f"Cross-model audit disjointness violated: caller {caller!r} and auditor {target!r} "
-                f"share model_family={caller_family!r}."
+            raise FixedPolicyRefusalError(
+                "Cross-model audit disjointness violated: caller and auditor share a model_family."
             )
 
     if mode == "workspace-write" and not spec.supports_write:
-        raise PolicyRefusalError(f"Adapter for seat {target!r} ({spec.driver}) does not support workspace-write mode.")
+        raise FixedPolicyRefusalError("The target adapter does not support workspace-write mode.")
 
     # 7. Prepare deterministic run ID, channel, and envelope
     run_id = f"run_{utc_compact_str()}_{caller}_to_{target}_{uuid.uuid4().hex[:8]}"
@@ -1867,7 +1912,7 @@ def invoke_seat(
         f"swarm--{swarm_id}" if swarm_id else f"dm--{'--'.join(sorted((caller, target)))}"
     ))
     eff_subject = (subject or f"{role}: {prompt.strip().splitlines()[0][:72]}").strip()
-    owned_list = _normalize_owned_files(owned_files or [], repo_path)
+    owned_list = _normalize_owned_files(owned_files, repo_path)
     coords_list = list(coords or [])
     refs_list = list(refs or [])
     guide = None
@@ -1983,7 +2028,8 @@ def invoke_seat(
     if metered:
         decision = alloc_watch.reserve_run(root, platform=spec.model_family, run_id=run_id, ignore_floor=ignore_alloc)
         if decision["decision"] == "BLOCK" and not ignore_alloc:
-            raise PolicyRefusalError(f"Allocation guard blocked {target!r}: {decision['reason']}")
+            state = decision.get("status")
+            raise FixedPolicyRefusalError(_ALLOC_BLOCK_MESSAGES.get(state, _ALLOC_BLOCK_MESSAGES[None]))
         if decision["decision"] != "ALLOW":
             alloc_warning = decision["reason"]
 
@@ -2003,7 +2049,7 @@ def invoke_seat(
                     f"[COMPACT PROMPT SUMMARY — full prompt ({len(prompt)} chars / {prompt_raw_bytes} bytes) stored locally]",
                     f"run_id={run_id} | driver={spec.driver} | prompt_sha256={prompt_sha256}",
                 ]
-                if vis != "public":
+                if not disclose_public:
                     header_lines.append(f"prompt_ref={prompt_ref}")
                     if prompt_ref not in bus_refs:
                         bus_refs.append(prompt_ref)
@@ -2117,6 +2163,7 @@ def invoke_seat(
         raise
 
     t0 = time.monotonic()
+    parse_failed = False
     status = "COMPLETED"
     exit_code: int | None = 0
     reply_text = ""
@@ -2259,8 +2306,17 @@ def invoke_seat(
                 reply_text = ""
             elif not timed_out:
                 exit_code = proc.returncode
-                reply_text, remote_session_id, driver_meta = parse_driver_output(spec.driver, raw_out, output_file)
-                if proc.returncode != 0 or driver_meta.get("is_error") is True:
+                parsed_out = _guarded_parse(spec.driver, raw_out, output_file)
+                if parsed_out is None:
+                    parse_failed = True
+                    status = "FAILED"
+                    exit_code = proc.returncode or 1
+                    error_text = "The driver output could not be parsed."
+                else:
+                    reply_text, remote_session_id, driver_meta = parsed_out
+                if parse_failed:
+                    pass  # settled below as failed / driver_error
+                elif proc.returncode != 0 or driver_meta.get("is_error") is True:
                     status = "FAILED"
                     exit_code = proc.returncode or 1
                     error_text = redact_clip(reply_text if driver_meta.get("is_error") else
@@ -2274,7 +2330,8 @@ def invoke_seat(
             else:
                 status = "TIMEOUT"
                 exit_code = 124
-                salvaged, remote_session_id, partial_meta = parse_driver_output(spec.driver, raw_out, output_file)
+                salvaged, remote_session_id, partial_meta = (
+                    _guarded_parse(spec.driver, raw_out, output_file) or ("", None, {}))
                 if partial_meta:
                     driver_meta.update(partial_meta)
                 if not salvaged and raw_out.strip():
@@ -2383,7 +2440,7 @@ def invoke_seat(
         cleanup=cleanup,
         driver_elapsed_ms=elapsed_ms,
         finished_utc=receipt["finished_utc"],
-        error_kind=("driver_error" if settle_failed else _error_kind(status, exit_code, interrupted, reply_text))
+        error_kind=("driver_error" if (settle_failed or parse_failed) else _error_kind(status, exit_code, interrupted, reply_text))
         if status in ("FAILED", "TIMEOUT") else None,
     )
     # 9. Post the response into the seat_bus thread only after the receipt and terminal state are on disk,
@@ -2414,7 +2471,7 @@ def invoke_seat(
                 parent_run_id=run_id,
                 depth=eff_depth,
                 coords=coords_list,
-                refs=[f".hzm/runs/{run_id}/receipt.json"] if vis != "public" else [],
+                refs=[f".hzm/runs/{run_id}/receipt.json"] if not disclose_public else [],
                 allow_local_paths=(vis == "local_only"),
                 resolved=(repo_id, repo_path, vis),
             )
@@ -2717,9 +2774,6 @@ def _bus_safe(text: str, vis: str) -> str:
 
 
 def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:
-    if payload.get("error") is not None:
-        # The one CLI error choke point: argument values are never echoed, the rest is redacted.
-        payload = {**payload, "error": safe_cli_error(payload["error"], _CLI_ARGV)}
     if as_json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return code
@@ -2823,7 +2877,7 @@ def _probe_loopback_http(url: str, timeout: float = 0.35) -> bool:
     if host not in ("127.0.0.1", "localhost", "::1"):
         return False
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with _http_open(urllib.request.Request(url, method="GET"), timeout) as resp:
             return 200 <= int(resp.status) < 400
     except (OSError, urllib.error.URLError, TimeoutError, ValueError):
         return False
@@ -3214,14 +3268,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     use_utf8_output()
-    global _CLI_ARGV
-    _CLI_ARGV = list(argv if argv is not None else sys.argv[1:])
+    with redacting_output():  # every stdout/stderr write of the CLI is redacted (one choke point)
+        return _main(argv)
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == "bind-workspace":
             root = call_workspace(args.path)
             if not load_projects_index(root):
-                raise ValueError("Register at least one project before binding this workspace.")
+                raise InputRefusedError("Register at least one project before binding this workspace.")
             atomic_write_json(workspace_binding(), {"root": str(root)})
             print(f"Bound project calls to {root}")
             return 0
@@ -3329,9 +3386,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.cmd == "call":
                 project = call_project(root, args.repo, projects=projects_idx)
                 if args.cwd and args.cwd.resolve() != _resolve_repo_cached(root, project, projects_idx)[1]:
-                    raise ValueError("Project calls run in the selected checkout. Omit --cwd.")
+                    raise InputRefusedError("Project calls run in the selected checkout. Omit --cwd.")
                 if os.environ.get("HZM_PARENT_RUN_ID") and os.environ.get("HZM_CALL_MODE") == "read-only" and args.mode != "read-only":
-                    raise PolicyRefusalError("Nested project calls inherit the parent's read-only mode.")
+                    raise FixedPolicyRefusalError("Nested project calls inherit the parent's read-only mode.")
             prompt_text = (
                 sys.stdin.read()
                 if args.prompt_file == "-"
@@ -3339,6 +3396,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.prompt_file
                 else args.prompt
             )
+            if args.owned_files is not None and not [f for f in args.owned_files if str(f).strip()]:
+                raise InputRefusedError("--owned-files was given but names no file; omit it or name files.")
             res = invoke_seat(
                 root,
                 from_seat=args.from_seat,
@@ -3376,9 +3435,9 @@ def main(argv: list[str] | None = None) -> int:
             return _emit(res, args.json, code=code)
         raise ValueError(f"Unknown command: {args.cmd}")
     except PolicyRefusalError as exc:
-        return _emit({"status": "FAIL", "error": str(exc), "code": "POLICY_REFUSAL"}, args.json, code=4)
+        return _emit({"status": "FAIL", "error": cli_error_text(exc), "code": "POLICY_REFUSAL"}, args.json, code=4)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, json.JSONDecodeError) as exc:
-        return _emit({"status": "FAIL", "error": str(exc)}, args.json, code=1)
+        return _emit({"status": "FAIL", "error": cli_error_text(exc)}, args.json, code=1)
 
 
 if __name__ == "__main__":

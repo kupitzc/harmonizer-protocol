@@ -421,11 +421,15 @@ def _restricted_project_paths(
     visibility: str | None,
     policy: privacy_policy.PrivacyPolicy,
 ) -> list[Path]:
-    """Paths to hide, from the pass-1 restriction table (every registry row with a path, whatever its ID)."""
+    """Paths to hide, from the pass-1 restriction table (every registry row with a path, whatever its ID).
+
+    For a public target every registered path that is not itself a public checkout is hidden; a path
+    where a public row and a restricted alias meet is the public checkout itself and stays visible."""
     public_target = str(visibility or "").lower() == "public"
+    public_paths = index.public_paths if index is not None else set()
     out: list[Path] = []
     for path, vis in (index.path_visibility.items() if index is not None else ()):
-        if vis == "local_only" or (public_target and vis != "public"):
+        if vis == "local_only" or (public_target and path not in public_paths):
             out.append(path)  # hard-banned paths are blocked separately; hiding them too is harmless
     return out
 
@@ -687,6 +691,11 @@ def build_cold_boot_packet(
         eff_repo = inferred or hzm_paths.GLOBAL_REPO_ID
 
     proj_rec = idx.get(eff_repo)
+    # Disclosure keys on the public-checkout fact, never on the merged visibility: a public checkout
+    # stays public for what may be shown, whatever restricted alias shares its path.
+    disclosure_vis = str((proj_rec or {}).get("visibility") or "")
+    if proj_rec is not None and registry is not None and registry.is_public_checkout(Path(str(proj_rec["path"]))):
+        disclosure_vis = "public"
     target_dir: Path | None = None
     if explicit_global:
         target_dir = root_res
@@ -721,7 +730,7 @@ def build_cold_boot_packet(
         target_dir,
         policy=policy,
         projects=projects,
-        visibility=str((proj_rec or {}).get("visibility") or ""),
+        visibility=disclosure_vis,
         registry_ok=registry is not None,
         index=registry,
     )

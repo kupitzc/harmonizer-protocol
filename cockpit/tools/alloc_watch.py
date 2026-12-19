@@ -627,6 +627,7 @@ def reserve_run(
                 "platform": plat,
                 "run_id": run_id,
                 "decision": "BLOCK",
+                "status": info["status"],
                 "reserved": False,
                 "reason": (
                     f"Platform {plat!r} allocation is {info['status']}"

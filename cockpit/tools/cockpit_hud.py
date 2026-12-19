@@ -331,8 +331,8 @@ def _gate_rows(rows: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return out
 
 
-def _scan_seat_flags(root: Path) -> list[dict[str, Any]]:
-    projects = hzm_paths.load_projects_index(root)
+def _scan_seat_flags(root: Path, projects: dict | None = None) -> list[dict[str, Any]]:
+    projects = projects if projects is not None else hzm_paths.load_projects_index(root)
     flags: list[dict[str, Any]] = []
     seen_files: set[Path] = set()
 
@@ -451,8 +451,8 @@ def _scan_active_freezes(root: Path) -> list[dict[str, Any]]:
     return leases
 
 
-def _scan_campaigns(root: Path) -> dict[str, Any]:
-    projects = hzm_paths.load_projects_index(root)
+def _scan_campaigns(root: Path, projects: dict | None = None) -> dict[str, Any]:
+    projects = projects if projects is not None else hzm_paths.load_projects_index(root)
     board_items: list[dict[str, Any]] = []
     for pid, row in projects.items():
         if row.get("visibility") == "local_only":
@@ -659,7 +659,7 @@ def _infer_incursion_depth(mode: str, role: str, phase: str, task: str) -> str:
     return "D0"
 
 
-def _scan_bus_interchange(root: Path, now: datetime) -> dict[str, Any]:
+def _scan_bus_interchange(root: Path, now: datetime, projects: dict | None = None) -> dict[str, Any]:
     """Count recent seat-to-seat bus messages via fast filename/mtime scan (zero body reads)."""
     cutoff_1h = now - timedelta(hours=1)
     cutoff_24h = now - timedelta(hours=24)
@@ -681,23 +681,22 @@ def _scan_bus_interchange(root: Path, now: datetime) -> dict[str, Any]:
                 channel_dirs.append(p)
 
     _add_channel_root(root / "audit_lane" / "global_channels")
-    flags_root = root / "audit_lane" / "seat_flags"
-    if flags_root.is_dir() and not flags_root.is_symlink():
-        for repo_dir in flags_root.iterdir():
-            if repo_dir.is_dir() and not repo_dir.is_symlink():
-                _add_channel_root(repo_dir / "channels")
+    # Channel stores come only from registered projects whose effective visibility is not local-only;
+    # directories are never discovered by name.
     try:
-        projects = hzm_paths.load_projects_index(root)
+        projects = projects if projects is not None else hzm_paths.load_projects_index(root)
     except (OSError, ValueError):
         projects = {}
-    for row in projects.values():
-        vis = str(row.get("visibility") or "").lower()
-        if vis not in ("private", "commercial"):
+    for pid, row in projects.items():
+        vis = str(row.get("visibility") or "zone_only")
+        if vis == "local_only":
             continue
         rpath = Path(str(row["path"]))
-        hzm_dir = rpath / ".hzm"
-        if rpath.is_dir() and not rpath.is_symlink() and hzm_dir.is_dir() and not hzm_dir.is_symlink():
-            _add_channel_root(hzm_dir / "channels")
+        try:
+            ch_root, _ = hzm_paths.channels_root(root, pid, rpath, vis)
+        except (OSError, ValueError):
+            continue
+        _add_channel_root(ch_root)
     recent_files: list[tuple[float, str, Path]] = []
     for cdir in channel_dirs:
         cname = cdir.name
@@ -1219,6 +1218,22 @@ def _read_alloc_status_readonly(root: Path) -> dict[str, Any]:
         return alloc_watch.get_status(root, refresh=False)
 
 
+class _OnceSnapshot:
+    """Reads projects.json at most once, on first use (cached scans never trigger a read)."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._snap: Any = None
+
+    def get(self) -> Any:
+        if self._snap is None:
+            try:
+                self._snap = hzm_paths.load_projects_index(self._root)
+            except (OSError, ValueError):
+                self._snap = {}  # unreadable registry: nothing project-scoped is shown
+        return self._snap
+
+
 def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, Any]:
     """Assemble full real-time cockpit state (zero secrets, zero fabricated metrics)."""
     c = cache or _CacheBox()
@@ -1241,9 +1256,10 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
     )
 
     # 3. Seat flags, freezes & campaigns (cached 5s to keep 3s HUD polls low-mass)
-    seats = c.get_or_compute("seat_flags", 5.0, lambda: _scan_seat_flags(root))
+    registry = _OnceSnapshot(root)  # one registry read per telemetry collection, shared by every scan
+    seats = c.get_or_compute("seat_flags", 5.0, lambda: _scan_seat_flags(root, registry.get()))
     freezes = c.get_or_compute("active_freezes", 5.0, lambda: _scan_active_freezes(root))
-    campaigns = c.get_or_compute("campaigns", 5.0, lambda: _scan_campaigns(root))
+    campaigns = c.get_or_compute("campaigns", 5.0, lambda: _scan_campaigns(root, registry.get()))
     live_calls = c.get_or_compute("live_calls", 3.0, lambda: _scan_live_calls(root))
 
     active_by_family: dict[str, int] = {}
@@ -1403,7 +1419,7 @@ def collect_telemetry(root: Path, cache: _CacheBox | None = None) -> dict[str, A
         or total_free_calls_24h > 0
     )
 
-    bus_stats = c.get_or_compute("bus_interchange", 5.0, lambda: _scan_bus_interchange(root, datetime.now(UTC)))
+    bus_stats = c.get_or_compute("bus_interchange", 5.0, lambda: _scan_bus_interchange(root, datetime.now(UTC), registry.get()))
     seat_health = c.get_or_compute(
         "seat_health",
         60.0,

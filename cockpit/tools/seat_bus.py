@@ -36,6 +36,7 @@ from typing import Any
 
 from hzm_paths import (
     GLOBAL_REPO_ID,
+    InputRefusedError,
     _reject_symlink_chain,
     atomic_write_json,
     channels_root,
@@ -271,7 +272,7 @@ def _is_unread(msg: dict[str, Any], ack: dict[str, Any] | None) -> bool:
 
 def _find_message(ch_root: Path, msg_id: str, channel: str | None = None) -> tuple[Path, dict[str, Any]]:
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", msg_id):
-        raise ValueError("Invalid message ID")
+        raise InputRefusedError("Invalid message ID")
     search_dirs = [ch_root / clean_channel(channel)] if channel else sorted(
         p for p in ch_root.iterdir() if p.is_dir() and not p.name.startswith("_")
     ) if ch_root.is_dir() else []
@@ -328,11 +329,11 @@ def send_message(
                              "channel": channel, "reply_to": reply_to, "swarm_id": swarm_id,
                              "parent_run_id": parent_run_id})
     if parent_run_id is not None and not PARENT_RUN_RE.fullmatch(parent_run_id):
-        raise ValueError("Invalid parent_run_id (pattern).")
+        raise InputRefusedError("Invalid parent_run_id (pattern).")
     sender = clean_seat(from_seat)
     recipients = [clean_seat(s) for s in to_seats]
     if not recipients:
-        raise ValueError("At least one recipient (--to) is required")
+        raise InputRefusedError("At least one recipient (--to) is required")
     if kind not in VALID_KINDS:
         raise ValueError(f"Invalid kind {kind!r}; expected one of {', '.join(VALID_KINDS)}")
     if priority not in VALID_PRIORITIES:
@@ -340,7 +341,7 @@ def send_message(
             f"Invalid priority {priority!r}; expected one of {', '.join(VALID_PRIORITIES)}"
         )
     if not subject.strip():
-        raise ValueError("Message subject must be non-empty")
+        raise InputRefusedError("Message subject must be non-empty")
 
     anchors: dict[str, str] = {}
     if pin_head is not None:
@@ -823,13 +824,13 @@ def ack_channel(
     all_channels: bool = False,
 ) -> dict[str, Any]:
     if all_channels and channel:
-        raise ValueError("Specify either --channel or --all, not both")
+        raise InputRefusedError("Specify either --channel or --all, not both")
     if not all_channels and not channel:
-        raise ValueError("Specify --channel or --all")
+        raise InputRefusedError("Specify --channel or --all")
     if all_channels and up_to_id:
-        raise ValueError("Cannot combine --up-to with --all")
+        raise InputRefusedError("Cannot combine --up-to with --all")
     if up_to_id and before_utc is not None:
-        raise ValueError("Cannot combine --up-to with --before")
+        raise InputRefusedError("Cannot combine --up-to with --before")
     if all_channels:
         return ack_all_channels(root, repo_arg=repo_arg, seat=seat, before_utc=before_utc)
 
@@ -1000,7 +1001,7 @@ def import_packet(root: Path, *, repo_arg: str | None, raw_text: str) -> dict[st
         if candidate is None and matches:
             candidate = matches[-1]
     if not candidate:
-        raise ValueError("No valid JSON reply packet found in input")
+        raise InputRefusedError("No valid JSON reply packet found in input")
     data = json.loads(candidate)
     if not isinstance(data, dict) or data.get("schema_version") != REPLY_PACKET_SCHEMA:
         raise ValueError(f"Expected schema_version {REPLY_PACKET_SCHEMA!r}")

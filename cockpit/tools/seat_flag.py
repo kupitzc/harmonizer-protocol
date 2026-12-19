@@ -21,6 +21,8 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from hzm_paths import InputRefusedError
+
 FLAG_SCHEMA = "harmonizer.seat_flag.v1"
 DELTA_SCHEMA = "harmonizer.project_delta.v1"
 PACKET_SCHEMA = "harmonizer.boot_packet.v1"
@@ -28,9 +30,8 @@ PACKET_VOLATILE_KEYS = frozenset({"generated_utc", "packet_sha256"})
 
 COMMIT_RE = re.compile(r"[a-fA-F0-9]{4,64}")
 # Identifier patterns and forbidden-content patterns come from hzm_paths only (one source of truth).
-from hzm_paths import SEAT_RE, SafeArgumentParser, safe_cli_error
-
-_CLI_ARGV: list[str] = []
+import hzm_paths
+from hzm_paths import SEAT_RE, SafeArgumentParser
 
 # Operating modes and roles use the protocol's names (SPEC.md three modes,
 # zone-mission-lock owner_role, cross_invoke roles). Aliases accept the team's words.
@@ -62,7 +63,7 @@ def _mode(value: str | None) -> str | None:
     key = value.strip().lower().replace(" ", "-")
     key = MODE_ALIASES.get(key, key.replace("-", "_"))
     if key not in MODES:
-        raise ValueError(f"Unknown mode {value!r}. Use gsd, do-it-right or beast ({', '.join(MODES)}).")
+        raise InputRefusedError("Unknown mode. Use gsd, do-it-right or beast.")
     return key
 
 
@@ -72,7 +73,7 @@ def _role(value: str | None) -> str | None:
     key = value.strip().lower().replace(" ", "-")
     key = ROLE_ALIASES.get(key, key.replace("-", "_"))
     if key not in ROLES:
-        raise ValueError(f"Unknown role {value!r}. Use one of: {', '.join(ROLES)}.")
+        raise InputRefusedError("Unknown role (see --help for the allowed roles).")
     return key
 
 
@@ -82,7 +83,7 @@ def _depth(value: int | str | None) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         if 0 <= value <= 4:
             return value
-        raise ValueError(f"Invalid depth {value!r}. Expected integer 0..4 (or D0..D4).")
+        raise InputRefusedError("Invalid depth. Expected integer 0..4 (or D0..D4).")
     if isinstance(value, str):
         stripped = value.strip()
         if not stripped:
@@ -90,7 +91,7 @@ def _depth(value: int | str | None) -> int | None:
         text = stripped.upper().removeprefix("D")
         if text.isdigit() and 0 <= int(text) <= 4:
             return int(text)
-    raise ValueError(f"Invalid depth {value!r}. Expected integer 0..4 (or D0..D4).")
+    raise InputRefusedError("Invalid depth. Expected integer 0..4 (or D0..D4).")
 
 
 def base_seat(seat: str) -> str:
@@ -197,7 +198,7 @@ def load_projects_index(root: Path) -> dict[str, dict]:
     projects = hzm_paths.parse_projects_index(json.loads(registry.read_text(encoding="utf-8-sig")), root)
     for row in projects.values():
         if ".human-ai-cockpit" in Path(row["path"]).as_posix().lower().split("/"):
-            raise ValueError("Personal notebooks cannot be projects")
+            raise InputRefusedError("Personal notebooks cannot be projects")
     # A private child inside a public or unclassified checkout cannot safely commit its own flags.
     public = [Path(r["path"]) for r in projects.values() if r["visibility"] not in ("private", "commercial")]
     for key, row in projects.items():
@@ -214,7 +215,7 @@ def resolve_repo(root: Path, repo_arg: str) -> tuple[str, Path, str]:
 
     candidate = (root / repo_arg).resolve()
     if ".human-ai-cockpit" in candidate.as_posix().lower().split("/"):
-        raise ValueError("Personal notebooks cannot be projects")
+        raise InputRefusedError("Personal notebooks cannot be projects")
     return hzm_paths.resolve_repo_in(root, repo_arg, load_projects_index(root))
 
 
@@ -225,7 +226,7 @@ def hzm_state_dir(root: Path, repo_id: str, repo_path: Path, visibility: str) ->
     path, placement = hzm_paths.hzm_state_dir(root, repo_id, repo_path, visibility)
     seats = path / "seats"
     if seats.resolve() != seats:
-        raise ValueError("Refusing a redirected seat directory")
+        raise InputRefusedError("Refusing a redirected seat directory")
     return path, placement
 
 
@@ -234,7 +235,7 @@ def _utc(text: str) -> datetime:
         raise TypeError("Expected a UTC timestamp")
     when = datetime.fromisoformat(text)
     if when.tzinfo is None or when.utcoffset() != UTC.utcoffset(None):
-        raise ValueError("A UTC timestamp is required")
+        raise InputRefusedError("A UTC timestamp is required")
     return when
 
 
@@ -340,7 +341,7 @@ def history(
 
 def _read_flag(path: Path, repo_id: str) -> dict:
     if path.is_symlink():
-        raise ValueError(f"Redirected flag {path.name}")
+        raise InputRefusedError("Refusing a redirected seat flag file.")
     data = json.loads(path.read_text(encoding="utf-8"))
     if (
         not isinstance(data, dict)
@@ -349,7 +350,7 @@ def _read_flag(path: Path, repo_id: str) -> dict:
         or data.get("seat") != path.stem
         or not SEAT_RE.fullmatch(path.stem)
     ):
-        raise ValueError(f"Wrong schema or identity in {path.name}")
+        raise InputRefusedError("Wrong schema or identity in a seat flag file.")
     if any(
         data.get(k) is not None and not isinstance(data[k], str)
         for k in (
@@ -365,11 +366,11 @@ def _read_flag(path: Path, repo_id: str) -> dict:
             "parent_run",
         )
     ):
-        raise ValueError(f"Invalid field in {path.name}")
+        raise InputRefusedError("Invalid field in a seat flag file.")
     for key in ("open_threads", "left_untouched", "verified_checks", "touched_coords"):
         items = data.get(key, [])
         if not isinstance(items, list) or any(not isinstance(i, str) for i in items):
-            raise ValueError(f"Invalid {key} in {path.name}")
+            raise InputRefusedError("Invalid field in a seat flag file.")
     nxt = data.get("next")
     if nxt is not None and (
         not isinstance(nxt, dict)
@@ -381,15 +382,15 @@ def _read_flag(path: Path, repo_id: str) -> dict:
             for k in ("depth", "breadth")
         )
     ):
-        raise ValueError(f"Invalid next in {path.name}")
+        raise InputRefusedError("Invalid next in a seat flag file.")
     if data.get("depth") is not None:
         dval = data["depth"]
         if not isinstance(dval, int) or isinstance(dval, bool) or not (0 <= dval <= 4):
-            raise ValueError(f"Invalid depth in {path.name}")
+            raise InputRefusedError("Invalid depth in a seat flag file.")
     if data.get("phase") == "active" and not (data.get("run_id") and data.get("started_utc")):
-        raise ValueError(f"Incomplete active run in {path.name}")
+        raise InputRefusedError("Incomplete active run in a seat flag file.")
     if data.get("phase") not in (None, "active", "stopped", "blocked"):
-        raise ValueError(f"Unknown phase in {path.name}")
+        raise InputRefusedError("Unknown phase in a seat flag file.")
     return data
 
 
@@ -409,7 +410,7 @@ def _store(flag_path: Path, record: dict, previous: dict) -> None:
     try:
         current = _read_flag(flag_path, record["repo_id"]) if flag_path.exists() else {}
         if current != previous or flag_path.is_symlink():
-            raise ValueError("Seat changed during update. Run pickup again.")
+            raise InputRefusedError("Seat changed during update. Run pickup again.")
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=flag_path.parent, prefix=".seat-", delete=False
         ) as f:
@@ -448,22 +449,22 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
             active = True
     elif active:
         if getattr(args, "exclusive", False):
-            raise ValueError("Seat already active. Resume that run or use a distinct seat ID.")
+            raise InputRefusedError("Seat already active. Resume that run or use a distinct seat ID.")
         seat, target, previous = _free_version(state_dir, repo_id, seat)
         active = previous.get("phase") == "active"
     head, branch = git_head_info(repo_path)
     head = args.head or head
     branch = args.branch or branch
     if head and not COMMIT_RE.fullmatch(head):
-        raise ValueError("Expected a hexadecimal Git commit ID")
+        raise InputRefusedError("Expected a hexadecimal Git commit ID")
     stamp = args.as_of or utc_now_str()
     now = _utc(stamp)
     if previous.get("updated_utc") and _utc(previous["updated_utc"]) > now:
-        raise ValueError("Checkpoint time precedes the previous flag")
+        raise InputRefusedError("Checkpoint time precedes the previous flag")
     if args.cmd == "stop" and args.blocked and not args.open:
-        raise ValueError("Record a blocker and next step with --open")
+        raise InputRefusedError("Record a blocker and next step with --open")
     if not args.knows.strip():
-        raise ValueError("Supply a task or checkpoint summary")
+        raise InputRefusedError("Supply a task or checkpoint summary")
     delta_file = state_dir / "PROJECT_DELTA.md"
     delta_sha = _delta_sha256(delta_file) if delta_file.is_file() and not delta_file.is_symlink() else None
     record = {
@@ -525,7 +526,7 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
         if value is not None and norm is not None:
             value = norm(value)
         if field == "parent_run" and value is not None and not RUN_REF_RE.fullmatch(value):
-            raise ValueError("Invalid parent run reference (pattern).")
+            raise InputRefusedError("Invalid parent run reference (pattern).")
         if value is not None:
             record[field] = value
     nxt = _next_node(args, previous)
@@ -587,7 +588,7 @@ def _find_run(state_dir: Path, repo_id: str, seat: str, run_id: str) -> tuple[st
         flag = _read_flag(path, repo_id)
         if flag.get("phase") == "active" and flag.get("run_id") == run_id:
             return name, path, flag
-    raise ValueError("No matching active run. Check pickup before closing a seat.")
+    raise InputRefusedError("No matching active run. Check pickup before closing a seat.")
 
 
 def _next_node(args: argparse.Namespace, previous: dict) -> dict | None:
@@ -604,12 +605,12 @@ def _next_node(args: argparse.Namespace, previous: dict) -> dict | None:
         return dict(old) if isinstance(old, dict) else None
     if step is not None and not step.strip():
         if depth or breadth:
-            raise ValueError("Give --next a step before adding depth or breadth")
+            raise InputRefusedError("Give --next a step before adding depth or breadth")
         return None
     old = previous.get("next") if isinstance(previous.get("next"), dict) else {}
     step = (step or old.get("step") or "").strip()
     if not step:
-        raise ValueError("Give --next a step before adding depth or breadth")
+        raise InputRefusedError("Give --next a step before adding depth or breadth")
     node = {"step": step}
     depth = [d.strip() for d in (depth if depth is not None else old.get("depth", [])) if d.strip()]
     breadth = [b.strip() for b in (breadth if breadth is not None else old.get("breadth", [])) if b.strip()]
@@ -1499,7 +1500,7 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
     state, placement = hzm_state_dir(root, repo_id, repo, vis)
     delta = state / "PROJECT_DELTA.md"
     if delta.is_symlink():
-        raise ValueError("Redirected project delta")
+        raise InputRefusedError("Redirected project delta")
     flags = load_seat_flags(state, repo_id)
     live, branch = git_head_info(repo)
     mine = flags.pop(seat, None)
@@ -1507,7 +1508,7 @@ def cmd_pickup(args: argparse.Namespace, root: Path) -> int:
     packet_mode = bool(getattr(args, "packet", False))
     prior = getattr(args, "if_changed", None)
     if prior is not None and (not packet_mode or not re.fullmatch(r"[0-9a-f]{64}", prior)):
-        raise ValueError("--if-changed needs --packet and its previous lowercase SHA-256")
+        raise InputRefusedError("--if-changed needs --packet and its previous lowercase SHA-256")
     commit_limit = getattr(args, "commit_limit", None)
     if commit_limit is None:
         commit_limit = 5 if (args.brief or packet_mode) else 20
@@ -1734,7 +1735,7 @@ def _inspect_repo_status(
 def cmd_status(args: argparse.Namespace, root: Path) -> int:
     projects = load_projects_index(root)
     if not (root / "projects.json").is_file():
-        raise ValueError("Missing workspace projects.json. Set --root to the workspace directory.")
+        raise InputRefusedError("Missing workspace projects.json. Set --root to the workspace directory.")
     repo_filter = getattr(args, "repo", None)
     active_only = bool(getattr(args, "active_only", False))
     no_git = bool(getattr(args, "no_git", False))
@@ -1820,9 +1821,6 @@ def _print_next(nxt: dict | None, label: str, matches: list[str] | None = None) 
 
 
 def _emit(payload: dict, as_json: bool, code: int) -> int:
-    if payload.get("error") is not None:
-        # The one CLI error choke point: argument values are never echoed, the rest is redacted.
-        payload = {**payload, "error": safe_cli_error(payload["error"], _CLI_ARGV)}
     if as_json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return code
@@ -2308,14 +2306,17 @@ def _use_utf8_output() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _use_utf8_output()
-    global _CLI_ARGV
-    _CLI_ARGV = list(argv if argv is not None else sys.argv[1:])
+    with hzm_paths.redacting_output():  # every stdout/stderr write of the CLI is redacted (one choke point)
+        return _main(argv)
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     handlers = {"pickup": cmd_pickup, "status": cmd_status}
     try:
         return handlers.get(args.cmd, cmd_plant)(args, discover_root(args.root))
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        return _emit({"status": "FAIL", "error": str(exc)}, args.json, 1)
+        return _emit({"status": "FAIL", "error": hzm_paths.cli_error_text(exc)}, args.json, 1)
 
 
 if __name__ == "__main__":
