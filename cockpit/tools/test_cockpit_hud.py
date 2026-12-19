@@ -1086,3 +1086,24 @@ def test_scan_live_calls_shows_active_and_recent_runs_only(tmp_path: Path) -> No
     calls = cockpit_hud._scan_live_calls(tmp_path)
     assert [c["run_id"] for c in calls] == [active.name]
     assert calls[0]["active"] and calls[0]["last_output_line"] == "reading section 3"
+
+
+def test_scan_live_calls_keeps_active_row_and_redacts(tmp_path: Path) -> None:
+    runs = tmp_path / ".hzm" / "runs"
+    now = hzm_paths.utc_now_str()
+    token = "gh" + "p_" + "Q" * 30
+    active = runs / "run_20261101T000000_000000Z_claude_to_mira_activeee"
+    active.mkdir(parents=True)
+    (active / "status.json").write_text(json.dumps({
+        "state": "working", "from_seat": "claude", "to_seat": "mira", "timeout_sec": 900,
+        "started_utc": now, "heartbeat_utc": now, "heartbeat_sec": 30,
+        "last_output_line": f"reading {token}",
+    }), encoding="utf-8")
+    for i in range(8):
+        d = runs / f"run_20261218T00000{i}_000000Z_neon_to_mira_done000{i}"
+        d.mkdir()
+        (d / "receipt.json").write_text(json.dumps({"status": "COMPLETED", "finished_utc": now,
+                                                    "elapsed_ms": 1}), encoding="utf-8")
+    calls = cockpit_hud._scan_live_calls(tmp_path)
+    assert calls[0]["run_id"] == active.name and calls[0]["active"]
+    assert token not in json.dumps(calls) and "<REDACTED:secret_token>" in calls[0]["last_output_line"]

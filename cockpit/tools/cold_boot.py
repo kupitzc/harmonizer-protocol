@@ -34,8 +34,8 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import hzm_paths  # noqa: E402
-import privacy_policy  # noqa: E402
+import hzm_paths
+import privacy_policy
 
 SCHEMA_VERSION = "harmonizer.cold_boot.v1"
 
@@ -89,6 +89,10 @@ _KEY_ENTRY_FILES = (
 _SIBLING_AGENT_FILES = ("START_HERE.md", "CLAUDE.md", "GEMINI.md", "COLD_START.md")
 
 
+def _note_skip(section: str, exc: BaseException) -> None:
+    print(f"cold_boot: {section} skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
+
+
 def _safe_rel(path: Path, root: Path) -> str | None:
     try:
         return path.resolve().relative_to(root.resolve()).as_posix()
@@ -100,10 +104,7 @@ def _is_blocked(path: Path, root: Path, policy: privacy_policy.PrivacyPolicy) ->
     if policy.is_hard_banned_any_path(path):
         return True
     rel = _safe_rel(path, root)
-    if rel is not None and rel not in ("", "."):
-        if policy.is_forbidden_path(rel):
-            return True
-    return False
+    return bool(rel is not None and rel not in ("", ".") and policy.is_forbidden_path(rel))
 
 
 def _load_projects(root: Path) -> list[dict[str, Any]]:
@@ -214,24 +215,23 @@ def discover_agents_hierarchy(
         return []
 
     dirs_to_walk: list[Path] = [root_res]
-    if target_dir is not None:
-        if not pol.is_hard_banned_any_path(target_dir):
+    if target_dir is not None and not pol.is_hard_banned_any_path(target_dir):
+        try:
+            tgt_res = target_dir.resolve()
+        except OSError:
+            tgt_res = root_res
+        if tgt_res != root_res and not pol.is_hard_banned_any_path(tgt_res):
             try:
-                tgt_res = target_dir.resolve()
-            except OSError:
-                tgt_res = root_res
-            if tgt_res != root_res and not pol.is_hard_banned_any_path(tgt_res):
-                try:
-                    rel_parts = tgt_res.relative_to(root_res).parts
-                except ValueError:
-                    rel_parts = ()
-                cur = root_res
-                for part in rel_parts:
-                    nxt = cur / part
-                    if nxt.is_symlink() or _is_blocked(nxt, root_res, pol):
-                        break
-                    cur = nxt
-                    dirs_to_walk.append(cur)
+                rel_parts = tgt_res.relative_to(root_res).parts
+            except ValueError:
+                rel_parts = ()
+            cur = root_res
+            for part in rel_parts:
+                nxt = cur / part
+                if nxt.is_symlink() or _is_blocked(nxt, root_res, pol):
+                    break
+                cur = nxt
+                dirs_to_walk.append(cur)
 
     chain: list[dict[str, Any]] = []
     last_idx = len(dirs_to_walk) - 1
@@ -273,16 +273,47 @@ def discover_agents_hierarchy(
     return chain
 
 
+def _restricted_project_paths(
+    root: Path,
+    projects: list[dict[str, Any]],
+    visibility: str | None,
+    policy: privacy_policy.PrivacyPolicy,
+) -> list[Path]:
+    public_target = str(visibility or "").lower() == "public"
+    out: list[Path] = []
+    for p in projects:
+        vis = str(p.get("visibility") or "zone_only").lower().replace("-", "_")
+        if vis == "local_only" or (public_target and vis != "public"):
+            path = _resolve_project_dir(root, p, policy)
+            if path is not None:
+                out.append(path)
+    return out
+
+
 def discover_core_dirs(
     root: Path,
     target_dir: Path | None = None,
     *,
     policy: privacy_policy.PrivacyPolicy | None = None,
     max_entries: int = 14,
+    projects: list[dict[str, Any]] | None = None,
+    visibility: str | None = None,
 ) -> dict[str, Any]:
-    """Return compact workspace core directories and target project's top-level layout."""
+    """Return compact workspace core directories and target project's top-level layout.
+
+    Registered visibility is enforced while enumerating: a directory at or inside a local-only
+    project is never listed, and for a public target nothing at or inside a non-public project is.
+    """
     pol = policy or privacy_policy.load_policy(root)
     root_res = root.resolve()
+    hidden = _restricted_project_paths(root_res, projects or [], visibility, pol)
+
+    def _hidden(path: Path) -> bool:
+        try:
+            res = path.resolve()
+        except OSError:
+            return True
+        return any(res == h or res.is_relative_to(h) for h in hidden)
 
     ws_dirs: list[str] = []
     if root_res.is_dir():
@@ -298,6 +329,8 @@ def discover_core_dirs(
                 continue
             if name != "audit_lane" and _is_blocked(child, root_res, pol):
                 continue
+            if _hidden(child):
+                continue
             if name == "projects":
                 sub_cats: list[str] = []
                 try:
@@ -308,6 +341,7 @@ def discover_core_dirs(
                             and not sub.name.startswith(".")
                             and sub.name.lower() != "personal"
                             and not _is_blocked(sub, root_res, pol)
+                            and not _hidden(sub)
                         ):
                             sub_cats.append(sub.name)
                 except OSError:
@@ -332,7 +366,7 @@ def discover_core_dirs(
             except OSError:
                 p_children = []
             for ch in p_children:
-                if ch.is_symlink() or _is_blocked(ch, root_res, pol):
+                if ch.is_symlink() or _is_blocked(ch, root_res, pol) or _hidden(ch):
                     continue
                 if ch.is_dir():
                     if ch.name.startswith(".") or ch.name in _NOISE_DIRS:
@@ -427,14 +461,14 @@ def collect_live_delta(
                     delta["blocked_seats"].append(label)
             dd = state_dir / "PROJECT_DELTA.md"
             if dd.is_file():
-                delta["delta_doc"] = (_safe_rel(dd, root) or str(dd)) if rel_paths else str(dd)
-        except Exception:
-            pass
+                delta["delta_doc"] = (_safe_rel(dd, root) or "<external>") if rel_paths else str(dd)
+        except Exception as exc:  # noqa: BLE001 - live delta is best-effort; say what was skipped.
+            _note_skip("seat flags", exc)
 
         if target_dir is not None and not delta["delta_doc"]:
             cand = target_dir / ".hzm" / "PROJECT_DELTA.md"
             if cand.is_file():
-                delta["delta_doc"] = (_safe_rel(cand, root) or str(cand)) if rel_paths else str(cand)
+                delta["delta_doc"] = (_safe_rel(cand, root) or "<external>") if rel_paths else str(cand)
 
     try:
         import matrix_freeze  # type: ignore[import-not-found]
@@ -445,8 +479,8 @@ def collect_live_delta(
             if isinstance(ls, dict):
                 scopes = ",".join(str(s) for s in (ls.get("scopes") or [])[:3])
                 delta["freezes"].append(f"{ls.get('seat')}:{scopes or ls.get('scope', '')}")
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - live delta is best-effort; say what was skipped.
+        _note_skip("freezes", exc)
 
     if seat:
         try:
@@ -462,8 +496,8 @@ def collect_live_delta(
             )
             msgs = inbox.get("messages") if isinstance(inbox, dict) else []
             delta["unread_bus"] = len(msgs or [])
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - live delta is best-effort; say what was skipped.
+            _note_skip("bus inbox", exc)
 
     return delta
 
@@ -521,7 +555,13 @@ def build_cold_boot_packet(
             pass
 
     agents_chain = discover_agents_hierarchy(root_res, walk_target, policy=policy, rel_paths=rel_paths)
-    core_dirs = discover_core_dirs(root_res, target_dir, policy=policy)
+    core_dirs = discover_core_dirs(
+        root_res,
+        target_dir,
+        policy=policy,
+        projects=projects,
+        visibility=str((proj_rec or {}).get("visibility") or ""),
+    )
     live_delta = (
         collect_live_delta(root_res, eff_repo, target_dir, seat=seat, rel_paths=rel_paths)
         if include_pickup
@@ -539,7 +579,8 @@ def build_cold_boot_packet(
     if target_dir is None:
         display_proj_path = display_root
     elif rel_paths:
-        display_proj_path = proj_rel or ("<local-only>" if is_local_only else str(proj_rec.get("path") if proj_rec else "."))
+        # Never emit an absolute path under --rel-paths: an external project gets a placeholder.
+        display_proj_path = proj_rel or ("<local-only>" if is_local_only else "<external>")
     else:
         display_proj_path = str(target_dir)
 
@@ -560,10 +601,15 @@ def build_cold_boot_packet(
             vis = str(p.get("visibility") or "").lower()
             if vis in ("local-only", "local_only") or str(p.get("status") or "").lower() != "active":
                 continue
+            raw_path = str(p.get("path") or "")
+            if rel_paths and raw_path:
+                rp = Path(raw_path)
+                if rp.is_absolute():
+                    raw_path = _safe_rel(rp, root_res) or "<external>"
             active_projects.append(
                 {
                     "id": str(p["id"]),
-                    "path": str(p.get("path") or ""),
+                    "path": raw_path,
                     "visibility": vis,
                     "category": str(p.get("category") or ""),
                 }

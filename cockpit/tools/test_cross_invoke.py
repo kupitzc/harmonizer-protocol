@@ -1362,3 +1362,242 @@ def test_cold_invoke_includes_hierarchical_agents_and_skips_warm_or_local_only(t
     assert "agents_hierarchy=" not in loc["envelope_preview"]
 
 
+
+
+# --- Regression tests for the Mira HOLD on live call status (2173d0b) ---
+
+_FAKE_TOKEN = "gh" + "p_" + "Z" * 30  # Built at runtime so no scanner sees a literal token.
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        try:
+            k32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(handle))
+        return code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # A reaped-later zombie counts as dead.
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            return fh.read().split()[2] != "Z"
+    except OSError:
+        return True
+
+
+def _register(root: Path, seat: str, script: Path) -> None:
+    cross_invoke.register_adapter(
+        root,
+        cross_invoke.AdapterSpec(seat=seat, driver="command", cmd_template=["{python}", str(script)],
+                                 model_family="openai", hosting="cloud", enforceable_read_only=True),
+    )
+
+
+def test_driver_output_is_redacted_in_status_and_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _make_workspace(tmp_path)
+    leak = _write_mock_cli(tmp_path, "leak", (
+        "import sys, time\n"
+        "sys.stdin.read()\n"
+        f"print('token {_FAKE_TOKEN} at C:/Users/someone/x', flush=True)\n"
+        "time.sleep(1.0)\n"
+        "print('OK', flush=True)\n"
+    ))
+    _register(root, "leaky", leak)
+    monkeypatch.setenv("HZM_CALL_HEARTBEAT_SEC", "0.2")
+    res = cross_invoke.invoke_seat(root, from_seat="neon", to_seat="leaky", repo_arg="priv-proj",
+                                   prompt="go", authorized_by="colin", timeout_sec=30, ignore_alloc=True)
+    run_dir = Path(res["receipt_path"]).parent
+    raw = (run_dir / "status.json").read_text(encoding="utf-8")
+    assert _FAKE_TOKEN not in raw and "C:/Users/someone" not in raw
+    assert json.loads(raw)["heartbeats"] >= 1
+    log_line = run_status.tail_last_line([run_dir / "missing.log", tmp_path / "mock_leak.py"])
+    assert _FAKE_TOKEN not in log_line
+    probe = tmp_path / "probe.log"
+    probe.write_text(f"x\ntoken {_FAKE_TOKEN} at C:/Users/someone/x\n", encoding="utf-8")
+    masked = run_status.tail_last_line([probe])
+    assert "<REDACTED:secret_token>" in masked and "<REDACTED:hardcoded_personal_user_path>" in masked
+    # An older status.json written before redaction is still masked on display.
+    status = json.loads(raw)
+    status["state"] = "working"
+    status["last_output_line"] = f"leak {_FAKE_TOKEN}"
+    (run_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+    (run_dir / "receipt.json").unlink()
+    row = run_status.summarize_run(run_dir)
+    assert _FAKE_TOKEN not in row["last_output_line"] and "<REDACTED:secret_token>" in row["last_output_line"]
+
+
+def _grandchild_script(tmp_path: Path, pid_file: Path) -> Path:
+    return _write_mock_cli(tmp_path, "tree", (
+        "import subprocess, sys, time\n"
+        "sys.stdin.read()\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "print('spawned', flush=True)\n"
+        "time.sleep(120)\n"
+    ))
+
+
+def test_timeout_kills_and_verifies_whole_process_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _make_workspace(tmp_path)
+    pid_file = tmp_path / "grandchild.pid"
+    _register(root, "tree-peer", _grandchild_script(tmp_path, pid_file))
+    monkeypatch.setenv("HZM_CALL_HEARTBEAT_SEC", "0.5")
+    res = cross_invoke.invoke_seat(root, from_seat="neon", to_seat="tree-peer", repo_arg="priv-proj",
+                                   prompt="go", authorized_by="colin", timeout_sec=4, ignore_alloc=True)
+    assert res["status"] == "TIMEOUT"
+    assert res["cleanup"]["ok"] is True and res["cleanup"]["tree_verified"] is True
+    grandchild = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 5
+    while _pid_alive(grandchild) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _pid_alive(grandchild)
+    status = json.loads((Path(res["receipt_path"]).parent / "status.json").read_text(encoding="utf-8"))
+    assert status["cleanup"]["ok"] is True and status["kill_scope"] in ("job", "pgid")
+
+
+def test_cleanup_failure_is_recorded_in_status_and_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _make_workspace(tmp_path)
+    slow = _write_mock_cli(tmp_path, "slow2", "import sys, time\nsys.stdin.read()\ntime.sleep(30)\n")
+    _register(root, "stuck", slow)
+    real_kill = cross_invoke._ProcessGroup.kill
+
+    def _denied(self: cross_invoke._ProcessGroup, wait_sec: float = 10.0) -> dict:
+        real_kill(self, wait_sec)  # Still clean up the test's own process.
+        return {"ok": False, "scope": "taskkill", "main_exited": True, "tree_verified": False,
+                "detail": "taskkill exit 1: ERROR: Access is denied."}
+
+    monkeypatch.setattr(cross_invoke._ProcessGroup, "kill", _denied)
+    res = cross_invoke.invoke_seat(root, from_seat="neon", to_seat="stuck", repo_arg="priv-proj",
+                                   prompt="go", authorized_by="colin", timeout_sec=2, ignore_alloc=True)
+    assert res["cleanup"]["ok"] is False and "Access is denied" in res["cleanup"]["detail"]
+    assert "Driver cleanup FAILED" in res["error"]
+    status = json.loads((Path(res["receipt_path"]).parent / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "timeout" and status["cleanup"]["ok"] is False
+    assert "Driver cleanup FAILED" in status["error"]
+
+
+def test_interrupted_wait_kills_driver_and_writes_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _make_workspace(tmp_path)
+    pid_file = tmp_path / "grandchild2.pid"
+    _register(root, "intr-peer", _grandchild_script(tmp_path, pid_file))
+    real_popen = subprocess.Popen
+
+    class _InterruptOnce(real_popen):  # type: ignore[misc, valid-type]
+        fired = False
+
+        def wait(self, timeout=None):
+            if not _InterruptOnce.fired and timeout and timeout >= 60:
+                deadline = time.monotonic() + 10
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                _InterruptOnce.fired = True
+                raise KeyboardInterrupt
+            return super().wait(timeout=timeout)
+
+    monkeypatch.setattr(cross_invoke.subprocess, "Popen", _InterruptOnce)
+    with pytest.raises(KeyboardInterrupt):
+        cross_invoke.invoke_seat(root, from_seat="neon", to_seat="intr-peer", repo_arg="priv-proj",
+                                 prompt="go", authorized_by="colin", timeout_sec=120, ignore_alloc=True)
+    run_dir = next((root / ".hzm" / "runs").glob("run_*_neon_to_intr-peer_*"))
+    receipt = json.loads((run_dir / "receipt.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "FAILED" and receipt["exit_code"] == 130 and receipt["cleanup"]["ok"] is True
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "failed"
+    assert not _pid_alive(int(pid_file.read_text(encoding="utf-8")))
+
+
+def test_runs_command_honors_bind_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "cockpit").mkdir()
+    root = _make_workspace(tmp_path / "cockpit")
+    run = root / ".hzm" / "runs" / "run_20261218T000000Z_neon_to_mira_cccccccc"
+    run.mkdir(parents=True)
+    (run / "receipt.json").write_text(json.dumps({"status": "COMPLETED", "elapsed_ms": 10}), encoding="utf-8")
+    binding = tmp_path / "binding.json"
+    binding.write_text(json.dumps({"root": str(root)}), encoding="utf-8")
+    monkeypatch.setattr(cross_invoke, "workspace_binding", lambda: binding)
+    monkeypatch.delenv("HZM_ROOT", raising=False)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert cross_invoke.main(["runs", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["runs"]
+    assert [r["run_id"] for r in rows] == [run.name]
+
+
+def test_active_scan_is_not_crowded_out_and_staleness_uses_writer_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_workspace(tmp_path)
+    runs = root / ".hzm" / "runs"
+    now = run_status.utc_now_str()
+    active = runs / "run_20261201T000000Z_claude_to_mira_activeee"
+    active.mkdir(parents=True)
+    (active / "status.json").write_text(json.dumps({
+        "state": "working", "timeout_sec": 900, "started_utc": now, "heartbeat_utc": now, "heartbeat_sec": 30,
+    }), encoding="utf-8")
+    for i in range(61):
+        d = runs / f"run_20261218T{i:06d}Z_neon_to_mira_done{i:04d}"
+        d.mkdir()
+        (d / "receipt.json").write_text(json.dumps({"status": "COMPLETED", "elapsed_ms": 1}), encoding="utf-8")
+    assert [r["run_id"] for r in run_status.list_runs(root, active_only=True)] == [active.name]
+    # Writer beat every 600s; last beat 20 min ago is within 3 intervals, so not stale under a 0.3s reader.
+    monkeypatch.setenv("HZM_CALL_HEARTBEAT_SEC", "0.3")
+    slow_writer = runs / "run_20261101T000000Z_claude_to_mira_slowbeat"
+    slow_writer.mkdir()
+    (slow_writer / "status.json").write_text(json.dumps({
+        "state": "working", "timeout_sec": 60, "started_utc": "2026-11-01T00:00:00Z",
+        "heartbeat_utc": _utc_ago(1200), "heartbeat_sec": 600,
+    }), encoding="utf-8")
+    assert run_status.summarize_run(slow_writer)["state"] == "working"
+    monkeypatch.setenv("HZM_CALL_HEARTBEAT_SEC", "3600")
+    fast_writer = runs / "run_20261101T000001Z_claude_to_mira_fastbeat"
+    fast_writer.mkdir()
+    (fast_writer / "status.json").write_text(json.dumps({
+        "state": "working", "timeout_sec": 60, "started_utc": "2026-11-01T00:00:00Z",
+        "heartbeat_utc": _utc_ago(120), "heartbeat_sec": 1,
+    }), encoding="utf-8")
+    assert run_status.summarize_run(fast_writer)["state"] == "stale"
+
+
+def _utc_ago(seconds: int) -> str:
+    from datetime import UTC, datetime, timedelta
+
+    return (datetime.now(UTC) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_rejected_final_bus_message_still_writes_receipt_and_terminal_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_workspace(tmp_path)
+    ok = _write_mock_cli(tmp_path, "ok2", "import sys; sys.stdin.read(); print('FINE')\n")
+    _register(root, "peer2", ok)
+    real_send = seat_bus.send_message
+
+    def _reject_reply(*args, **kwargs):
+        if kwargs.get("kind") in ("reply", "audit_verdict", "escalation"):
+            raise ValueError("Refusing to write record containing secret token.")
+        return real_send(*args, **kwargs)
+
+    monkeypatch.setattr(cross_invoke.seat_bus, "send_message", _reject_reply)
+    res = cross_invoke.invoke_seat(root, from_seat="neon", to_seat="peer2", repo_arg="priv-proj",
+                                   prompt="go", authorized_by="colin", timeout_sec=30, ignore_alloc=True)
+    assert res["status"] == "COMPLETED" and res["reply_msg_id"] is None
+    assert "secret token" in res["bus_error"]
+    run_dir = Path(res["receipt_path"]).parent
+    assert json.loads((run_dir / "receipt.json").read_text(encoding="utf-8"))["bus_error"]
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "done" and status["bus_error"]

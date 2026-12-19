@@ -1074,7 +1074,8 @@ def _build_cold_boot_context_lines(
             terse=True,
             rel_paths=True,
         )
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - optional context; logged so a broken install is visible.
+        print(f"hzm call: cold-boot context skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
         return []
 
     out: list[str] = []
@@ -1082,11 +1083,10 @@ def _build_cold_boot_context_lines(
     core = pkt.get("core_dirs") or {}
     p_rel = str(proj.get("rel_path") or ".").strip()
     p_dirs = core.get("project") or []
-    w_dirs = core.get("workspace") or []
+    # Only the selected project's own layout travels; never fall back to workspace siblings,
+    # whose names can reveal private or local-only projects to a public or cloud peer.
     if p_dirs:
         out.append(f"project_path={p_rel} | core_dirs={','.join(p_dirs[:10])}")
-    elif w_dirs:
-        out.append(f"project_path={p_rel} | workspace_dirs={','.join(w_dirs[:10])}")
     chain = [str(c.get("rel_path") or "") for c in (pkt.get("agents_chain") or []) if c.get("rel_path")]
     if chain:
         out.append(f"agents_hierarchy={' -> '.join(chain)} (follow top->down; root invariants win)")
@@ -2046,6 +2046,8 @@ def invoke_seat(
     driver_meta: dict[str, Any] = {}
     packet_text: str | None = None
     error_text = ""
+    cleanup: dict[str, Any] | None = None
+    interrupted: BaseException | None = None
 
     if spec.driver == "mailbox_bridge":
         status = "QUEUED_MANUAL"
@@ -2140,8 +2142,10 @@ def invoke_seat(
                     stderr=err_f,
                     cwd=str(eff_cwd),
                     env=child_env,
+                    start_new_session=(os.name != "nt"),
                 )
-                tracker.set("started", pid=proc.pid)
+                group = _ProcessGroup(proc)
+                tracker.set("started", pid=proc.pid, kill_scope=group.scope)
                 _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id,
                                    caller=caller, target=target, subject=eff_subject, channel=ch_name,
                                    run_id=run_id, driver=spec.driver, timeout_sec=eff_timeout_sec,
@@ -2158,16 +2162,25 @@ def invoke_seat(
                 except subprocess.TimeoutExpired as exc:
                     timed_out = True
                     exc_note = str(exc)
-                    _kill_process_tree(proc)
+                    cleanup = group.kill()
+                except BaseException as exc:  # noqa: BLE001 - Ctrl-C/SystemExit: kill driver, re-raised below.
+                    interrupted = exc
+                    cleanup = group.kill()
                 finally:
                     tracker.stop_heartbeat()
+                    group.close()
                     if writer is not None:
                         writer.join(timeout=5)
             raw_out = _read_log_text(stdout_log)
             raw_err = _read_log_text(stderr_log)
             stdout_log.write_text(raw_out, encoding="utf-8", newline="\n")
             stderr_log.write_text(raw_err, encoding="utf-8", newline="\n")
-            if not timed_out:
+            if interrupted is not None:
+                status = "FAILED"
+                exit_code = 130
+                error_text = f"Interrupted while waiting for the driver ({type(interrupted).__name__})."
+                reply_text = ""
+            elif not timed_out:
                 exit_code = proc.returncode
                 reply_text, remote_session_id, driver_meta = parse_driver_output(spec.driver, raw_out, output_file)
                 if proc.returncode != 0 or driver_meta.get("is_error") is True:
@@ -2204,6 +2217,10 @@ def invoke_seat(
             status = "FAILED"
             exit_code = 1
             error_text = str(exc)
+        if cleanup is not None:
+            driver_meta["cleanup"] = cleanup
+            if not cleanup["ok"]:
+                error_text = (f"{error_text}\n" if error_text else "") + f"Driver cleanup FAILED: {cleanup['detail']}"
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
@@ -2220,37 +2237,6 @@ def invoke_seat(
             rate_limited=rl_hit,
             detail=error_text[:200] if rl_hit else "",
         )
-
-    # 9. Post completed response back into seat_bus thread (unless queued manual or disabled)
-    reply_msg_id: str | None = None
-    if post_to_bus and status in ("COMPLETED", "FAILED", "TIMEOUT") and (reply_text or error_text):
-        reply_kind = "audit_verdict" if (role == "auditor" and status == "COMPLETED") else ("escalation" if status != "COMPLETED" else "reply")
-        if status == "COMPLETED":
-            body_to_post = reply_text
-        elif status == "TIMEOUT" and reply_text:
-            body_to_post = f"[{status} exit={exit_code}]\n{error_text}\n\n{reply_text}"
-        else:
-            body_to_post = f"[{status} exit={exit_code}]\n{error_text}"
-        # Redact any accidental personal user path from raw CLI stderr before posting to Git-tracked channel
-        safe_body = _redact_for_channel(body_to_post) if vis in ("private", "commercial") else body_to_post
-        posted = seat_bus.send_message(
-            root,
-            repo_arg=repo_id,
-            from_seat=target,
-            to_seats=[caller],
-            subject=f"Re: {eff_subject}",
-            body=safe_body,
-            channel=ch_name,
-            kind=reply_kind,
-            reply_to=request_msg_id,
-            swarm_id=swarm_id,
-            parent_run_id=run_id,
-            depth=eff_depth,
-            coords=coords_list,
-            refs=[f".hzm/runs/{run_id}/receipt.json"] if vis != "public" else [],
-            allow_local_paths=(vis == "local_only"),
-        )
-        reply_msg_id = posted["message"]["id"]
 
     receipt: dict[str, Any] = {
         "project_guide_sha256": guide_hashes,
@@ -2269,7 +2255,7 @@ def invoke_seat(
         "authorized_by": auth_label,
         "channel": ch_name,
         "request_msg_id": request_msg_id,
-        "reply_msg_id": reply_msg_id,
+        "reply_msg_id": None,
         "swarm_id": swarm_id,
         "parent_run_id": parent_run_id,
         "depth": eff_depth,
@@ -2297,17 +2283,60 @@ def invoke_seat(
         "packet_text": packet_text,
         "receipt_path": str(run_dir / "receipt.json"),
         "finished_utc": utc_now_str(),
+        "cleanup": cleanup,
     }
     atomic_write_json(run_dir / "receipt.json", receipt)
     tracker.set(
         run_status.RECEIPT_TO_STATE.get(status, status.lower()),
         receipt_status=status,
         exit_code=exit_code,
-        reply_msg_id=reply_msg_id,
+        cleanup=cleanup,
         driver_elapsed_ms=elapsed_ms,
         finished_utc=receipt["finished_utc"],
         error=error_text[-300:] if error_text else "",
     )
+    # 9. Post the response into the seat_bus thread only after the receipt and terminal state are on disk,
+    # so a rejected bus message can never strand a finished run in 'started' without a receipt.
+    reply_msg_id: str | None = None
+    bus_error = ""
+    if post_to_bus and status in ("COMPLETED", "FAILED", "TIMEOUT") and (reply_text or error_text):
+        reply_kind = "audit_verdict" if (role == "auditor" and status == "COMPLETED") else ("escalation" if status != "COMPLETED" else "reply")
+        if status == "COMPLETED":
+            body_to_post = reply_text
+        elif status == "TIMEOUT" and reply_text:
+            body_to_post = f"[{status} exit={exit_code}]\n{error_text}\n\n{reply_text}"
+        else:
+            body_to_post = f"[{status} exit={exit_code}]\n{error_text}"
+        # Redact any accidental personal user path from raw CLI stderr before posting to Git-tracked channel
+        safe_body = _redact_for_channel(body_to_post) if vis in ("private", "commercial") else body_to_post
+        try:
+            posted = seat_bus.send_message(
+                root,
+                repo_arg=repo_id,
+                from_seat=target,
+                to_seats=[caller],
+                subject=f"Re: {eff_subject}",
+                body=safe_body,
+                channel=ch_name,
+                kind=reply_kind,
+                reply_to=request_msg_id,
+                swarm_id=swarm_id,
+                parent_run_id=run_id,
+                depth=eff_depth,
+                coords=coords_list,
+                refs=[f".hzm/runs/{run_id}/receipt.json"] if vis != "public" else [],
+                allow_local_paths=(vis == "local_only"),
+            )
+            reply_msg_id = posted["message"]["id"]
+        except Exception as exc:  # noqa: BLE001 - the bus is a notification; the receipt is the record.
+            bus_error = f"{type(exc).__name__}: {exc}"[:300]
+        receipt["reply_msg_id"] = reply_msg_id
+        if bus_error:
+            receipt["bus_error"] = bus_error
+        atomic_write_json(run_dir / "receipt.json", receipt)
+        tracker.set(reply_msg_id=reply_msg_id, bus_error=run_status.redact_text(bus_error))
+    if interrupted is not None:
+        raise interrupted
     return receipt
 
 
@@ -2324,21 +2353,123 @@ def _feed_stdin(stream: Any, payload: bytes) -> None:
             pass
 
 
-def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
-    """Kill a timed-out driver and, on Windows, the node/CLI children it spawned."""
-    if os.name == "nt":
+class _ProcessGroup:
+    """Owns a driver's whole process tree so a timeout or interrupt can kill it and verify it is gone.
+
+    Windows: a Job Object (children inherit it; TerminateJobObject + ActiveProcesses check).
+    Fallback: ``taskkill /T /F`` whose result is checked. POSIX: a new session, killed by process group.
+    """
+
+    _JOB_BASIC_ACCOUNTING = 1
+
+    def __init__(self, proc: subprocess.Popen[Any]) -> None:
+        self.proc = proc
+        self._job: int | None = None
+        self.scope = "process"
+        if os.name == "nt":
+            self._job = self._attach_job(proc)
+            self.scope = "job" if self._job else "taskkill"
+        else:
+            self.scope = "pgid"
+
+    @staticmethod
+    def _attach_job(proc: subprocess.Popen[Any]) -> int | None:
         try:
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=15, check=False)
-        except (OSError, subprocess.SubprocessError):
+            import ctypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+            handle = getattr(proc, "_handle", None)
+            if handle is None or not k32.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(int(handle))):
+                k32.CloseHandle(ctypes.c_void_p(job))
+                return None
+            return int(job)
+        except (OSError, AttributeError, ValueError):
+            return None
+
+    def _job_active(self) -> int | None:
+        import ctypes
+
+        class _Acct(ctypes.Structure):
+            _fields_ = [("t", ctypes.c_int64 * 4), ("TotalPageFaultCount", ctypes.c_uint32),
+                        ("TotalProcesses", ctypes.c_uint32), ("ActiveProcesses", ctypes.c_uint32),
+                        ("TotalTerminatedProcesses", ctypes.c_uint32)]
+
+        info = _Acct()
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ok = k32.QueryInformationJobObject(ctypes.c_void_p(self._job), self._JOB_BASIC_ACCOUNTING,
+                                           ctypes.byref(info), ctypes.sizeof(info), None)
+        return int(info.ActiveProcesses) if ok else None
+
+    def kill(self, wait_sec: float = 10.0) -> dict[str, Any]:
+        detail: list[str] = []
+        tree_dead: bool | None = None
+        if self.scope == "job":
+            import ctypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            if not k32.TerminateJobObject(ctypes.c_void_p(self._job), 1):
+                detail.append(f"TerminateJobObject failed (winerror {ctypes.get_last_error()})")
+            deadline = time.monotonic() + wait_sec
+            active = self._job_active()
+            while active and time.monotonic() < deadline:
+                time.sleep(0.1)
+                active = self._job_active()
+            tree_dead = active == 0
+            if not tree_dead:
+                detail.append(f"{active if active is not None else 'unknown'} process(es) still active in job")
+        elif self.scope == "taskkill":
+            try:
+                tk = subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                                    capture_output=True, text=True, timeout=15, check=False)
+                if tk.returncode != 0:
+                    detail.append(f"taskkill exit {tk.returncode}: {(tk.stderr or tk.stdout).strip()[:160]}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                detail.append(f"taskkill error: {exc}")
+            tree_dead = None if not detail else False  # Without a job, children cannot be verified.
+        else:
+            import signal
+
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                detail.append(f"killpg failed: {exc}")
+        try:
+            self.proc.kill()
+        except OSError:
             pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        pass
+        try:
+            self.proc.wait(timeout=wait_sec)
+        except subprocess.TimeoutExpired:
+            detail.append(f"driver pid {self.proc.pid} still running after kill")
+        main_dead = self.proc.poll() is not None
+        if self.scope == "pgid":
+            try:
+                os.killpg(self.proc.pid, 0)
+                tree_dead = False
+                detail.append("process group still has live members")
+            except ProcessLookupError:
+                tree_dead = True
+            except OSError:
+                tree_dead = False
+                detail.append("process group could not be checked")
+        ok = main_dead and tree_dead is not False
+        if ok and tree_dead is None:
+            detail.append("children not verifiable without a job object")
+        return {"ok": bool(ok), "scope": self.scope, "main_exited": main_dead,
+                "tree_verified": bool(tree_dead), "detail": "; ".join(detail) or "tree terminated"}
+
+    def close(self) -> None:
+        if self._job:
+            import ctypes
+
+            ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(self._job))
+            self._job = None
 
 
 def _read_log_text(path: Path) -> str:
@@ -2901,7 +3032,14 @@ def main(argv: list[str] | None = None) -> int:
             atomic_write_json(workspace_binding(), {"root": str(root)})
             print(f"Bound project calls to {root}")
             return 0
-        root = call_workspace(args.root) if args.cmd == "call" else discover_root(args.root)
+        if args.cmd == "runs":
+            # Same cockpit as `hzm call` (bind-workspace, --root, HZM_ROOT), so a run is never missing.
+            try:
+                root = call_workspace(args.root)
+            except ValueError:
+                root = discover_root(args.root)
+        else:
+            root = call_workspace(args.root) if args.cmd == "call" else discover_root(args.root)
         if args.cmd == "runs":
             if args.run_id:
                 row, status_doc = run_status.read_status(root, args.run_id)

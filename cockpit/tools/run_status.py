@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from hzm_paths import atomic_write_json, runs_dir, utc_now_str
+from hzm_paths import FORBIDDEN_PATTERNS, atomic_write_json, runs_dir, utc_now_str
 
 STATUS_SCHEMA = "harmonizer.run_status.v1"
 DEFAULT_HEARTBEAT_SEC = 30.0
@@ -35,6 +35,17 @@ RECEIPT_TO_STATE = {
 }
 LAST_LINE_CHARS = 200
 TAIL_BYTES = 8192
+
+
+def redact_text(text: str) -> str:
+    """Mask anything check_safe_text would refuse (home paths, local_private, keys, tokens)."""
+    out = str(text or "")
+    for pat, label in FORBIDDEN_PATTERNS:
+        out = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", out)
+    return out
+
+
+REDACTED_FIELDS = ("last_output_line", "error")
 
 
 def heartbeat_interval() -> float:
@@ -73,7 +84,8 @@ def tail_last_line(paths: list[Path]) -> str:
         for line in reversed(chunk.replace("\r", "\n").split("\n")):
             line = line.strip()
             if line:
-                return line[-LAST_LINE_CHARS:]
+                # Redact the whole line before trimming so a cut cannot split a secret past the pattern.
+                return redact_text(line)[-LAST_LINE_CHARS:]
     return ""
 
 
@@ -92,6 +104,7 @@ class RunTracker:
             "state": None,
             "history": [],
             "heartbeats": 0,
+            "heartbeat_sec": heartbeat_interval(),
             "elapsed_sec": 0.0,
             "last_output_line": "",
         }
@@ -103,6 +116,9 @@ class RunTracker:
                 self.doc["state"] = state
                 self.doc["history"].append({"state": state, "utc": now})
                 self.doc[f"{state}_utc"] = now
+            for key in REDACTED_FIELDS:
+                if isinstance(fields.get(key), str):
+                    fields[key] = redact_text(fields[key])
             self.doc.update(fields)
             self.doc["elapsed_sec"] = round(time.monotonic() - self._t0, 1)
             self.doc["updated_utc"] = now
@@ -117,7 +133,7 @@ class RunTracker:
                 time.sleep(0.05)
 
     def start_heartbeat(self, tail_paths: list[Path]) -> None:
-        interval = heartbeat_interval()
+        interval = float(self.doc["heartbeat_sec"])
 
         def _beat() -> None:
             while not self._stop.wait(interval):
@@ -163,7 +179,7 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
         "timeout_sec": src.get("timeout_sec"),
         "channel": src.get("channel"),
         "started_utc": src.get("started_utc") or request.get("started_utc"),
-        "last_output_line": (status or {}).get("last_output_line", ""),
+        "last_output_line": redact_text((status or {}).get("last_output_line", "")),
         "heartbeat_utc": (status or {}).get("heartbeat_utc"),
         "has_status": status is not None,
     }
@@ -194,29 +210,44 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
         last_beat = _parse_utc(out["heartbeat_utc"]) or _parse_utc((status or {}).get("updated_utc"))
         timeout = float(out["timeout_sec"] or 0)
         quiet = (now - last_beat) if last_beat else elapsed
-        if quiet > 3 * heartbeat_interval() and elapsed > timeout + 60:
+        # Judge staleness by the writer's interval (stored in status.json), not the reader's setting.
+        try:
+            beat = float((status or {}).get("heartbeat_sec") or DEFAULT_HEARTBEAT_SEC)
+        except (TypeError, ValueError):
+            beat = DEFAULT_HEARTBEAT_SEC
+        if quiet > 3 * beat and elapsed > timeout + 60:
             state = "stale"
     out["state"] = state
     out["active"] = state in ACTIVE_STATES
     return out
 
 
-def list_runs(root: Path, *, limit: int = 15, active_only: bool = False) -> list[dict[str, Any]]:
+def _run_dirs(root: Path) -> list[Path]:
     base = runs_dir(root)
     if not base.is_dir():
         return []
-    dirs = sorted((p for p in base.iterdir() if p.is_dir() and p.name.startswith("run_")), key=lambda p: p.name, reverse=True)
+    return sorted((p for p in base.iterdir() if p.is_dir() and p.name.startswith("run_")),
+                  key=lambda p: p.name, reverse=True)
+
+
+def list_active_runs(root: Path, *, include_stale: bool = False) -> list[dict[str, Any]]:
+    """Every unfinished run, however many newer runs completed: checks all dirs, reads only receipt-less ones."""
     now = time.time()
     out: list[dict[str, Any]] = []
-    scan_cap = max(limit * 4, 60) if active_only else limit
-    for d in dirs[:scan_cap]:
-        row = summarize_run(d, now)
-        if active_only and not row["active"]:
+    for d in _run_dirs(root):
+        if (d / "receipt.json").exists() or not (d / "status.json").exists():
             continue
-        out.append(row)
-        if len(out) >= limit:
-            break
+        row = summarize_run(d, now)
+        if row["active"] or (include_stale and row["state"] == "stale"):
+            out.append(row)
     return out
+
+
+def list_runs(root: Path, *, limit: int = 15, active_only: bool = False) -> list[dict[str, Any]]:
+    if active_only:
+        return list_active_runs(root)[:limit]
+    now = time.time()
+    return [summarize_run(d, now) for d in _run_dirs(root)[:limit]]
 
 
 def _fmt_secs(val: Any) -> str:
@@ -272,8 +303,10 @@ __all__ = [
     "format_run_detail",
     "format_runs_table",
     "heartbeat_interval",
+    "list_active_runs",
     "list_runs",
     "read_status",
+    "redact_text",
     "summarize_run",
     "tail_last_line",
 ]

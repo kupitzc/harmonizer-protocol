@@ -159,3 +159,92 @@ def test_blocks_forbidden_overlay_paths_and_symlinks(tmp_path: Path) -> None:
         pytest.skip("Symlink creation requires elevated privileges on this host")
     chain = cold_boot.discover_agents_hierarchy(ws, link_dir)
     assert all("sub/AGENTS.md" not in c["rel_path"] for c in chain)
+
+
+# --- Regression tests for the Mira HOLD on cold boot (6e71477) ---
+
+
+def test_public_target_never_lists_private_or_local_only_dirs(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path)
+    pub = ws / "projects" / "ai" / "demo-pub"
+    # A registered local-only project nested inside the public checkout.
+    (pub / "scratch_local").mkdir()
+    manifest = json.loads((ws / "projects.json").read_text(encoding="utf-8"))
+    manifest["projects"].append({"id": "pub-scratch", "path": "projects/ai/demo-pub/scratch_local",
+                                 "visibility": "local_only", "status": "active"})
+    (ws / "projects.json").write_text(json.dumps(manifest), encoding="utf-8")
+    pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-pub", include_pickup=False, rel_paths=True)
+    assert "scratch_local/" not in pkt["core_dirs"]["project"]
+    assert "pkg/" in pkt["core_dirs"]["project"]
+    # Workspace listing for a public target hides private and local-only project trees too.
+    priv_pkt = cold_boot.discover_core_dirs(ws, ws / "projects" / "ai", projects=manifest["projects"],
+                                            visibility="public")
+    assert "demo-priv/" not in priv_pkt["project"] and "demo-pub/" in priv_pkt["project"]
+
+
+def test_cloud_envelope_has_no_workspace_sibling_fallback(tmp_path: Path) -> None:
+    import cross_invoke
+
+    ws = _make_ws(tmp_path)
+    empty_pub = ws / "projects" / "ai" / "bare-pub"
+    empty_pub.mkdir()
+    manifest = json.loads((ws / "projects.json").read_text(encoding="utf-8"))
+    manifest["projects"].append({"id": "bare-pub", "path": "projects/ai/bare-pub", "visibility": "public",
+                                 "status": "active"})
+    (ws / "projects.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (ws / "secret_client_notes").mkdir()
+    lines = cross_invoke._build_cold_boot_context_lines(ws, repo_id="bare-pub", cwd=empty_pub, prompt="audit",
+                                                        session_id=None, vis="public")
+    text = "\n".join(lines)
+    assert "workspace_dirs" not in text
+    for name in ("secret_client_notes", "local_private", "demo-priv", "audit_lane", "tools"):
+        assert name not in text
+
+
+def test_rel_paths_never_emit_absolute_external_paths(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path / "ws")
+    external = tmp_path / "elsewhere" / "ext-proj"
+    (external / "src").mkdir(parents=True)
+    manifest = json.loads((ws / "projects.json").read_text(encoding="utf-8"))
+    manifest["projects"].append({"id": "ext-proj", "path": str(external), "visibility": "private",
+                                 "status": "active"})
+    (ws / "projects.json").write_text(json.dumps(manifest), encoding="utf-8")
+    for repo in ("ext-proj", "_global"):
+        pkt = cold_boot.build_cold_boot_packet(ws, repo_arg=repo, include_pickup=False, rel_paths=True)
+        dumped = json.dumps(pkt)
+        assert str(external) not in dumped and str(external).replace("\\", "\\\\") not in dumped
+        assert str(tmp_path) not in dumped and str(tmp_path).replace("\\", "\\\\") not in dumped
+    ext_pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="ext-proj", include_pickup=False, rel_paths=True)
+    assert ext_pkt["project"]["path"] == "<external>"
+    glob_pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="_global", include_pickup=False, rel_paths=True)
+    assert {p["id"]: p["path"] for p in glob_pkt["active_projects"]}["ext-proj"] == "<external>"
+
+
+def test_boot_injection_failure_is_logged_not_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import cross_invoke
+
+    ws = _make_ws(tmp_path)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("cold boot broke")
+
+    monkeypatch.setattr(cold_boot, "build_cold_boot_packet", _boom)
+    lines = cross_invoke._build_cold_boot_context_lines(ws, repo_id="demo-priv", cwd=ws, prompt="x",
+                                                        session_id=None, vis="private")
+    assert lines == []
+    assert "cold-boot context skipped (RuntimeError: cold boot broke)" in capsys.readouterr().err
+
+
+def test_cold_boot_ships_in_wheel_and_sdist() -> None:
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    if not pyproject.is_file():
+        pytest.skip("packaging metadata lives in the harmonizer-protocol checkout only")
+    import tomllib
+
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    targets = data["tool"]["hatch"]["build"]["targets"]
+    for name in ("wheel", "sdist"):
+        assert "/cockpit/tools/cold_boot.py" in targets[name]["include"], name
+        assert "/cockpit/tools/run_status.py" in targets[name]["include"], name

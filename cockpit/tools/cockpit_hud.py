@@ -368,22 +368,27 @@ def _ts_epoch(iso: str) -> float:
 
 
 def _scan_live_calls(root: Path, recent_sec: float = 600.0) -> list[dict[str, Any]]:
-    """Active ``hzm call`` runs plus ones finished in the last 10 minutes (read-only file scan)."""
+    """Active or stale ``hzm call`` runs (scanned separately, never crowded out) plus ones finished in 10 minutes."""
     try:
-        rows = run_status.list_runs(root, limit=8)
+        active = run_status.list_active_runs(root, include_stale=True)
+        recent = run_status.list_runs(root, limit=8)
     except (OSError, ValueError):
         return []
     now = time.time()
-    keep: list[dict[str, Any]] = []
-    for r in rows:
-        if r["active"] or r["state"] == "stale":
-            keep.append(r)
+    keep: list[dict[str, Any]] = list(active)
+    seen = {r["run_id"] for r in keep}
+    for r in recent:
+        if r["run_id"] in seen or r["active"]:
             continue
         fin = _ts_epoch(str(r.get("finished_utc") or "")) if r.get("finished_utc") else 0.0
         if fin and now - fin <= recent_sec:
             keep.append(r)
-    return [{k: r.get(k) for k in ("run_id", "state", "active", "from_seat", "to_seat", "role", "elapsed_sec",
-                                   "timeout_sec", "last_output_line", "finished_utc")} for r in keep[:6]]
+    fields = ("run_id", "state", "active", "from_seat", "to_seat", "role", "elapsed_sec",
+              "timeout_sec", "last_output_line", "finished_utc")
+    rows = [{k: r.get(k) for k in fields} for r in keep[:8]]
+    for row in rows:
+        row["last_output_line"] = run_status.redact_text(str(row.get("last_output_line") or ""))
+    return rows
 
 
 def _scan_active_freezes(root: Path) -> list[dict[str, Any]]:
