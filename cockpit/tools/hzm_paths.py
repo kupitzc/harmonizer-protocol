@@ -14,6 +14,7 @@ Privacy boundary (identical to seat_flag.py):
 
 from __future__ import annotations
 
+import argparse
 import errno
 import hashlib
 import json
@@ -26,7 +27,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 GLOBAL_REPO_ID = "_global"
 
@@ -52,7 +53,8 @@ FORBIDDEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
             # and a free-standing "sk-" (non-alphanumeric left edge) needs 20+ of [A-Za-z0-9_-].
             r"(?:ghp_[A-Za-z0-9]{20,}|gh[ousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}"
             r"|AIza[0-9A-Za-z_-]{30,}"
-            r"|sk-(?:proj-|svcacct-|admin-|ant-)?[A-Za-z0-9_]{20,}"
+            r"|sk-(?:proj|svcacct|admin|ant)-[A-Za-z0-9_-]{20,}"
+            r"|sk-[A-Za-z0-9_]{20,}"
             r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,})",
             re.IGNORECASE,
         ),
@@ -174,6 +176,17 @@ def _fold_once(text: str) -> str:
     return text.replace("\\/", "/").replace('\\"', '"')
 
 
+def fold_stages(text: str) -> list[str]:
+    """The original text and every intermediate folding stage, ending at the fixed point."""
+    stages = [text]
+    for _ in range(_FOLD_MAX_ROUNDS):
+        nxt = _fold_once(stages[-1])
+        if nxt == stages[-1]:
+            break
+        stages.append(nxt)
+    return stages
+
+
 def fold_separator_escapes(text: str) -> str:
     """Undo escaping to a fixed point before matching, so nested encodings cannot hide a secret.
 
@@ -193,18 +206,24 @@ _LOCAL_PATH_LABELS = frozenset({"hardcoded personal user path", "hardcoded POSIX
 
 
 def redact_secrets(text: Any, *, keep_local_paths: bool = False) -> str:
-    """Mask everything check_safe_text refuses. Matching runs on the escape-folded text.
+    """Mask everything check_safe_text refuses.
 
-    ``keep_local_paths`` mirrors ``check_safe_text(allow_local_paths=True)`` for local-only stores:
-    home paths stay, every other forbidden class is still masked.
+    Matching covers the original text and every folding stage. When nothing matches at any stage the
+    text is returned unchanged. Otherwise matches are masked in the original, then the text is folded
+    one round and masked again, until a fixed point: whatever any stage flags is masked.
     """
     out = str(text or "")
-    folded = fold_separator_escapes(out)
-    for pat, label in FORBIDDEN_PATTERNS:
-        if keep_local_paths and label in _LOCAL_PATH_LABELS:
-            continue
-        if pat.search(folded):
-            out = folded = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", folded)
+    if forbidden_label(out, allow_local_paths=keep_local_paths) is None:
+        return out
+    pats = [(pat, label) for pat, label in FORBIDDEN_PATTERNS
+            if not (keep_local_paths and label in _LOCAL_PATH_LABELS)]
+    for _ in range(_FOLD_MAX_ROUNDS + 1):
+        for pat, label in pats:
+            out = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", out)
+        nxt = _fold_once(out)
+        if nxt == out:
+            break
+        out = nxt
     return out
 
 
@@ -225,13 +244,9 @@ def has_forbidden_text(text: str) -> bool:
 
 
 def check_safe_text(fields: list[str], *, allow_local_paths: bool = False) -> None:
-    # Match on the escape-folded text too, so JSON-escaped paths cannot pass the gate.
-    joined = fold_separator_escapes("\n".join(f for f in fields if f))
-    for pat, label in FORBIDDEN_PATTERNS:
-        if allow_local_paths and label in _LOCAL_PATH_LABELS:
-            continue
-        if pat.search(joined):
-            raise ValueError(f"Refusing to write record containing {label}.")
+    label = forbidden_label("\n".join(f for f in fields if f), allow_local_paths=allow_local_paths)
+    if label is not None:
+        raise ValueError(f"Refusing to write record containing {label}.")
 
 
 def load_projects_index(root: Path) -> dict[str, dict[str, Any]]:
@@ -260,12 +275,18 @@ class ProjectIndex(dict):
     """
 
     path_visibility: dict[Path, str]
+    public_paths: set[Path]
     withheld_count: int = 0
     blocked_ids: frozenset[str] = frozenset()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.path_visibility = {}
+        self.public_paths = set()
+
+    def is_public_checkout(self, path: Path) -> bool:
+        """True if ANY row (whatever its ID) declares this path or a parent public."""
+        return any(path == pub or path.is_relative_to(pub) for pub in self.public_paths)
 
     def effective_visibility(self, path: Path, default: str = "zone_only") -> str:
         """The one canonical answer for "how private is this path"."""
@@ -273,7 +294,13 @@ class ProjectIndex(dict):
         for root_path, root_vis in self.path_visibility.items():
             if path == root_path or path.is_relative_to(root_path):
                 vis = root_vis if vis is None else _more_restrictive(vis, root_vis)
-        return default if vis is None else vis
+        if vis is None:
+            vis = default
+        # Disclosure stays at least as restrictive, but runtime records are never stored inside a
+        # public checkout: a private or commercial claim on a public path is kept out of the repo.
+        if vis in ("private", "commercial") and self.is_public_checkout(path):
+            vis = "zone_only"
+        return vis
 
 
 def ensure_index(projects: dict[str, dict[str, Any]]) -> ProjectIndex:
@@ -282,17 +309,23 @@ def ensure_index(projects: dict[str, dict[str, Any]]) -> ProjectIndex:
         return projects
     idx = ProjectIndex(projects)
     for row in projects.values():
-        vis, _invalid = _row_visibility(row.get("visibility"))
+        vis, _invalid = _row_visibility(row)
         path = Path(row["path"])
         idx.path_visibility[path] = _more_restrictive(idx.path_visibility.get(path, vis), vis)
+        if vis == "public":
+            idx.public_paths.add(path)
     for pid, row in projects.items():
         idx[pid] = dict(row, visibility=idx.effective_visibility(Path(row["path"])))
     return idx
 
 
-def _row_visibility(raw_vis: Any) -> tuple[str, bool]:
-    vis = (raw_vis.strip().lower().replace("-", "_") if isinstance(raw_vis, str) and raw_vis.strip()
-           else "zone_only" if raw_vis is None else "")
+def _row_visibility(row: dict[str, Any]) -> tuple[str, bool]:
+    """A missing key defaults to zone_only (legacy registries); an explicit null, empty or unknown
+    value is not trusted and becomes local_only."""
+    if "visibility" not in row:
+        return "zone_only", False
+    raw_vis = row["visibility"]
+    vis = raw_vis.strip().lower().replace("-", "_") if isinstance(raw_vis, str) else ""
     if vis not in VALID_VISIBILITIES:
         return "local_only", True  # Unknown visibility is never trusted: most restrictive class.
     return vis, False
@@ -321,11 +354,13 @@ def parse_projects_index(data: Any, root: Path) -> ProjectIndex:
             withheld += 1
             continue
         path = (root / raw.strip()).resolve()
-        vis, invalid = _row_visibility(row.get("visibility"))
+        vis, invalid = _row_visibility(row)
         idx.path_visibility[path] = _more_restrictive(idx.path_visibility.get(path, vis), vis)
+        if vis == "public":
+            idx.public_paths.add(path)
         cands.append((row.get("id"), path, invalid, row))
     # Structural conflict, checked before anything is dropped: a private checkout inside a public one.
-    public = [p for p, v in idx.path_visibility.items() if v == "public"]
+    public = list(idx.public_paths)
     for path, vis in idx.path_visibility.items():
         if vis in ("private", "commercial") and any(path != pub and path.is_relative_to(pub) for pub in public):
             raise ValueError("A private project is nested inside a public checkout in projects.json")
@@ -353,8 +388,8 @@ def parse_projects_index(data: Any, root: Path) -> ProjectIndex:
         if reserved and eff != "local_only":
             withheld += 1
             continue
-        idx[name] = dict(row, path=str(path), visibility=eff,
-                         declared_visibility=_row_visibility(row.get("visibility"))[0])
+        idx[name] = dict(row, path=str(path), visibility=eff, registry_path=str(row["path"]).strip(),
+                         declared_visibility=_row_visibility(row)[0])
         if invalid:
             idx[name]["visibility_invalid"] = True
         if reserved:
@@ -365,19 +400,22 @@ def parse_projects_index(data: Any, root: Path) -> ProjectIndex:
 
 def _identifier_is_clean_or_reserved(raw_id: str) -> bool:
     """A registry ID may match only the reserved-word pattern (local_private), never a secret or path."""
-    folded = fold_separator_escapes(raw_id.replace("-", "_"))
-    return not any(pat.search(folded) or pat.search(fold_separator_escapes(raw_id))
+    stages = [*fold_stages(raw_id), *fold_stages(raw_id.replace("-", "_"))]
+    return not any(pat.search(stage) for stage in stages
                    for pat, label in FORBIDDEN_PATTERNS if label != "local_private path reference")
 
 
 def forbidden_label(text: str, *, allow_local_paths: bool = False) -> str | None:
-    """The first forbidden class found in ``text`` (escape-folded to a fixed point), or None."""
-    folded = fold_separator_escapes(text)
-    for pat, label in FORBIDDEN_PATTERNS:
-        if allow_local_paths and label in _LOCAL_PATH_LABELS:
-            continue
-        if pat.search(folded):
-            return label
+    """The first forbidden class found in ``text`` or in ANY of its folding stages, or None.
+
+    Checking every stage (not only the fixed point) matters: folding can also break a match, e.g. a
+    home directory named ``u1234...`` whose separator looks like a ``\\u1234`` escape."""
+    for stage in fold_stages(text):
+        for pat, label in FORBIDDEN_PATTERNS:
+            if allow_local_paths and label in _LOCAL_PATH_LABELS:
+                continue
+            if pat.search(stage):
+                return label
     return None
 
 
@@ -405,6 +443,32 @@ def refuse_forbidden_inputs(fields: dict[str, Any], *, allow_local_paths: bool =
                 continue
             if forbidden_label(str(item), allow_local_paths=allow_local_paths) is not None:
                 raise ValueError(f"Refusing {name}: it contains forbidden content.")
+
+
+def safe_cli_error(message: Any, argv: list[str] | None = None) -> str:
+    """The one formatter for CLI error text: every argument value the user passed is replaced by
+    ``<input>`` and the rest is redacted, so an error can name a field but never echo a value."""
+    text = str(message)
+    for value in sorted({a.split("=", 1)[-1] for a in (argv if argv is not None else sys.argv[1:])},
+                        key=len, reverse=True):
+        if len(value) >= 3 and not value.startswith("-"):
+            text = text.replace(value, "<input>").replace(value.lower(), "<input>")
+    return redact_secrets(text)
+
+
+class SafeArgumentParser(argparse.ArgumentParser):
+    """argparse that never prints argument values in its errors (subparsers inherit the class)."""
+
+    def error(self, message: str) -> NoReturn:
+        m = re.match(r"(argument [^:]+):", message)
+        if m:
+            text = f"{m.group(1)}: invalid value"
+        elif message.startswith("unrecognized arguments"):
+            text = "unrecognized arguments"
+        else:
+            text = safe_cli_error(message)
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: {text}\n")
 
 
 def outbound_repo_id(repo_id: str) -> str:

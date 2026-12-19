@@ -65,6 +65,7 @@ import run_status
 import seat_bus
 from hzm_paths import (
     GLOBAL_REPO_ID,
+    SafeArgumentParser,
     adapters_registry_path,
     atomic_write_json,
     check_safe_text,
@@ -82,6 +83,7 @@ from hzm_paths import (
     refuse_forbidden_inputs,
     resolve_repo_in,
     runs_dir,
+    safe_cli_error,
     use_utf8_output,
     utc_compact_str,
     utc_now_str,
@@ -89,7 +91,36 @@ from hzm_paths import (
 )
 
 REGISTRY_SCHEMA = "harmonizer.adapter_registry.v1"
+_CLI_ARGV: list[str] = []
+_ADAPTER_STRICT_FIELDS = ("seat", "model", "model_family", "base_url", "api_key_env", "notes", "hosting", "driver")
 _PARENT_RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{3,159}$")
+
+
+def _normalize_owned_files(files: list[Any], repo_path: Path) -> list[str]:
+    """Owned files are repository-relative POSIX paths that stay inside the repository.
+
+    Each entry is stripped and normalized; absolute, drive, UNC and home-relative paths and any
+    ``..`` segment are refused, and the resolved path must sit inside the repository.
+    """
+    from pathlib import PurePosixPath
+
+    out: list[str] = []
+    base = repo_path.resolve()
+    for item in files:
+        raw = str(item).strip()
+        if not raw:
+            continue
+        unified = raw.replace("\\", "/")
+        if _is_abs_any_path(raw) or _is_abs_any_path(unified) or ":" in unified:
+            raise ValueError("owned_files must be repository-relative paths.")
+        parts = PurePosixPath(unified).parts
+        if any(p == ".." for p in parts):
+            raise ValueError("owned_files may not contain '..' segments.")
+        rel = PurePosixPath(*[p for p in parts if p not in (".", "")])
+        if not rel.parts or not (base / Path(*rel.parts)).resolve().is_relative_to(base):
+            raise ValueError("owned_files must stay inside the repository.")
+        out.append(rel.as_posix())
+    return out
 
 
 def _is_abs_any_path(raw: str) -> bool:
@@ -687,7 +718,24 @@ def load_custom_adapters(root: Path) -> dict[str, AdapterSpec]:
     raw = data.get("adapters") or {}
     if not isinstance(raw, dict):
         raise TypeError("adapters must be a JSON object")
-    return {clean_seat(k): AdapterSpec.from_dict({**v, "seat": k}) for k, v in raw.items()}
+    out: dict[str, AdapterSpec] = {}
+    skipped = 0
+    for key, val in raw.items():
+        try:
+            if not isinstance(val, dict):
+                raise TypeError("adapter entry must be an object")
+            # Values that can reach a prompt, request or record must be clean; local binary paths may
+            # point into a home directory, but no field may carry a secret.
+            refuse_forbidden_inputs({f: val.get(f) for f in _ADAPTER_STRICT_FIELDS})
+            refuse_forbidden_inputs({"adapter": json.dumps(val, ensure_ascii=False, default=str)},
+                                    allow_local_paths=True)
+            out[clean_seat(key)] = AdapterSpec.from_dict({**val, "seat": key})
+        except (TypeError, ValueError):
+            skipped += 1
+    if skipped:
+        print(f"hzm call: skipped {skipped} adapter registry entr{'y' if skipped == 1 else 'ies'} "
+              "with invalid or forbidden values.", file=sys.stderr)
+    return out
 
 
 def register_adapter(root: Path, spec: AdapterSpec) -> dict[str, Any]:
@@ -1535,6 +1583,7 @@ def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int
         "model": spec.model,
         "messages": [{"role": "user", "content": prompt}],
     }
+    outbound_gate(body, "HTTP request", allow_local_paths=(spec.hosting == "local"))
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(body).encode("utf-8"),
@@ -1683,8 +1732,6 @@ def invoke_seat(
         swarm_id = clean_slug(swarm_id, "swarm id")
     if parent_run_id is not None and not _PARENT_RUN_RE.fullmatch(parent_run_id):
         raise ValueError("Invalid parent_run_id (pattern).")
-    if owned_files and any(_is_abs_any_path(str(f)) for f in owned_files):
-        raise ValueError("owned_files must be repository-relative paths.")
     caller = clean_seat(from_seat)
     target = clean_seat(to_seat)
     if mode not in VALID_MODES:
@@ -1820,12 +1867,12 @@ def invoke_seat(
         f"swarm--{swarm_id}" if swarm_id else f"dm--{'--'.join(sorted((caller, target)))}"
     ))
     eff_subject = (subject or f"{role}: {prompt.strip().splitlines()[0][:72]}").strip()
-    owned_list = [str(f).strip() for f in (owned_files or []) if str(f).strip()]
+    owned_list = _normalize_owned_files(owned_files or [], repo_path)
     coords_list = list(coords or [])
     refs_list = list(refs or [])
     guide = None
     if eff_guide_mode != "none" and repo_id != GLOBAL_REPO_ID and repo_id in projects_idx:
-        guide = project_guide.load_project_guide(root, repo_id)
+        guide = project_guide.load_project_guide(root, repo_id, projects_idx)
     guide_hashes = guide["sha256"] if guide else None
 
     run_dir = runs_dir(root) / run_id
@@ -2083,7 +2130,8 @@ def invoke_seat(
     if spec.driver == "mailbox_bridge":
         status = "QUEUED_MANUAL"
         if request_msg_id:
-            packet_text = seat_bus.export_packet(root, repo_arg=repo_id, msg_id=request_msg_id, channel=ch_name)
+            packet_text = seat_bus.export_packet(root, repo_arg=repo_id, msg_id=request_msg_id, channel=ch_name,
+                                                 resolved=(repo_id, repo_path, vis))
             if guide and eff_guide_mode == "inline":
                 packet_text += "\n\nProject reference (documentation only)\n" + guide["text"]
             elif guide and eff_guide_mode == "ref":
@@ -2255,18 +2303,30 @@ def invoke_seat(
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     # 8b. Idempotently settle per-platform allocation reservation & auto-detect rate-limit hits
+    # Settlement can never strand a run: any failure here still ends in a terminal status and a receipt.
+    settle_failed = False
     if metered and status != "DISPATCHED_ASYNC":
-        raw_cost = driver_meta.get("total_cost_usd")
-        cost_val: float | None = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
-        rl_hit = status != "COMPLETED" and alloc_watch.detect_rate_limit_text(f"{error_text}\n{reply_text}")
-        alloc_watch.settle_run(
-            root,
-            platform=spec.model_family,
-            run_id=run_id,
-            cost_usd=cost_val,
-            rate_limited=rl_hit,
-            detail=redact_clip(error_text, 200, keep="head") if rl_hit else "",
-        )
+        try:
+            raw_cost = driver_meta.get("total_cost_usd")
+            bounded = run_status.bounded_number(raw_cost)
+            cost_val: float | None = float(bounded) if bounded is not None else None
+            rl_hit = status != "COMPLETED" and alloc_watch.detect_rate_limit_text(f"{error_text}\n{reply_text}")
+            alloc_watch.settle_run(
+                root,
+                platform=spec.model_family,
+                run_id=run_id,
+                cost_usd=cost_val,
+                rate_limited=rl_hit,
+                detail=redact_clip(error_text, 200, keep="head") if rl_hit else "",
+            )
+        except Exception as exc:  # noqa: BLE001 - settlement is bookkeeping; the run must still settle.
+            status = "FAILED"
+            exit_code = exit_code or 1
+            settle_failed = True
+            error_text = (f"{error_text}\n" if error_text else "") + (
+                f"Allocation settlement failed: {redact_clip(type(exc).__name__, 60, keep='head')}")
+    if "total_cost_usd" in driver_meta and run_status.bounded_number(driver_meta["total_cost_usd"]) is None:
+        del driver_meta["total_cost_usd"]  # out-of-range numbers are dropped, never carried into records
 
     receipt: dict[str, Any] = {
         "project_guide_sha256": guide_hashes,
@@ -2323,7 +2383,8 @@ def invoke_seat(
         cleanup=cleanup,
         driver_elapsed_ms=elapsed_ms,
         finished_utc=receipt["finished_utc"],
-        error_kind=_error_kind(status, exit_code, interrupted, reply_text) if status in ("FAILED", "TIMEOUT") else None,
+        error_kind=("driver_error" if settle_failed else _error_kind(status, exit_code, interrupted, reply_text))
+        if status in ("FAILED", "TIMEOUT") else None,
     )
     # 9. Post the response into the seat_bus thread only after the receipt and terminal state are on disk,
     # so a rejected bus message can never strand a finished run in 'started' without a receipt.
@@ -2656,6 +2717,9 @@ def _bus_safe(text: str, vis: str) -> str:
 
 
 def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:
+    if payload.get("error") is not None:
+        # The one CLI error choke point: argument values are never echoed, the rest is redacted.
+        payload = {**payload, "error": safe_cli_error(payload["error"], _CLI_ARGV)}
     if as_json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return code
@@ -3036,10 +3100,10 @@ def wake_seat(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Harmonizer platform-agnostic cross-seat invocation engine.")
+    p = SafeArgumentParser(description="Harmonizer platform-agnostic cross-seat invocation engine.")
     p.add_argument("--root", help="Workspace root containing projects.json")
     p.add_argument("--json", action="store_true")
-    common = argparse.ArgumentParser(add_help=False)
+    common = SafeArgumentParser(add_help=False)
     common.add_argument("--root", default=argparse.SUPPRESS)
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
@@ -3150,6 +3214,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     use_utf8_output()
+    global _CLI_ARGV
+    _CLI_ARGV = list(argv if argv is not None else sys.argv[1:])
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == "bind-workspace":

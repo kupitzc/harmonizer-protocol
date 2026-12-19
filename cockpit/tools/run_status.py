@@ -91,6 +91,12 @@ def _num(value: Any) -> Any:
     return value if math.isfinite(value) and 0 <= value < _MAX_INT else _DROP
 
 
+def bounded_number(value: Any) -> int | float | None:
+    """The shared bounded-number check: a finite, non-negative int or float below 2**53, else None."""
+    out = _num(value)
+    return None if out is _DROP else out
+
+
 def _bool(value: Any) -> Any:
     return value if isinstance(value, bool) else _DROP
 
@@ -191,7 +197,17 @@ def write_status(path: Path, doc: dict[str, Any]) -> bool:
     safe = sanitize_status(doc)
     try:
         with file_lock(path.with_name(path.name + ".lock"), timeout_sec=5.0, stale_sec=30.0):
-            current = _read_json(path)
+            # Only a truly missing file counts as new. A file that exists but cannot be read or
+            # parsed might hold a terminal state, so the write is refused.
+            if path.exists() or path.is_symlink():
+                try:
+                    current = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return False
+                if not isinstance(current, dict):
+                    return False
+            else:
+                current = None
             cur_state = current.get("state") if current is not None else None
             if cur_state in TERMINAL_STATES and safe.get("state") != cur_state:
                 return False

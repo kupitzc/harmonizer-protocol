@@ -291,6 +291,33 @@ def _probe_nvidia_gpu() -> dict[str, Any]:
         return {"available": False}
 
 
+_MAX_LEAF_CHARS = 8000
+
+
+def sanitize_payload(value: Any) -> Any:
+    """The HUD's one outbound choke point: every JSON response (and --json output) passes through it.
+
+    Every string leaf, keys included, is redacted and then clipped; a dict inside a list that still
+    fails the final forbidden check after that is dropped whole.
+    """
+    if isinstance(value, str):
+        return hzm_paths.redact_clip(value, _MAX_LEAF_CHARS, keep="head")
+    if isinstance(value, dict):
+        return {sanitize_payload(str(k)): sanitize_payload(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            clean = sanitize_payload(item)
+            if isinstance(clean, dict):
+                try:
+                    hzm_paths.outbound_gate(clean, "HUD row")
+                except ValueError:
+                    continue
+            out.append(clean)
+        return out
+    return value
+
+
 def _gate_rows(rows: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     """Final outbound gate on HUD rows: a row whose serialized form fails the forbidden check is
     withheld whole (left out), so no field of it can reach the page."""
@@ -339,8 +366,8 @@ def _scan_seat_flags(root: Path) -> list[dict[str, Any]]:
                     "mode": str(data.get("mode") or ""),
                     "role": str(data.get("role") or ""),
                     "depth": depth_val,
-                    "task": str(data.get("task") or data.get("last_action") or "")[:140],
-                    "knows_up_to": str(data.get("knows_up_to") or "")[:140],
+                    "task": hzm_paths.redact_clip(data.get("task") or data.get("last_action") or "", 140, keep="head"),
+                    "knows_up_to": hzm_paths.redact_clip(data.get("knows_up_to") or "", 140, keep="head"),
                     "updated_utc": str(data.get("updated_utc") or ""),
                     "repo_head": str(data.get("repo_head") or ""),
                 }
@@ -359,12 +386,8 @@ def _scan_seat_flags(root: Path) -> list[dict[str, Any]]:
         except ValueError:
             continue
 
-    # Also catch any zone-private seat flags whose repo wasn't in projects.json
-    zone_flags = root / "audit_lane" / "seat_flags"
-    if zone_flags.is_dir():
-        for child in zone_flags.iterdir():
-            if child.is_dir():
-                _collect_dir(child / "seats", child.name)
+    # No fallback scan of zone seat-flag directories: a directory name is not evidence of visibility,
+    # so only registered projects with a non-local effective visibility are read.
 
     phase_rank = {"active": 0, "blocked": 1, "checkpoint": 2, "stopped": 3}
     flags.sort(key=lambda x: (phase_rank.get(x["phase"], 4), -( _ts_epoch(x["updated_utc"]) )))
@@ -454,15 +477,15 @@ def _scan_campaigns(root: Path) -> dict[str, Any]:
                 {
                     "id": str(data.get("id") or p.stem),
                     "repo": hzm_paths.outbound_repo_id(pid),
-                    "title": str(data.get("title") or data.get("summary") or p.stem)[:120],
+                    "title": hzm_paths.redact_clip(data.get("title") or data.get("summary") or p.stem, 120, keep="head"),
                     "status": status,
                     "lane": str(data.get("lane") or "").strip().lower() or None,
                     "owner": str(data.get("owner") or data.get("seat") or data.get("claimed_by") or "open"),
                     "for_seat": str(data.get("for_seat") or "").strip().lower() or None,
                     "needs_review": bool(data.get("needs_review", False)),
-                    "scopes": [str(s) for s in (data.get("scopes") or [])[:4]],
-                    "next_step": str(data.get("next_step") or "")[:140],
-                    "blocked_on": str(data.get("blocked_on") or "")[:140],
+                    "scopes": [hzm_paths.redact_clip(s, 80, keep="head") for s in (data.get("scopes") or [])[:4]],
+                    "next_step": hzm_paths.redact_clip(data.get("next_step") or "", 140, keep="head"),
+                    "blocked_on": hzm_paths.redact_clip(data.get("blocked_on") or "", 140, keep="head"),
                     "updated_utc": str(data.get("updated_utc") or ""),
                 }
             )
@@ -484,7 +507,7 @@ def _scan_campaigns(root: Path) -> dict[str, Any]:
                     at_home_items.append(
                         {
                             "id": f"at-home-{idx}",
-                            "title": clean_txt[:120],
+                            "title": hzm_paths.redact_clip(clean_txt, 120, keep="head"),
                             "source": "AT_HOME_PLANS.md",
                             "status": "manual",
                         }
@@ -717,7 +740,7 @@ def _scan_bus_interchange(root: Path, now: datetime) -> dict[str, Any]:
         fallback_from = parts[3].lower() if len(parts) >= 5 else "seat"
         fallback_utc = datetime.fromtimestamp(st_mtime, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         hdr: dict[str, Any] = {
-            "id": mp.stem[:40],
+            "id": hzm_paths.redact_clip(mp.stem, 40, keep="head"),
             "from": fallback_from,
             "channel": cname,
             "repo": "",
@@ -729,15 +752,15 @@ def _scan_bus_interchange(root: Path, now: datetime) -> dict[str, Any]:
         try:
             raw = json.loads(mp.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                hdr["id"] = str(raw.get("id") or mp.stem)[:40]
-                hdr["from"] = str(raw.get("from") or raw.get("sender") or fallback_from)[:24]
-                hdr["channel"] = str(raw.get("channel") or raw.get("to") or cname)[:40]
+                hdr["id"] = hzm_paths.redact_clip(raw.get("id") or mp.stem, 40, keep="head")
+                hdr["from"] = hzm_paths.redact_clip(raw.get("from") or raw.get("sender") or fallback_from, 24, keep="head")
+                hdr["channel"] = hzm_paths.redact_clip(raw.get("channel") or raw.get("to") or cname, 40, keep="head")
                 hdr["repo"] = hzm_paths.outbound_repo_id(str(raw.get("repo_id") or raw.get("repo") or ""))[:32]
-                hdr["kind"] = str(raw.get("kind") or "note")[:20]
-                hdr["priority"] = str(raw.get("priority") or "normal")[:12]
+                hdr["kind"] = hzm_paths.redact_clip(raw.get("kind") or "note", 20, keep="head")
+                hdr["priority"] = hzm_paths.redact_clip(raw.get("priority") or "normal", 12, keep="head")
                 subj = str(raw.get("subject") or "").strip()
                 if subj:
-                    hdr["subject"] = subj[:100]
+                    hdr["subject"] = hzm_paths.redact_clip(subj, 100, keep="head")
                 if raw.get("utc") or raw.get("created_utc"):
                     hdr["utc"] = str(raw.get("utc") or raw.get("created_utc"))
         except (OSError, ValueError):
@@ -849,7 +872,7 @@ def format_triad_dense(triad: dict[str, Any]) -> str:
     if sh_seats:
         wake_bits = [f"{k}={v.get('state')}({v.get('active_driver')})" for k, v in sh_seats.items()]
         lines.append(f"  * [wake] {' | '.join(wake_bits)}")
-    return "\n".join(lines)
+    return hzm_paths.redact_secrets("\n".join(lines))  # CLI text output passes the same redaction
 
 
 def _build_orchestration_triad(
@@ -1084,7 +1107,7 @@ def _build_signal_graph(
                 "depth": depth,
                 "depth_source": depth_source,
                 "repo_id": repo_id,
-                "task": task[:72],
+                "task": hzm_paths.redact_clip(task, 72, keep="head"),
                 "color": col,
                 "activity": act,
                 "updated_utc": str(s.get("updated_utc") or ""),
@@ -2807,14 +2830,21 @@ def make_handler(
     html_bytes = HUD_HTML.replace("__CSRF_TOKEN__", csrf_token).encode("utf-8")
 
     class _HUDHandler(http.server.BaseHTTPRequestHandler):
-        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        def _write_body(self, code: int, content_type: str, raw: bytes) -> None:
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            # Every JSON endpoint leaves through sanitize_payload (the one outbound choke point).
+            self._write_body(code, "application/json",
+                             json.dumps(sanitize_payload(payload), ensure_ascii=False).encode("utf-8"))
+
+        def _send_text(self, code: int, content_type: str, text: str) -> None:
+            self._write_body(code, content_type, hzm_paths.redact_secrets(text).encode("utf-8"))
 
         def _check_host(self) -> bool:
             if not _is_allowed_host_header(self.headers.get("Host")):
@@ -2827,12 +2857,7 @@ def make_handler(
                 return
             path = urllib.parse.urlsplit(self.path).path
             if path in ("/", "/index.html"):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(html_bytes)))
-                self.end_headers()
-                self.wfile.write(html_bytes)
+                self._write_body(200, "text/html", html_bytes)  # static page shell; data comes via /api
                 return
             if path == "/api/health":
                 self._send_json(
@@ -2856,13 +2881,7 @@ def make_handler(
                 tel = collect_telemetry(root, cache=cache)
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 if qs.get("format", [""])[0].lower() == "text":
-                    raw_txt = (str(tel["triad"].get("dense_summary") or "") + "\n").encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/plain; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(raw_txt)))
-                    self.end_headers()
-                    self.wfile.write(raw_txt)
+                    self._send_text(200, "text/plain", str(tel["triad"].get("dense_summary") or "") + "\n")
                     return
                 self._send_json(
                     200,
@@ -2875,13 +2894,7 @@ def make_handler(
                 return
             if path == "/api/alloc.md":
                 snap = alloc_watch.write_live_snapshot(root)
-                raw_md = str(snap.get("markdown") or "").encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/markdown; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(raw_md)))
-                self.end_headers()
-                self.wfile.write(raw_md)
+                self._send_text(200, "text/markdown", str(snap.get("markdown") or ""))
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -2939,7 +2952,7 @@ def make_handler(
                 platform = str(body.get("platform") or "").strip()
                 pct = float(body.get("remaining_pct"))
                 reset_h = body.get("reset_in_hours")
-                note = str(body.get("note") or "").strip()[:120]
+                note = hzm_paths.redact_clip(str(body.get("note") or "").strip(), 120, keep="head")
                 res = alloc_watch.set_anchor(
                     root,
                     platform=platform,
@@ -3577,13 +3590,13 @@ def main(argv: list[str] | None = None) -> int:
     root = hzm_paths.discover_root(args.root)
 
     if args.once:
-        print(json.dumps(collect_telemetry(root), indent=2, ensure_ascii=False))
+        print(json.dumps(sanitize_payload(collect_telemetry(root)), indent=2, ensure_ascii=False))
         return 0
 
     if args.triad:
         tel = collect_telemetry(root)
         if args.as_json:
-            print(json.dumps({"utc": tel["utc"], "workspace_name": tel["workspace_name"], "triad": tel["triad"]}, indent=2, ensure_ascii=False))
+            print(json.dumps(sanitize_payload({"utc": tel["utc"], "workspace_name": tel["workspace_name"], "triad": tel["triad"]}), indent=2, ensure_ascii=False))
         else:
             print(tel["triad"]["dense_summary"])
         return 0

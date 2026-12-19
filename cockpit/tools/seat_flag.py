@@ -28,7 +28,9 @@ PACKET_VOLATILE_KEYS = frozenset({"generated_utc", "packet_sha256"})
 
 COMMIT_RE = re.compile(r"[a-fA-F0-9]{4,64}")
 # Identifier patterns and forbidden-content patterns come from hzm_paths only (one source of truth).
-from hzm_paths import SEAT_RE
+from hzm_paths import SEAT_RE, SafeArgumentParser, safe_cli_error
+
+_CLI_ARGV: list[str] = []
 
 # Operating modes and roles use the protocol's names (SPEC.md three modes,
 # zone-mission-lock owner_role, cross_invoke roles). Aliases accept the team's words.
@@ -523,7 +525,7 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
         if value is not None and norm is not None:
             value = norm(value)
         if field == "parent_run" and value is not None and not RUN_REF_RE.fullmatch(value):
-            raise ValueError(f"Invalid parent run reference {value!r}")
+            raise ValueError("Invalid parent run reference (pattern).")
         if value is not None:
             record[field] = value
     nxt = _next_node(args, previous)
@@ -1818,6 +1820,9 @@ def _print_next(nxt: dict | None, label: str, matches: list[str] | None = None) 
 
 
 def _emit(payload: dict, as_json: bool, code: int) -> int:
+    if payload.get("error") is not None:
+        # The one CLI error choke point: argument values are never echoed, the rest is redacted.
+        payload = {**payload, "error": safe_cli_error(payload["error"], _CLI_ARGV)}
     if as_json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return code
@@ -2152,13 +2157,13 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Harmonizer seat checkpoints and project pickup.")
+    p = SafeArgumentParser(description="Harmonizer seat checkpoints and project pickup.")
     p.add_argument("--root", help="Workspace root containing projects.json")
     p.add_argument("--json", action="store_true")
-    common = argparse.ArgumentParser(add_help=False)
+    common = SafeArgumentParser(add_help=False)
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     common.add_argument("--root", default=argparse.SUPPRESS)
-    target = argparse.ArgumentParser(add_help=False, parents=[common])
+    target = SafeArgumentParser(add_help=False, parents=[common])
     target.add_argument(
         "--seat", default=os.environ.get("HZM_SEAT"), required=not os.environ.get("HZM_SEAT")
     )
@@ -2303,6 +2308,8 @@ def _use_utf8_output() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _use_utf8_output()
+    global _CLI_ARGV
+    _CLI_ARGV = list(argv if argv is not None else sys.argv[1:])
     args = build_parser().parse_args(argv)
     handlers = {"pickup": cmd_pickup, "status": cmd_status}
     try:

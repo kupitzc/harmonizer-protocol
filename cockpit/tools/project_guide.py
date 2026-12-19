@@ -179,12 +179,28 @@ def _binding(path: Path, project: str) -> dict:
     return data
 
 
-def _locations(root: Path, project: str, mirror: Path, sources: dict) -> tuple[Path, dict]:
+def _locations(root: Path, project: str, mirror: Path, sources: dict,
+               projects: dict | None = None) -> tuple[Path, dict]:
+    """``projects`` is the caller's validated registry snapshot (hzm_paths.ProjectIndex); with it the
+    registry is not read again and local-only restrictions come from the canonical path table."""
     _guard(root / "projects.json")
-    registry = load_manifest(root)
-    matches = [row for row in registry if row["id"] == project]
-    if len(matches) != 1 or is_local_only(matches[0]):
-        raise ValueError("Select a registered project eligible for a private Git mirror.")
+    if projects is not None:
+        import hzm_paths
+
+        idx = hzm_paths.ensure_index(projects)
+        row = idx.get(project)
+        if row is None or idx.effective_visibility(Path(row["path"])) == "local_only":
+            raise ValueError("Select a registered project eligible for a private Git mirror.")
+        registry = [{"id": pid, "path": r.get("registry_path", r["path"]), "visibility": r["visibility"]}
+                    for pid, r in idx.items()]
+        registry += [{"id": "", "path": str(p), "visibility": "local_only"}
+                     for p, v in idx.path_visibility.items() if v == "local_only"]
+        matches = [r for r in registry if r["id"] == project]
+    else:
+        registry = load_manifest(root)
+        matches = [row for row in registry if row["id"] == project]
+        if len(matches) != 1 or is_local_only(matches[0]):
+            raise ValueError("Select a registered project eligible for a private Git mirror.")
     root = root.absolute()
     source_dir = root / matches[0]["path"]
     output = mirror / "projects" / project
@@ -214,7 +230,7 @@ def _source_docs(paths: dict[str, Path]) -> dict[str, bytes]:
     return {role: _document(path) for role, path in paths.items()}
 
 
-def load_project_guide(root: Path, project_id: str) -> dict | None:
+def load_project_guide(root: Path, project_id: str, projects: dict | None = None) -> dict | None:
     """Return verified context, None for an unbound project, or fail on stale state."""
     if project_id == GLOBAL_REPO_ID:
         return None
@@ -223,7 +239,7 @@ def load_project_guide(root: Path, project_id: str) -> dict | None:
         return None
     data = _binding(binding, project_id)
     mirror = Path(data["mirror"])
-    source_dir, paths = _locations(root, project_id, mirror, data["sources"])
+    source_dir, paths = _locations(root, project_id, mirror, data["sources"], projects)
     if source_dir != Path(data["project_path"]):
         raise ValueError("Project location changed. Register the guides again.")
     docs = _source_docs(paths)

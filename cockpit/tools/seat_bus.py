@@ -692,8 +692,9 @@ def read_message_or_thread(
     msg_id: str,
     channel: str | None = None,
     thread: bool = False,
+    resolved: tuple[str, Path, str] | None = None,
 ) -> dict[str, Any]:
-    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    repo_id, repo_path, vis = resolved if resolved is not None else resolve_repo(root, repo_arg)
     ch_root, placement = channels_root(root, repo_id, repo_path, vis)
     msg_path, msg = _find_message(ch_root, msg_id, channel=channel)
     if not thread:
@@ -932,9 +933,11 @@ def list_channels(root: Path, *, repo_arg: str | None, seat: str | None = None) 
     }
 
 
-def export_packet(root: Path, *, repo_arg: str | None, msg_id: str, channel: str | None = None) -> str:
+def export_packet(root: Path, *, repo_arg: str | None, msg_id: str, channel: str | None = None,
+                  resolved: tuple[str, Path, str] | None = None) -> str:
     """Format-agnostic copy-paste bridge packet for web/desktop seats with no local CLI."""
-    rec = read_message_or_thread(root, repo_arg=repo_arg, msg_id=msg_id, channel=channel, thread=False)
+    rec = read_message_or_thread(root, repo_arg=repo_arg, msg_id=msg_id, channel=channel, thread=False,
+                                 resolved=resolved)
     m = rec["message"]
     reply_template = {
         "schema_version": REPLY_PACKET_SCHEMA,
