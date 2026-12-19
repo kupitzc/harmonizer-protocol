@@ -462,9 +462,12 @@ def list_inbox(
     include_global: bool = False,
     include_superseded: bool = False,
     brief: bool = False,
+    resolved: tuple[str, Path, str] | None = None,
 ) -> dict[str, Any]:
+    """``resolved`` is a (repo_id, repo_path, effective visibility) triple from a caller's registry
+    snapshot; passing it skips the registry read so one boot reads projects.json once."""
     target = clean_seat(seat)
-    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
+    repo_id, repo_path, vis = resolved if resolved is not None else resolve_repo(root, repo_arg)
     scopes: list[tuple[str, Path, str]] = []
     ch_root, placement = channels_root(root, repo_id, repo_path, vis)
     scopes.append((repo_id, ch_root, placement))

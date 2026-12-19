@@ -17,8 +17,11 @@ Readers (``hzm runs``, the cockpit HUD) only read files; they never touch a runn
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
+import re
 import threading
 import time
 from datetime import UTC, datetime
@@ -26,9 +29,9 @@ from pathlib import Path
 from typing import Any
 
 from hzm_paths import (
+    _identifier_is_clean,
     atomic_write_json,
     has_forbidden_text,
-    redact_clip,
     redact_secrets,
     runs_dir,
     utc_now_str,
@@ -46,19 +49,83 @@ RECEIPT_TO_STATE = {
     "DISPATCHED_ASYNC": "dispatched_async",
 }
 ERROR_KINDS = ("timeout", "interrupted", "driver_exit", "driver_error", "no_reply", "policy_refusal")
-MAX_FIELD_CHARS = 160
 
-# The only keys status.json may hold. Values must be str/int/float/bool/None (strings are clipped
-# and redacted); "history" and "cleanup" have fixed inner shapes.
-_SCALAR_KEYS = frozenset({
-    "schema_version", "run_id", "from_seat", "to_seat", "repo_id", "role", "mode", "driver", "channel",
-    "request_msg_id", "reply_msg_id", "timeout_sec", "started_utc", "heartbeat_sec", "state", "heartbeats",
-    "heartbeat_utc", "elapsed_sec", "updated_utc", "pid", "kill_scope", "contained", "output_bytes",
-    "output_lines", "last_output_utc", "receipt_status", "exit_code", "driver_elapsed_ms", "finished_utc",
-    "error_kind", "bus_rejected", "withheld",
-    *(f"{st}_utc" for st in (*ACTIVE_STATES, *TERMINAL_STATES)),
-})
-_CLEANUP_KEYS = ("ok", "scope", "contained", "main_exited", "tree_verified")
+_DROP = object()
+_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?$")
+RUN_ID_RE = re.compile(r"^run_\d{8}T\d{6}Z_[a-z0-9][a-z0-9_-]{0,63}_to_[a-z0-9][a-z0-9_-]{0,63}_[0-9a-f]{8}$")
+_ID_RE = re.compile(r"^[a-z0-9_][a-z0-9._-]{0,127}$")
+_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+SUMMARY_STATES = (*ACTIVE_STATES, *TERMINAL_STATES, "stale", "unknown", "empty")
+KILL_SCOPES = ("job", "taskkill", "pgid")
+_MAX_INT = 2**53
+
+
+def _clean_id(value: Any, pattern: re.Pattern[str] = _ID_RE) -> Any:
+    """IDs are pattern-checked and forbidden-content-checked; anything else is dropped, never echoed."""
+    if isinstance(value, str) and pattern.fullmatch(value) and _identifier_is_clean(value):
+        return value
+    return _DROP
+
+
+def _enum(*allowed: Any):
+    def check(value: Any) -> Any:
+        return value if isinstance(value, str) and value in allowed else _DROP
+    return check
+
+
+def _int(*, signed: bool = False):
+    def check(value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return _DROP
+        return value if (signed or value >= 0) and abs(value) < _MAX_INT else _DROP
+    return check
+
+
+def _num(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        return _DROP
+    return value if value < _MAX_INT else _DROP
+
+
+def _bool(value: Any) -> Any:
+    return value if isinstance(value, bool) else _DROP
+
+
+def _ts(value: Any) -> Any:
+    return value if isinstance(value, str) and _ISO_RE.fullmatch(value) else _DROP
+
+
+def _run_id(value: Any) -> Any:
+    return _clean_id(value, RUN_ID_RE)
+
+
+def _token(value: Any) -> Any:
+    return _clean_id(value, _TOKEN_RE)
+
+
+# The only keys status.json (and a summary row) may hold, each with its type/enum check. A value that
+# fails its check is dropped on its own; the rest of the document survives.
+_FIELD_CHECKS: dict[str, Any] = {
+    "schema_version": _enum(STATUS_SCHEMA),
+    "run_id": _run_id,
+    "from_seat": _clean_id, "to_seat": _clean_id, "repo_id": _clean_id, "channel": _clean_id,
+    "request_msg_id": _clean_id, "reply_msg_id": _clean_id,
+    "role": _token, "mode": _token, "driver": _token,
+    "state": _enum(*SUMMARY_STATES),
+    "receipt_status": _enum(*RECEIPT_TO_STATE),
+    "error_kind": _enum(*ERROR_KINDS),
+    "kill_scope": _enum(*KILL_SCOPES),
+    "withheld": _enum("forbidden_text"),
+    "timeout_sec": _int(), "heartbeats": _int(), "pid": _int(), "output_bytes": _int(),
+    "output_lines": _int(), "driver_elapsed_ms": _int(), "exit_code": _int(signed=True),
+    "heartbeat_sec": _num, "elapsed_sec": _num,
+    "contained": _bool, "bus_rejected": _bool, "active": _bool, "has_status": _bool,
+    "started_utc": _ts, "heartbeat_utc": _ts, "updated_utc": _ts, "last_output_utc": _ts, "finished_utc": _ts,
+    **{f"{st}_utc": _ts for st in (*ACTIVE_STATES, *TERMINAL_STATES)},
+}
+_CLEANUP_CHECKS: dict[str, Any] = {"ok": _bool, "scope": _enum(*KILL_SCOPES), "contained": _bool,
+                                   "main_exited": _bool, "tree_verified": _bool}
+_STATUS_ONLY_KEYS = frozenset({"active", "has_status"})
 
 
 def redact_text(text: Any) -> str:
@@ -66,39 +133,64 @@ def redact_text(text: Any) -> str:
     return redact_secrets(text)
 
 
-def _scalar(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    return redact_clip(str(value), MAX_FIELD_CHARS, keep="head")
-
-
-def sanitize_status(doc: dict[str, Any]) -> dict[str, Any]:
-    """The single choke point for status documents (used on every write and every read)."""
+def _typed(doc: dict[str, Any], checks: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in doc.items():
-        if key in _SCALAR_KEYS and not isinstance(value, (dict, list)):
-            out[key] = _scalar(value)
-        elif key == "history" and isinstance(value, list):
-            out[key] = [{"state": _scalar(h.get("state")), "utc": _scalar(h.get("utc"))}
-                        for h in value if isinstance(h, dict)]
-        elif key == "cleanup" and isinstance(value, dict):
-            out[key] = {k: _scalar(value.get(k)) for k in _CLEANUP_KEYS if k in value}
-    if has_forbidden_text(json.dumps(out, ensure_ascii=False)):
-        # Fail closed: nothing that still matches a forbidden pattern ever reaches disk or a reader.
-        return {"schema_version": STATUS_SCHEMA, "state": out.get("state") if out.get("state") in
-                (*ACTIVE_STATES, *TERMINAL_STATES) else "unknown", "withheld": "forbidden_text"}
+        check = checks.get(key)
+        if check is None or value is None:
+            if check is not None:
+                out[key] = None
+            continue
+        val = check(value)
+        if val is not _DROP:
+            out[key] = val
     return out
 
 
-def write_status(path: Path, doc: dict[str, Any]) -> None:
-    """The only function that writes status.json."""
+def sanitize_status(doc: dict[str, Any]) -> dict[str, Any]:
+    """The single choke point for status documents (used on every write and every read).
+
+    Allowlisted keys only, each type- and enum-checked; a bad value drops that key, not the document.
+    Strings are only ever IDs, enums or ISO timestamps, so no free text can pass.
+    """
+    if not isinstance(doc, dict):
+        return {"schema_version": STATUS_SCHEMA, "state": "unknown"}
+    out = _typed({k: v for k, v in doc.items() if k not in _STATUS_ONLY_KEYS}, _FIELD_CHECKS)
+    hist = doc.get("history")
+    if isinstance(hist, list):
+        out["history"] = [h for h in (_typed(x, {"state": _FIELD_CHECKS["state"], "utc": _ts})
+                                      for x in hist[:64] if isinstance(x, dict)) if h.get("state")]
+    cleanup = doc.get("cleanup")
+    if isinstance(cleanup, dict):
+        out["cleanup"] = _typed(cleanup, _CLEANUP_CHECKS)
+    if has_forbidden_text(json.dumps(out, ensure_ascii=False)):
+        # Belt and braces: unreachable with the typed checks above, kept as a final fail-closed gate.
+        return {"schema_version": STATUS_SCHEMA, "state": out.get("state", "unknown"), "withheld": "forbidden_text"}
+    return out
+
+
+def withhold_run_id(name: str) -> str:
+    """A run directory name that is not a well-formed, clean run ID is shown only as a hash."""
+    if _run_id(name) is not _DROP:
+        return name
+    return "<withheld:" + hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:12] + ">"
+
+
+def write_status(path: Path, doc: dict[str, Any]) -> bool:
+    """The only function that writes status.json. Terminal states are final: a write that would move
+    a terminal status back to an active state is refused (returns False)."""
     safe = sanitize_status(doc)
+    current = _read_json(path)
+    if (current is not None and current.get("state") in TERMINAL_STATES
+            and safe.get("state") not in TERMINAL_STATES):
+        return False
     for _ in range(3):
         try:
             atomic_write_json(path, safe)
-            return
+            return True
         except OSError:  # Windows: a reader may briefly hold the file open.
             time.sleep(0.05)
+    return False
 
 
 def heartbeat_interval() -> float:
@@ -165,6 +257,8 @@ class RunTracker:
     def set(self, state: str | None = None, **fields: Any) -> None:
         with self._lock:
             now = utc_now_str()
+            if self.doc.get("state") in TERMINAL_STATES and state is not None and state not in TERMINAL_STATES:
+                return  # terminal is final: a late heartbeat or output scan never reopens a finished run
             if state and state != self.doc.get("state"):
                 self.doc["state"] = state
                 self.doc["history"].append({"state": state, "utc": now})
@@ -221,7 +315,7 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
         "to_seat": src.get("to_seat"),
         "repo_id": src.get("repo_id"),
         "role": src.get("role"),
-        "driver": src.get("driver") or (src.get("adapter") or {}).get("driver"),
+        "driver": src.get("driver") or (src.get("adapter") if isinstance(src.get("adapter"), dict) else {}).get("driver"),
         "timeout_sec": src.get("timeout_sec"),
         "channel": src.get("channel"),
         "started_utc": src.get("started_utc") or request.get("started_utc"),
@@ -232,6 +326,10 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
         "error_kind": (status or {}).get("error_kind"),
         "has_status": status is not None,
     }
+    # Type-check before any arithmetic: a legacy receipt/request with a malformed field loses that field only.
+    out = _typed(out, _FIELD_CHECKS)
+    for key in ("timeout_sec", "started_utc", "heartbeat_utc"):
+        out.setdefault(key, None)
     if status is not None:
         state = str(status.get("state") or "unknown")
     elif receipt is not None:
@@ -243,13 +341,15 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
     # A receipt is final even if a crash left status.json mid-flight.
     if receipt is not None and state in ACTIVE_STATES:
         state = RECEIPT_TO_STATE.get(str(receipt.get("status")), state)
-    if receipt is not None and isinstance(receipt.get("elapsed_ms"), (int, float)):
+    if receipt is not None and _num(receipt.get("elapsed_ms")) is not _DROP:
         elapsed = float(receipt["elapsed_ms"]) / 1000.0
     elif state in ACTIVE_STATES:
         started = _parse_utc(out["started_utc"])
         elapsed = max(0.0, now - started) if started else float((status or {}).get("elapsed_sec") or 0.0)
     else:
         elapsed = float((status or {}).get("elapsed_sec") or 0.0)
+    if not math.isfinite(elapsed):
+        elapsed = 0.0
     out["elapsed_sec"] = round(elapsed, 1)
     if receipt is not None:
         out["exit_code"] = receipt.get("exit_code")
@@ -260,15 +360,25 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
         timeout = float(out["timeout_sec"] or 0)
         quiet = (now - last_beat) if last_beat else elapsed
         # Judge staleness by the writer's interval (stored in status.json), not the reader's setting.
-        try:
-            beat = float((status or {}).get("heartbeat_sec") or DEFAULT_HEARTBEAT_SEC)
-        except (TypeError, ValueError):
-            beat = DEFAULT_HEARTBEAT_SEC
+        beat = float((status or {}).get("heartbeat_sec") or DEFAULT_HEARTBEAT_SEC)
         if quiet > 3 * beat and elapsed > timeout + 60:
             state = "stale"
     out["state"] = state
     out["active"] = state in ACTIVE_STATES
-    return {k: (_scalar(v) if not isinstance(v, (dict, list)) else None) for k, v in out.items()}
+    # Same typed checks as status.json (legacy receipts/requests included); run_id is hashed if malformed.
+    row = _typed(out, _FIELD_CHECKS)
+    row["run_id"] = withhold_run_id(run_dir.name)
+    row.setdefault("state", "unknown")
+    row.setdefault("active", False)
+    return row
+
+
+def _safe_summary(run_dir: Path, now: float) -> dict[str, Any]:
+    """One malformed run can never take the whole listing down: it degrades to an 'unknown' row."""
+    try:
+        return summarize_run(run_dir, now)
+    except Exception:  # noqa: BLE001 - a reader must survive any file content; the row says 'unknown'.
+        return {"run_id": withhold_run_id(run_dir.name), "state": "unknown", "active": False, "has_status": False}
 
 
 def _run_dirs(root: Path) -> list[Path]:
@@ -286,7 +396,7 @@ def list_active_runs(root: Path, *, include_stale: bool = False) -> list[dict[st
     for d in _run_dirs(root):
         if (d / "receipt.json").exists() or not (d / "status.json").exists():
             continue
-        row = summarize_run(d, now)
+        row = _safe_summary(d, now)
         if row["active"] or (include_stale and row["state"] == "stale"):
             out.append(row)
     return out
@@ -296,7 +406,7 @@ def list_runs(root: Path, *, limit: int = 15, active_only: bool = False) -> list
     if active_only:
         return list_active_runs(root)[:limit]
     now = time.time()
-    return [summarize_run(d, now) for d in _run_dirs(root)[:limit]]
+    return [_safe_summary(d, now) for d in _run_dirs(root)[:limit]]
 
 
 def _fmt_secs(val: Any) -> str:
@@ -339,11 +449,11 @@ def format_run_detail(row: dict[str, Any], status: dict[str, Any] | None) -> str
 
 
 def read_status(root: Path, run_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    if not run_id.startswith("run_") or any(c in run_id for c in "/\\") or ".." in run_id:
-        raise ValueError(f"Invalid run_id {run_id!r}")
+    if _run_id(run_id) is _DROP:
+        raise ValueError("Invalid run_id (expected run_<UTC>_<seat>_to_<seat>_<hex8>, clean IDs only)")
     run_dir = runs_dir(root) / run_id
     if not run_dir.is_dir():
-        raise ValueError(f"No run directory for {run_id!r}")
+        raise ValueError(f"No run directory for {run_id}")
     status = _read_json(run_dir / "status.json")
     return summarize_run(run_dir), (sanitize_status(status) if status is not None else None)
 
@@ -351,6 +461,7 @@ def read_status(root: Path, run_id: str) -> tuple[dict[str, Any], dict[str, Any]
 __all__ = [
     "ACTIVE_STATES",
     "RECEIPT_TO_STATE",
+    "RUN_ID_RE",
     "STATUS_SCHEMA",
     "TERMINAL_STATES",
     "RunTracker",
@@ -364,5 +475,6 @@ __all__ = [
     "redact_text",
     "sanitize_status",
     "summarize_run",
+    "withhold_run_id",
     "write_status",
 ]

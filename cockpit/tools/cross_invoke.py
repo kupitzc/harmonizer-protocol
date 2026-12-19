@@ -69,11 +69,13 @@ from hzm_paths import (
     atomic_write_json,
     check_safe_text,
     clean_channel,
+    clean_repo_id,
     clean_seat,
     discover_root,
     is_local_only_path,
     load_projects_index,
     redact_clip,
+    redact_secrets,
     runs_dir,
     use_utf8_output,
     utc_compact_str,
@@ -176,11 +178,12 @@ def _resolve_repo_cached(
         path = Path(row["path"])
         return key, path, "local_only" if is_local_only_path(path, projects) else row["visibility"]
     if not candidate.is_dir():
-        raise ValueError(f"Unknown project {repo_arg!r}. Check --root and projects.json.")
+        raise ValueError(f"Unknown project {redact_secrets(repo_arg)!r}. Check --root and projects.json.")
     name = re.sub(r"[^a-z0-9._-]+", "-", candidate.name.lower()).strip("-.") or "workspace"
     digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
     visibility = "local_only" if is_local_only_path(candidate, projects) else "zone_only"
-    return f"{name[:48]}-{digest}", candidate, visibility
+    # A derived ID is validated like a registered one before any run/channel/message ID is composed from it.
+    return clean_repo_id(f"{name[:48]}-{digest}"), candidate, visibility
 
 
 def workspace_binding() -> Path:
@@ -1706,6 +1709,8 @@ def invoke_seat(
     # 1. Resolve repo visibility & privacy boundaries (load projects.json at most once)
     projects_idx = projects if projects is not None else load_projects_index(root)
     repo_id, repo_path, vis = _resolve_repo_cached(root, repo_arg, projects_idx)
+    if repo_id != GLOBAL_REPO_ID:
+        repo_id = clean_repo_id(repo_id)  # refuse before any ID, path or message is composed from it
     eff_cwd = cwd_override.resolve() if cwd_override else repo_path
     if not eff_cwd.is_dir():
         raise ValueError(f"Working directory does not exist: {eff_cwd}")
@@ -1796,9 +1801,9 @@ def invoke_seat(
     run_id = f"run_{utc_compact_str()}_{caller}_to_{target}_{uuid.uuid4().hex[:8]}"
     prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
-    ch_name = clean_channel(channel) if channel else (
+    ch_name = clean_channel(channel if channel else (
         f"swarm--{swarm_id}" if swarm_id else f"dm--{'--'.join(sorted((caller, target)))}"
-    )
+    ))
     eff_subject = (subject or f"{role}: {prompt.strip().splitlines()[0][:72]}").strip()
     owned_list = [str(f).strip() for f in (owned_files or []) if str(f).strip()]
     coords_list = list(coords or [])
@@ -2314,15 +2319,14 @@ def invoke_seat(
             body_to_post = f"[{status} exit={exit_code}]\n{error_text}\n\n{reply_text}"
         else:
             body_to_post = f"[{status} exit={exit_code}]\n{error_text}"
-        # Redact any accidental personal user path from raw CLI stderr before posting to Git-tracked channel
-        safe_body = _redact_for_channel(body_to_post) if vis in ("private", "commercial") else body_to_post
+        safe_body = _bus_safe(body_to_post, vis)
         try:
             posted = seat_bus.send_message(
                 root,
                 repo_arg=repo_id,
                 from_seat=target,
                 to_seats=[caller],
-                subject=f"Re: {eff_subject}",
+                subject=_bus_safe(f"Re: {eff_subject}", vis),
                 body=safe_body,
                 channel=ch_name,
                 kind=reply_kind,
@@ -2604,8 +2608,8 @@ def _post_started_note(
             repo_arg=repo_id,
             from_seat=target,
             to_seats=[caller],
-            subject=f"Started: {subject}"[:200],
-            body=body,
+            subject=_bus_safe(f"Started: {subject}", vis)[:200],
+            body=_bus_safe(body, vis),
             channel=channel,
             kind="system",
             priority="low",
@@ -2619,17 +2623,13 @@ def _post_started_note(
         pass  # A status note must never fail the call itself.
 
 
-def _redact_for_channel(text: str) -> str:
-    cleaned = re.sub(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s]+", "<USER_HOME>", text, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^/\s]+", "<USER_HOME>", cleaned)
-    cleaned = re.sub(r"local_private", "<LOCAL_PRIVATE>", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(
-        r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})\b",
-        "<REDACTED_TOKEN>",
-        cleaned,
-    )
-    cleaned = re.sub(r"BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY", "BEGIN <REDACTED_KEY>", cleaned)
-    return cleaned
+def _bus_safe(text: str, vis: str) -> str:
+    """The one choke point for driver-derived text posted to a channel.
+
+    Uses the same pattern table and escape folding as the bus write gate, so anything the gate would
+    refuse is masked instead (for every visibility; local-only stores keep home paths, as the gate allows).
+    """
+    return redact_secrets(text, keep_local_paths=(vis == "local_only"))
 
 
 def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:

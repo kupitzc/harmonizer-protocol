@@ -951,11 +951,11 @@ def test_live_status_lifecycle_bus_note_and_runs_listing(
 def test_runs_summary_handles_legacy_and_stale_runs(tmp_path: Path) -> None:
     root = _make_workspace(tmp_path)
     runs = root / ".hzm" / "runs"
-    legacy = runs / "run_20261201T000000_000000Z_neon_to_mira_aaaaaaaa"
+    legacy = runs / "run_20261201T000000Z_neon_to_mira_aaaaaaaa"
     legacy.mkdir(parents=True)
     (legacy / "receipt.json").write_text(json.dumps({"status": "TIMEOUT", "from_seat": "neon", "to_seat": "mira",
                                                      "timeout_sec": 300, "elapsed_ms": 300500}), encoding="utf-8")
-    stale = runs / "run_20261202T000000_000000Z_neon_to_mira_bbbbbbbb"
+    stale = runs / "run_20261202T000000Z_neon_to_mira_bbbbbbbb"
     stale.mkdir()
     (stale / "status.json").write_text(json.dumps({"state": "working", "timeout_sec": 60,
                                                    "started_utc": "2026-12-02T00:00:00Z",
@@ -1545,19 +1545,19 @@ def test_active_scan_is_not_crowded_out_and_staleness_uses_writer_interval(
     root = _make_workspace(tmp_path)
     runs = root / ".hzm" / "runs"
     now = run_status.utc_now_str()
-    active = runs / "run_20261201T000000Z_claude_to_mira_activeee"
+    active = runs / "run_20261201T000000Z_claude_to_mira_acceeeee"
     active.mkdir(parents=True)
     (active / "status.json").write_text(json.dumps({
         "state": "working", "timeout_sec": 900, "started_utc": now, "heartbeat_utc": now, "heartbeat_sec": 30,
     }), encoding="utf-8")
     for i in range(61):
-        d = runs / f"run_20261218T{i:06d}Z_neon_to_mira_done{i:04d}"
+        d = runs / f"run_20261218T{i:06d}Z_neon_to_mira_d0e0{i:04d}"
         d.mkdir()
         (d / "receipt.json").write_text(json.dumps({"status": "COMPLETED", "elapsed_ms": 1}), encoding="utf-8")
     assert [r["run_id"] for r in run_status.list_runs(root, active_only=True)] == [active.name]
     # Writer beat every 600s; last beat 20 min ago is within 3 intervals, so not stale under a 0.3s reader.
     monkeypatch.setenv("HZM_CALL_HEARTBEAT_SEC", "0.3")
-    slow_writer = runs / "run_20261101T000000Z_claude_to_mira_slowbeat"
+    slow_writer = runs / "run_20261101T000000Z_claude_to_mira_5108bea7"
     slow_writer.mkdir()
     (slow_writer / "status.json").write_text(json.dumps({
         "state": "working", "timeout_sec": 60, "started_utc": "2026-11-01T00:00:00Z",
@@ -1565,7 +1565,7 @@ def test_active_scan_is_not_crowded_out_and_staleness_uses_writer_interval(
     }), encoding="utf-8")
     assert run_status.summarize_run(slow_writer)["state"] == "working"
     monkeypatch.setenv("HZM_CALL_HEARTBEAT_SEC", "3600")
-    fast_writer = runs / "run_20261101T000001Z_claude_to_mira_fastbeat"
+    fast_writer = runs / "run_20261101T000001Z_claude_to_mira_fa57bea7"
     fast_writer.mkdir()
     (fast_writer / "status.json").write_text(json.dumps({
         "state": "working", "timeout_sec": 60, "started_utc": "2026-11-01T00:00:00Z",
@@ -1763,7 +1763,8 @@ def test_token_in_channel_never_reaches_status_json(tmp_path: Path) -> None:
 
 
 def test_status_writer_fails_closed_when_redaction_cannot_clear_a_field(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(run_status, "redact_clip", lambda text, limit, keep="head": str(text))  # Simulate a gap.
+    # Simulate a gap in a typed check: the final gate must still withhold the document.
+    monkeypatch.setitem(run_status._FIELD_CHECKS, "channel", lambda v: v)
     path = tmp_path / "status.json"
     run_status.write_status(path, {"state": "working", "channel": "C:\\Users\\bobsecret\\x"})
     doc = json.loads(path.read_text(encoding="utf-8"))

@@ -137,7 +137,12 @@ def _parse_project_spec(raw: str, root: Path, visibility: str) -> dict[str, Any]
         path_text = raw_path.strip()
     else:
         path_text = text
-        pid = hzm_paths.clean_slug(Path(path_text).name or "project", "project")
+        try:
+            pid = hzm_paths.clean_slug(Path(path_text).name or "project", "project")
+        except ValueError:
+            # The folder name itself is not a usable ID (pattern or forbidden content, e.g. a
+            # reserved word); the value is not echoed.
+            raise ValueError("Folder name cannot be used as a project ID; pass ID=PATH instead.") from None
 
     p = Path(path_text).expanduser()
     resolved = (root / p).resolve() if not p.is_absolute() else p.resolve()
@@ -437,7 +442,7 @@ def _collect_interactive_args(
     if not loc:
         loc_raw = _prompt_line(
             "5) Local-only sensitive vault folder (never Git; or 'none' to skip)",
-            "local_private",
+            "vault=local_private",
         )
         if loc_raw.lower() != "none":
             loc = [x.strip() for x in loc_raw.split(",") if x.strip()]
@@ -716,7 +721,7 @@ def main(argv: list[str] | None = None) -> int:
         vault = Path(vault_raw).expanduser().resolve()
         priv = list(args.private_repo or []) or (["projects/private-lab"] if not (args.public_repo or args.local_only) else [])
         pub = list(args.public_repo or [])
-        loc = list(args.local_only or []) or (["local_private"] if not (args.private_repo or args.public_repo) else [])
+        loc = list(args.local_only or []) or (["vault=local_private"] if not (args.private_repo or args.public_repo) else [])
         do_shims = bool(args.install_shims or args.floodgates)
         do_hud = bool(args.floodgates and not args.no_launch_hud and not args.json)
     else:

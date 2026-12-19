@@ -1073,13 +1073,13 @@ def test_hud_offline_vendor_lifts_to_h1_and_csrf_guards_recover_endpoint(
 def test_scan_live_calls_shows_active_and_recent_runs_only(tmp_path: Path) -> None:
     runs = tmp_path / ".hzm" / "runs"
     now = hzm_paths.utc_now_str()
-    active = runs / "run_20261218T000002_000000Z_claude_to_mira_aaaaaaaa"
+    active = runs / "run_20261218T000002Z_claude_to_mira_aaaaaaaa"
     active.mkdir(parents=True)
     (active / "status.json").write_text(json.dumps({
         "state": "working", "from_seat": "claude", "to_seat": "mira", "role": "auditor", "timeout_sec": 900,
         "started_utc": now, "heartbeat_utc": now, "last_output_line": "reading section 3",
     }), encoding="utf-8")
-    old = runs / "run_20261201T000001_000000Z_neon_to_mira_bbbbbbbb"
+    old = runs / "run_20261201T000001Z_neon_to_mira_bbbbbbbb"
     old.mkdir()
     (old / "receipt.json").write_text(json.dumps({"status": "COMPLETED", "finished_utc": "2026-12-01T00:10:00Z",
                                                   "elapsed_ms": 1000}), encoding="utf-8")
@@ -1093,7 +1093,7 @@ def test_scan_live_calls_keeps_active_row_and_redacts(tmp_path: Path) -> None:
     runs = tmp_path / ".hzm" / "runs"
     now = hzm_paths.utc_now_str()
     token = "gh" + "p_" + "Q" * 30
-    active = runs / "run_20261101T000000_000000Z_claude_to_mira_activeee"
+    active = runs / "run_20261101T000000Z_claude_to_mira_acceeeee"
     active.mkdir(parents=True)
     (active / "status.json").write_text(json.dumps({
         "state": "working", "from_seat": "claude", "to_seat": "mira", "timeout_sec": 900,
@@ -1101,7 +1101,7 @@ def test_scan_live_calls_keeps_active_row_and_redacts(tmp_path: Path) -> None:
         "last_output_line": f"reading {token}",
     }), encoding="utf-8")
     for i in range(8):
-        d = runs / f"run_20261218T00000{i}_000000Z_neon_to_mira_done000{i}"
+        d = runs / f"run_20261218T00000{i}Z_neon_to_mira_d0e0000{i}"
         d.mkdir()
         (d / "receipt.json").write_text(json.dumps({"status": "COMPLETED", "finished_utc": now,
                                                     "elapsed_ms": 1}), encoding="utf-8")
@@ -1113,13 +1113,13 @@ def test_scan_live_calls_keeps_active_row_and_redacts(tmp_path: Path) -> None:
 def test_scan_live_calls_puts_active_before_newer_stale_runs(tmp_path: Path) -> None:
     runs = tmp_path / ".hzm" / "runs"
     now = hzm_paths.utc_now_str()
-    active = runs / "run_20261101T000000_000000Z_claude_to_mira_activeee"
+    active = runs / "run_20261101T000000Z_claude_to_mira_acceeeee"
     active.mkdir(parents=True)
     (active / "status.json").write_text(json.dumps({
         "state": "working", "timeout_sec": 900, "started_utc": now, "heartbeat_utc": now, "heartbeat_sec": 30,
     }), encoding="utf-8")
     for i in range(8):
-        d = runs / f"run_20261218T00000{i}_000000Z_neon_to_mira_stale00{i}"
+        d = runs / f"run_20261218T00000{i}Z_neon_to_mira_5aa1e00{i}"
         d.mkdir()
         (d / "status.json").write_text(json.dumps({
             "state": "working", "timeout_sec": 60, "started_utc": "2026-12-01T00:00:00Z",
@@ -1132,7 +1132,7 @@ def test_scan_live_calls_puts_active_before_newer_stale_runs(tmp_path: Path) -> 
 
 
 def test_scan_live_calls_redacts_json_escaped_home_paths(tmp_path: Path) -> None:
-    run = tmp_path / ".hzm" / "runs" / "run_20261218T000000_000000Z_claude_to_mira_escaped0"
+    run = tmp_path / ".hzm" / "runs" / "run_20261218T000000Z_claude_to_mira_e5ca9ed0"
     run.mkdir(parents=True)
     now = hzm_paths.utc_now_str()
     (run / "status.json").write_text(json.dumps({

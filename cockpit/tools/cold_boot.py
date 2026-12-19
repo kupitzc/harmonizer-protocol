@@ -104,7 +104,12 @@ def _safe_rel(path: Path, root: Path) -> str | None:
 def _is_blocked(path: Path, root: Path, policy: privacy_policy.PrivacyPolicy) -> bool:
     if policy.is_hard_banned_any_path(path):
         return True
+    # A name is outbound text: one that matches a forbidden pattern (token, home path, ...) is never listed.
+    if hzm_paths.has_forbidden_text(path.name):
+        return True
     rel = _safe_rel(path, root)
+    if rel is not None and hzm_paths.has_forbidden_text(rel):
+        return True
     return bool(rel is not None and rel not in ("", ".") and policy.is_forbidden_path(rel))
 
 
@@ -123,6 +128,21 @@ def load_registry_snapshot(root: Path) -> dict[str, dict[str, Any]] | None:
     except (OSError, ValueError, TypeError) as exc:
         _note_skip("projects.json (visibility unknown, listing no subdirectories)", exc)
         return None
+
+
+def effective_snapshot(snapshot: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]] | None:
+    """Replace each row's registered visibility with its effective one: a project at or inside a
+    local-only project is local-only, whatever it declares. Unknown visibility was already mapped to
+    local_only by the parser. Every consumer in this module reads this view, never the raw rows."""
+    if snapshot is None:
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for pid, row in snapshot.items():
+        vis = row.get("visibility")
+        if vis not in hzm_paths.VALID_VISIBILITIES or hzm_paths.is_local_only_path(Path(row["path"]), snapshot):
+            vis = "local_only"
+        out[pid] = dict(row, visibility=vis)
+    return out
 
 
 def _snapshot_rows(snapshot: dict[str, dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -184,7 +204,7 @@ def _allowlisted_packet(packet: dict[str, Any], snapshot: dict[str, dict[str, An
         }
     cmd_repo = pid if pid not in ("<unregistered>", hzm_paths.GLOBAL_REPO_ID) else "<ID>"
     cmd_seat = seat or "SEAT"
-    return {
+    return _withhold_forbidden({
         "schema_version": packet["schema_version"],
         "workspace_root": ".",
         "seat": seat,
@@ -227,7 +247,20 @@ def _allowlisted_packet(packet: dict[str, Any], snapshot: dict[str, dict[str, An
             "stop": f'hzm-flag stop --seat {cmd_seat} --repo {cmd_repo} --run-id RUN_ID --knows "..." --last-action "..."',
             "find": f"hzm-where find WORDS --project {cmd_repo}",
         },
-    }
+    })
+
+
+def _withhold_forbidden(value: Any) -> Any:
+    """Final outbound guard on the allowlisted packet: a list entry that matches a forbidden pattern
+    is dropped, any other such string becomes "<withheld>". Unreachable if the sources above hold."""
+    if isinstance(value, dict):
+        return {k: _withhold_forbidden(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_withhold_forbidden(v) for v in value
+                if not (isinstance(v, str) and hzm_paths.has_forbidden_text(v))]
+    if isinstance(value, str) and hzm_paths.has_forbidden_text(value):
+        return "<withheld>"
+    return value
 
 
 def _projects_index(projects: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -442,7 +475,7 @@ def discover_core_dirs(
                 continue
             if name.startswith(".") or name in _NOISE_DIRS:
                 continue
-            if name != "audit_lane" and _is_blocked(child, root_res, pol):
+            if (name != "audit_lane" and _is_blocked(child, root_res, pol)) or hzm_paths.has_forbidden_text(name):
                 continue
             if _hidden(child):
                 continue
@@ -546,8 +579,13 @@ def collect_live_delta(
     *,
     seat: str | None = None,
     rel_paths: bool = False,
+    resolved: tuple[str, Path, str] | None = None,
 ) -> dict[str, Any]:
-    """Zero-burn read-only snapshot of git state, active seat flags, freezes, and unread bus messages."""
+    """Zero-burn read-only snapshot of git state, active seat flags, freezes, and unread bus messages.
+
+    ``resolved`` is the (repo_id, path, effective visibility) triple from the boot's one registry
+    snapshot. Without it the repo is resolved from a fresh registry read (standalone callers only).
+    """
     delta: dict[str, Any] = {
         "git": _git_quick_status(target_dir),
         "active_seats": [],
@@ -561,7 +599,7 @@ def collect_live_delta(
         try:
             import seat_flag  # type: ignore[import-not-found]
 
-            r_id, r_path, r_vis = seat_flag.resolve_repo(root, repo_id)
+            r_id, r_path, r_vis = resolved if resolved is not None else hzm_paths.resolve_repo(root, repo_id)
             state_dir, _ = seat_flag.hzm_state_dir(root, r_id, r_path, r_vis)
             flags = seat_flag.load_seat_flags(state_dir, r_id)
             for sname, row in sorted(flags.items()):
@@ -608,6 +646,7 @@ def collect_live_delta(
                 unread_only=True,
                 limit=20,
                 include_self=False,
+                resolved=resolved,
             )
             msgs = inbox.get("messages") if isinstance(inbox, dict) else []
             delta["unread_bus"] = len(msgs or [])
@@ -635,7 +674,8 @@ def build_cold_boot_packet(
     """
     root_res = root.resolve()
     policy = privacy_policy.load_policy(root_res)
-    registry = registry_snapshot if registry_snapshot is not None else load_registry_snapshot(root_res)
+    raw_registry = registry_snapshot if registry_snapshot is not None else load_registry_snapshot(root_res)
+    registry = effective_snapshot(raw_registry)
     projects = _snapshot_rows(registry)
     idx = _projects_index(projects)
 
@@ -684,11 +724,26 @@ def build_cold_boot_packet(
         visibility=str((proj_rec or {}).get("visibility") or ""),
         registry_ok=registry is not None,
     )
-    live_delta = (
-        collect_live_delta(root_res, eff_repo, target_dir, seat=seat, rel_paths=rel_paths)
-        if include_pickup
-        else {}
-    )
+    live_delta: dict[str, Any] = {}
+    if include_pickup:
+        # Resolve against the same snapshot (no second registry read). Unknown project or unreadable
+        # registry: no repo-scoped pickup at all (fail closed), the global scope still works.
+        resolved: tuple[str, Path, str] | None = None
+        pickup_repo = eff_repo
+        if eff_repo == hzm_paths.GLOBAL_REPO_ID:
+            resolved = (hzm_paths.GLOBAL_REPO_ID, root_res, "zone_only")
+        elif registry is not None:
+            try:
+                resolved = hzm_paths.resolve_repo_in(root_res, eff_repo, registry)
+            except ValueError as exc:
+                _note_skip("pickup (project not in registry)", exc)
+        pickup_seat = seat
+        if resolved is None:
+            # Never substitute another scope's flags or inbox: git and freezes only.
+            pickup_repo, pickup_seat = hzm_paths.GLOBAL_REPO_ID, None
+            resolved = (hzm_paths.GLOBAL_REPO_ID, root_res, "zone_only")
+        live_delta = collect_live_delta(root_res, pickup_repo, target_dir, seat=pickup_seat, rel_paths=rel_paths,
+                                        resolved=resolved)
 
     visibility = str((proj_rec or {}).get("visibility") or "workspace")
     is_local_only = visibility.lower() in ("local-only", "local_only")
@@ -720,8 +775,10 @@ def build_cold_boot_packet(
     active_projects: list[dict[str, str]] = []
     if eff_repo == hzm_paths.GLOBAL_REPO_ID:
         for p in projects:
-            vis = str(p.get("visibility") or "").lower()
-            if vis in ("local-only", "local_only") or str(p.get("status") or "").lower() != "active":
+            vis = p.get("visibility")
+            # Effective visibility from the snapshot; anything outside the enum is never listed.
+            if (vis not in hzm_paths.VALID_VISIBILITIES or vis == "local_only" or p.get("visibility_invalid")
+                    or str(p.get("status") or "").lower() != "active"):
                 continue
             raw_path = str(p.get("path") or "")
             if raw_path and _is_abs_any(raw_path):

@@ -248,3 +248,21 @@ def test_lazy_imports_defer_publish_gate_and_cockpit_hud() -> None:
     )
     proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
     assert "LAZY_IMPORT_OK" in proc.stdout
+
+
+def test_default_local_only_vault_gets_a_clean_id_and_bad_folder_ids_need_id_eq_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cockpit_hud, "_probe_nvidia_gpu", lambda: {"available": False})
+    root, vault = tmp_path / "cockpit", tmp_path / "vault"
+    rc = cockpit_init.main(["--root", str(root), "--vault", str(vault), "--non-interactive", "--json"])
+    assert rc == 0, capsys.readouterr().err
+    capsys.readouterr()
+    rows = json.loads((root / "projects.json").read_text(encoding="utf-8"))["projects"]
+    local = [r for r in rows if str(r.get("visibility")).replace("-", "_") == "local_only"]
+    assert [(r["id"], r["path"]) for r in local] == [("vault", "local_private")]
+    # The bare folder name is a reserved word, so it cannot be an ID; the error says how to fix it.
+    rc = cockpit_init.main(["--root", str(tmp_path / "c2"), "--vault", str(tmp_path / "v2"),
+                            "--local-only", "local_private", "--non-interactive"])
+    err = capsys.readouterr().err
+    assert rc == 2 and "ID=PATH" in err and "local_private" not in err

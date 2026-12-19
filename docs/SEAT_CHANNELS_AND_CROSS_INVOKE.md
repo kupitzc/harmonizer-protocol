@@ -107,10 +107,11 @@ python -B tools/cross_invoke.py --root <HZM_ROOT> invoke --from neon --to claude
 
 **Live call status.** A live call is visible while it runs, not only when the receipt lands:
 
-- `.hzm/runs/<run_id>/status.json` (`harmonizer.run_status.v1`) moves `queued -> started -> working -> done | timeout | failed` with timestamps. While the driver runs, a heartbeat rewrites it every `HZM_CALL_HEARTBEAT_SEC` seconds (default 30) with elapsed seconds and the last line of partial driver output. `stdout.log` and `stderr.log` fill as the driver writes.
-- When the driver starts, a short `system` note ("Received and started", run id, target, driver, timeout) is threaded onto the bus request. The existing reply or escalation remains the end message.
-- `hzm runs` lists recent calls with state, elapsed time and timeout (`--active`, `--limit N`, `--json`); `hzm runs <run_id>` shows one call's state history. A call with no heartbeat for three intervals and past its timeout shows as `stale`.
-- The cockpit HUD lists active and recently finished calls in the seat radar.
+- `.hzm/runs/<run_id>/status.json` (`harmonizer.run_status.v1`) moves `queued -> started -> working -> done | timeout | failed` with timestamps. While the driver runs, a heartbeat rewrites it every `HZM_CALL_HEARTBEAT_SEC` seconds (default 30) with elapsed seconds and output counters: bytes, lines and the time of the last write. It never holds driver output or free-text errors; a failure carries an `error_kind` (`timeout`, `interrupted`, `driver_exit`, `driver_error`, `no_reply`, `policy_refusal`). Every key is type- and enum-checked on write and on read, and a bad value drops only that key. Terminal states are final: a late heartbeat cannot reopen a finished run. `stdout.log` and `stderr.log` fill as the driver writes; read them directly if you need the content.
+- When the driver starts, a short `system` note ("Received and started", run id, target, driver, timeout) is threaded onto the bus request. The existing reply or escalation remains the end message. Driver text posted to the bus is redacted with the same patterns the bus write gate enforces.
+- `hzm runs` lists recent calls with state, elapsed time, timeout and output counters (`--active`, `--limit N`, `--json`); `hzm runs <run_id>` shows one call's state history. A call with no heartbeat for three intervals and past its timeout shows as `stale`. A run directory whose name is not a well-formed run ID is listed only as `<withheld:hash>`.
+- The cockpit HUD lists active and recently finished calls in the seat radar, with the same counters.
+- Seat, channel and project IDs are checked against their patterns and the forbidden-content patterns before any run, channel or message ID is composed from them; a call with a bad ID is refused.
 
 `receipt.json` keeps its `harmonizer.invoke_receipt.v1` format.
 
