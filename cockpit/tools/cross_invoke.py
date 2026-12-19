@@ -298,6 +298,7 @@ def _probe_version(cmd: list[str], timeout_sec: float = 4.0) -> tuple[bool, str]
             text=True,
             timeout=timeout_sec,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             encoding="utf-8",
             errors="replace",
         )
@@ -2388,7 +2389,8 @@ def _start_contained(cmd: list[str], **popen_kwargs: Any) -> tuple[subprocess.Po
     descendant can exist outside the job. POSIX: a new session/process group.
     """
     if os.name == "nt":
-        popen_kwargs["creationflags"] = int(popen_kwargs.get("creationflags", 0)) | _CREATE_SUSPENDED
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        popen_kwargs["creationflags"] = int(popen_kwargs.get("creationflags", 0)) | _CREATE_SUSPENDED | no_win
     else:
         popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **popen_kwargs)
@@ -2516,7 +2518,8 @@ class _ProcessGroup:
         elif self.scope == "taskkill":
             try:
                 tk = subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
-                                    capture_output=True, text=True, timeout=15, check=False)
+                                    capture_output=True, text=True, timeout=15, check=False,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if tk.returncode != 0:
                     detail.append(f"taskkill exit {tk.returncode}: "
                                   f"{redact_clip((tk.stderr or tk.stdout).strip(), 160, keep='head')}")
@@ -2911,7 +2914,13 @@ def recover_local_service(root: Path, target: str) -> dict[str, Any]:
         cli = root / "tools" / "gw_recall.py"
         if not cli.is_file() or cli.is_symlink():
             return {"target": "goldwave", "ok": False, "error": "tools/gw_recall.py not found in workspace"}
-        subprocess.run([sys.executable, "-B", str(cli), "--start"], capture_output=True, timeout=20, check=False)
+        subprocess.run(
+            [sys.executable, "-B", str(cli), "--start"],
+            capture_output=True,
+            timeout=20,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         ok = _probe_loopback_http(f"{gw_url}/api/status")
         return {"target": "goldwave", "ok": ok, "restarted": ok}
 
@@ -2929,6 +2938,7 @@ def recover_local_service(root: Path, target: str) -> dict[str, Any]:
         capture_output=True,
         timeout=15,
         check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     ok = _probe_loopback_http(f"{hud_url}/api/health")
     return {"target": "hud", "ok": ok, "restarted": ok}
