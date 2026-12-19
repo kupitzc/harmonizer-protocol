@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any
 
 import alloc_watch
+import hzm_paths
 import project_guide
 import run_status
 import seat_bus
@@ -119,7 +120,7 @@ def _normalize_owned_files(files: list[Any] | None, repo_path: Path) -> list[str
 
     Each entry is stripped and normalized, and the refused forms (absolute, drive, UNC, ``~`` and
     any ``..`` segment) are checked on the raw entry AND on the normalized result. An explicitly
-    supplied scope that normalizes to nothing is refused: it would otherwise mean "unscoped".
+    supplied scope (including an empty list) that names nothing is refused; ``None`` means omitted.
     """
     from pathlib import PurePosixPath
 
@@ -143,7 +144,9 @@ def _normalize_owned_files(files: list[Any] | None, repo_path: Path) -> list[str
         if not (base / Path(*rel.parts)).resolve().is_relative_to(base):
             raise InputRefusedError("owned_files must stay inside the repository.")
         out.append(norm)
-    if files and not out:
+    if not out:
+        # None means "no scope given"; an explicit list (even []) that names no file is refused,
+        # because an empty scope would otherwise read as "unscoped".
         raise InputRefusedError("owned_files was given but names no file; omit it or name files.")
     return out
 
@@ -364,7 +367,7 @@ def _probe_version(cmd: list[str], timeout_sec: float = 4.0) -> tuple[bool, str]
         first = redact_clip(out[0], 120, keep="head") if out else ""
         return proc.returncode == 0, first
     except (OSError, subprocess.SubprocessError) as exc:
-        return False, redact_clip(str(exc), 120, keep="head")
+        return False, cli_error_text(exc)
 
 
 def _find_binary(names: list[str], extra_paths: list[Path] | None = None) -> str | None:
@@ -1168,7 +1171,7 @@ def _build_cold_boot_context_lines(
             registry_snapshot=projects,
         )
     except Exception as exc:  # noqa: BLE001 - optional context; logged so a broken install is visible.
-        print(f"hzm call: cold-boot context skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
+        print(f"hzm call: cold-boot context skipped ({cli_error_text(exc)})", file=sys.stderr)
         return []
 
     out: list[str] = []
@@ -1621,9 +1624,8 @@ def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int
     if spec.api_key_env:
         token = _resolve_api_key(spec.api_key_env)
         if not token:
-            raise RuntimeError(
-                f"Missing API key in env {spec.api_key_env!r} or ~/.config/hzm-auth/free_compute.json "
-                f"for seat {spec.seat!r}."
+            raise OperationRefusedError(
+                "Missing API key: set the adapter's api_key_env variable or the free_compute auth file."
             )
         headers["Authorization"] = f"Bearer {token}"
     body = {
@@ -1636,10 +1638,11 @@ def _dispatch_openai_compat_api(prompt: str, spec: AdapterSpec, timeout_sec: int
     except PolicyRefusalError:
         raise
     except urllib.error.HTTPError as exc:
-        detail = redact_clip(exc.read().decode("utf-8", errors="replace"), 800, keep="head")
-        raise RuntimeError(f"HTTP {exc.code} from {spec.seat} ({endpoint}): {detail}") from exc
+        # Fixed message: only the integer status code is kept (the body and endpoint never are).
+        kind = str(exc.code) if isinstance(exc.code, int) else "error"  # an integer status, nothing else
+        raise OperationRefusedError(f"openai_compat_api request failed: HTTP {kind}.") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"openai_compat_api request failed ({endpoint}): {exc}") from exc
+        raise OperationRefusedError("openai_compat_api request failed: the endpoint was unreachable.") from exc
     choices = parsed.get("choices") if isinstance(parsed, dict) else None
     if not isinstance(choices, list) or not choices:
         raise RuntimeError(f"Malformed response from {spec.seat}: missing choices")
@@ -1684,7 +1687,7 @@ def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[s
     if not addr or not csrf:
         raise OperationRefusedError("agy_service requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN in environment")
     body: dict[str, Any] = {
-        "title": title[:100],
+        "title": redact_clip(title, 100, keep="head"),
         "tags": ["hzm-cross-invoke", f"seat:{spec.seat}"],
         "prompt": [{"text": prompt}],
     }
@@ -1698,10 +1701,14 @@ def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[s
                             {"Content-Type": "application/json", "Connect-Protocol-Version": "1",
                              "x-antigravity-csrf-token": csrf}, 15)
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"ConversationService request failed: {exc}") from exc
+        raise OperationRefusedError("ConversationService request failed.") from exc
+    # Response structure is untrusted: every level is type-checked before use.
     conv = parsed.get("conversation") if isinstance(parsed, dict) else None
     conv_id = conv.get("id") if isinstance(conv, dict) else None
-    run_state = ((conv or {}).get("state") or {}).get("runState") if isinstance(conv, dict) else None
+    conv_id = conv_id if isinstance(conv_id, str) and conv_id else None
+    state = conv.get("state") if isinstance(conv, dict) else None
+    run_state = state.get("runState") if isinstance(state, dict) else None
+    run_state = run_state if isinstance(run_state, str) else None
     return (
         f"Dispatched Antigravity conversation {conv_id or '(unknown)'} (state={run_state or 'unknown'})",
         conv_id,
@@ -1722,11 +1729,14 @@ def query_agy_service_status(conversation_id: str) -> dict[str, Any]:
                              "x-antigravity-csrf-token": csrf}, 10)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return {"reachable": False, "run_state": None, "summary": type(exc).__name__}
-    state = (parsed.get("state") or {}) if isinstance(parsed, dict) else {}
+    state = parsed.get("state") if isinstance(parsed, dict) else None
+    state = state if isinstance(state, dict) else {}
+    run_state = state.get("runState")
+    summary = state.get("summary")
     return {
         "reachable": True,
-        "run_state": state.get("runState"),
-        "summary": state.get("summary") or "",
+        "run_state": run_state if isinstance(run_state, str) else None,
+        "summary": redact_clip(summary, 500, keep="head") if isinstance(summary, str) else "",
     }
 
 
@@ -1911,7 +1921,7 @@ def invoke_seat(
     ch_name = clean_channel(channel if channel else (
         f"swarm--{swarm_id}" if swarm_id else f"dm--{'--'.join(sorted((caller, target)))}"
     ))
-    eff_subject = (subject or f"{role}: {prompt.strip().splitlines()[0][:72]}").strip()
+    eff_subject = (subject or f"{role}: {redact_clip(prompt.strip().splitlines()[0], 72, keep='head')}").strip()
     owned_list = _normalize_owned_files(owned_files, repo_path)
     coords_list = list(coords or [])
     refs_list = list(refs or [])
@@ -2044,7 +2054,7 @@ def invoke_seat(
             if spec.driver != "mailbox_bridge" and len(prompt) > BUS_PROMPT_COMPACT_CHARS:
                 prompt_raw_bytes = len(prompt.encode("utf-8"))
                 prompt_ref = f".hzm/runs/{run_id}/prompt.txt"
-                preview = prompt[:BUS_PROMPT_PREVIEW_CHARS].rstrip()
+                preview = redact_clip(prompt, BUS_PROMPT_PREVIEW_CHARS, keep="head").rstrip()
                 header_lines = [
                     f"[COMPACT PROMPT SUMMARY — full prompt ({len(prompt)} chars / {prompt_raw_bytes} bytes) stored locally]",
                     f"run_id={run_id} | driver={spec.driver} | prompt_sha256={prompt_sha256}",
@@ -2162,287 +2172,295 @@ def invoke_seat(
             alloc_watch.release_reservation(root, spec.model_family, run_id)
         raise
 
-    t0 = time.monotonic()
-    parse_failed = False
-    status = "COMPLETED"
-    exit_code: int | None = 0
-    reply_text = ""
-    remote_session_id: str | None = None
-    driver_meta: dict[str, Any] = {}
-    packet_text: str | None = None
-    error_text = ""
-    cleanup: dict[str, Any] | None = None
-    interrupted: BaseException | None = None
+    # Launch to receipt: guarded, so ANY exception still leaves a terminal status and a receipt.
+    try:
+        t0 = time.monotonic()
+        parse_failed = False
+        status = "COMPLETED"
+        exit_code: int | None = 0
+        reply_text = ""
+        remote_session_id: str | None = None
+        driver_meta: dict[str, Any] = {}
+        packet_text: str | None = None
+        error_text = ""
+        cleanup: dict[str, Any] | None = None
+        interrupted: BaseException | None = None
 
-    if spec.driver == "mailbox_bridge":
-        status = "QUEUED_MANUAL"
-        if request_msg_id:
-            packet_text = seat_bus.export_packet(root, repo_arg=repo_id, msg_id=request_msg_id, channel=ch_name,
-                                                 resolved=(repo_id, repo_path, vis))
-            if guide and eff_guide_mode == "inline":
-                packet_text += "\n\nProject reference (documentation only)\n" + guide["text"]
-            elif guide and eff_guide_mode == "ref":
-                packet_text += f"\n\nproject_guide_ref={repo_id} sha256={json.dumps(guide['sha256'], sort_keys=True)}"
-        else:
-            packet_text = envelope_text
-        reply_text = f"Queued manual bridge packet for {target} on channel {ch_name}."
-    elif spec.driver == "agy_service":
-        try:
-            reply_text, remote_session_id, driver_meta = _dispatch_agy_service(envelope_text, spec, eff_subject)
-            status = "DISPATCHED_ASYNC"
-        except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
-            status = "FAILED"
-            exit_code = 1
-            error_text = str(exc)
-    elif spec.driver == "openai_compat_api":
-        tracker.set("started")
-        _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id, repo_path=repo_path,
-                           caller=caller, target=target, subject=eff_subject, channel=ch_name, run_id=run_id,
-                           driver=spec.driver, timeout_sec=eff_timeout_sec, swarm_id=swarm_id, depth=eff_depth,
-                           vis=vis)
-        tracker.start_heartbeat([])
-        try:
-            reply_text, remote_session_id, driver_meta = _dispatch_openai_compat_api(envelope_text, spec, eff_timeout_sec)
-            if not reply_text:
+        if spec.driver == "mailbox_bridge":
+            status = "QUEUED_MANUAL"
+            if request_msg_id:
+                packet_text = seat_bus.export_packet(root, repo_arg=repo_id, msg_id=request_msg_id, channel=ch_name,
+                                                     resolved=(repo_id, repo_path, vis))
+                if guide and eff_guide_mode == "inline":
+                    packet_text += "\n\nProject reference (documentation only)\n" + guide["text"]
+                elif guide and eff_guide_mode == "ref":
+                    packet_text += f"\n\nproject_guide_ref={repo_id} sha256={json.dumps(guide['sha256'], sort_keys=True)}"
+            else:
+                packet_text = envelope_text
+            reply_text = f"Queued manual bridge packet for {target} on channel {ch_name}."
+        elif spec.driver == "agy_service":
+            try:
+                reply_text, remote_session_id, driver_meta = _dispatch_agy_service(envelope_text, spec, eff_subject)
+                status = "DISPATCHED_ASYNC"
+            except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
                 status = "FAILED"
                 exit_code = 1
-                error_text = "The API endpoint returned an empty reply."
-        except PolicyRefusalError:
-            tracker.stop_heartbeat()
-            tracker.set("failed", error_kind="policy_refusal")
-            if metered:
-                alloc_watch.release_reservation(root, spec.model_family, run_id)
-            raise
-        except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
-            status = "FAILED"
-            exit_code = 1
-            error_text = str(exc)
-        finally:
-            tracker.stop_heartbeat()
-    else:
-        assert cmd_preview is not None
-        child_env = os.environ.copy()
-        child_env.update(
-            {
-                "HZM_ROOT": str(root),
-                "HZM_PROJECT": repo_id,
-                "HZM_CALL_MODE": mode,
-                "HZM_SEAT": target,
-                "HZM_CALL_DEPTH": str(eff_depth),
-                "HZM_MAX_DEPTH": str(eff_max_depth),
-                "HZM_ALLOWED_NESTED": str(max_nested),
-                "HZM_PARENT_RUN_ID": run_id,
-                "HZM_AUTHORIZED_BY": auth_label,
-                "HZM_ROLE": role,
-            }
-        )
-        if eff_incursion_depth:
-            child_env["HZM_INCURSION_DEPTH"] = eff_incursion_depth
-        if swarm_id:
-            child_env["HZM_SWARM_ID"] = swarm_id
-        if spec.driver == "wsl_codex_cli":
-            # WSL does not inherit arbitrary Windows environment variables. Translate the
-            # cockpit path, and carry seat, project and nesting context into Linux.
-            exports = ["HZM_ROOT/p", "HZM_PROJECT", "HZM_SEAT", "HZM_CALL_MODE", "HZM_CALL_DEPTH", "HZM_MAX_DEPTH",
-                       "HZM_ALLOWED_NESTED", "HZM_PARENT_RUN_ID", "HZM_AUTHORIZED_BY", "HZM_SWARM_ID",
-                       "HZM_ROLE", "HZM_INCURSION_DEPTH"]
-            names = {item.split("/")[0] for item in exports}
-            previous = [item for item in child_env.get("WSLENV", "").split(":")
-                        if item and item.split("/")[0] not in names]
-            child_env["WSLENV"] = ":".join(previous + exports)
-        stdout_log = run_dir / "stdout.log"
-        stderr_log = run_dir / "stderr.log"
-        try:
-            wire_input: str | None = envelope_text
-            if input_format == "agy-stream":
-                wire_input = json.dumps({"event": "user", "message": {"content": envelope_text}}) + "\n"
-            elif input_format == "file":
-                wire_input = None
-            timed_out = False
-            exc_note = ""
-            with stdout_log.open("wb") as out_f, stderr_log.open("wb") as err_f:
-                proc, group = _start_contained(
-                    cmd_preview,
-                    stdin=subprocess.PIPE if wire_input is not None else subprocess.DEVNULL,
-                    stdout=out_f,
-                    stderr=err_f,
-                    cwd=str(eff_cwd),
-                    env=child_env,
-                )
-                tracker.set("started", pid=proc.pid, kill_scope=group.scope, contained=group.contained)
-                _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id, repo_path=repo_path,
-                                   caller=caller, target=target, subject=eff_subject, channel=ch_name,
-                                   run_id=run_id, driver=spec.driver, timeout_sec=eff_timeout_sec,
-                                   swarm_id=swarm_id, depth=eff_depth, vis=vis)
-                tracker.start_heartbeat([stdout_log, stderr_log, output_file])
-                writer: threading.Thread | None = None
-                if wire_input is not None and proc.stdin is not None:
-                    # Match text-mode subprocess.run: UTF-8 with platform newlines on stdin.
-                    payload = wire_input.replace("\n", os.linesep).encode("utf-8", errors="replace")
-                    writer = threading.Thread(target=_feed_stdin, args=(proc.stdin, payload), daemon=True)
-                    writer.start()
-                try:
-                    proc.wait(timeout=eff_timeout_sec)
-                except subprocess.TimeoutExpired as exc:
-                    timed_out = True
-                    exc_note = str(exc)
-                    cleanup = group.kill()
-                except BaseException as exc:  # noqa: BLE001 - Ctrl-C/SystemExit: kill driver, re-raised below.
-                    interrupted = exc
-                    cleanup = group.kill()
-                finally:
-                    tracker.stop_heartbeat()
-                    group.close()
-                    if writer is not None:
-                        writer.join(timeout=5)
-            raw_out = _read_log_text(stdout_log)
-            raw_err = _read_log_text(stderr_log)
-            stdout_log.write_text(raw_out, encoding="utf-8", newline="\n")
-            stderr_log.write_text(raw_err, encoding="utf-8", newline="\n")
-            if interrupted is not None:
-                status = "FAILED"
-                exit_code = 130
-                error_text = f"Interrupted while waiting for the driver ({type(interrupted).__name__})."
-                reply_text = ""
-            elif not timed_out:
-                exit_code = proc.returncode
-                parsed_out = _guarded_parse(spec.driver, raw_out, output_file)
-                if parsed_out is None:
-                    parse_failed = True
-                    status = "FAILED"
-                    exit_code = proc.returncode or 1
-                    error_text = "The driver output could not be parsed."
-                else:
-                    reply_text, remote_session_id, driver_meta = parsed_out
-                if parse_failed:
-                    pass  # settled below as failed / driver_error
-                elif proc.returncode != 0 or driver_meta.get("is_error") is True:
-                    status = "FAILED"
-                    exit_code = proc.returncode or 1
-                    error_text = redact_clip(reply_text if driver_meta.get("is_error") else
-                                             (raw_err or raw_out or "").strip(), 1200)
-                elif driver_meta.get("async") is True:
-                    status = "DISPATCHED_ASYNC"
-                elif not reply_text:
+                error_text = cli_error_text(exc)
+        elif spec.driver == "openai_compat_api":
+            tracker.set("started")
+            _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id, repo_path=repo_path,
+                               caller=caller, target=target, subject=eff_subject, channel=ch_name, run_id=run_id,
+                               driver=spec.driver, timeout_sec=eff_timeout_sec, swarm_id=swarm_id, depth=eff_depth,
+                               vis=vis)
+            tracker.start_heartbeat([])
+            try:
+                reply_text, remote_session_id, driver_meta = _dispatch_openai_compat_api(envelope_text, spec, eff_timeout_sec)
+                if not reply_text:
                     status = "FAILED"
                     exit_code = 1
-                    error_text = "The adapter exited without returning a reply."
-            else:
-                status = "TIMEOUT"
-                exit_code = 124
-                salvaged, remote_session_id, partial_meta = (
-                    _guarded_parse(spec.driver, raw_out, output_file) or ("", None, {}))
-                if partial_meta:
-                    driver_meta.update(partial_meta)
-                if not salvaged and raw_out.strip():
-                    salvaged = raw_out.strip()
-                if not salvaged and output_file.is_file():
-                    try:
-                        salvaged = output_file.read_text(encoding="utf-8", errors="replace").strip()
-                    except OSError:
-                        salvaged = ""
-                if salvaged:
-                    salvaged_tail = redact_clip(salvaged, 8000)
-                    driver_meta["partial_output"] = salvaged_tail
-                    reply_text = f"[PARTIAL OUTPUT BEFORE TIMEOUT]\n{salvaged_tail}"
-                    error_text = f"Timed out after {eff_timeout_sec}s (salvaged {len(salvaged)} chars): {exc_note}"
-                else:
-                    error_text = f"Timed out after {eff_timeout_sec}s: {exc_note}"
-        except OSError as exc:
-            status = "FAILED"
-            exit_code = 1
-            error_text = str(exc)
-        if cleanup is not None:
-            driver_meta["cleanup"] = cleanup
-            if not cleanup["ok"]:
-                error_text = (f"{error_text}\n" if error_text else "") + f"Driver cleanup FAILED: {cleanup['detail']}"
-
-    elapsed_ms = int((time.monotonic() - t0) * 1000)
-
-    # 8b. Idempotently settle per-platform allocation reservation & auto-detect rate-limit hits
-    # Settlement can never strand a run: any failure here still ends in a terminal status and a receipt.
-    settle_failed = False
-    if metered and status != "DISPATCHED_ASYNC":
-        try:
-            raw_cost = driver_meta.get("total_cost_usd")
-            bounded = run_status.bounded_number(raw_cost)
-            cost_val: float | None = float(bounded) if bounded is not None else None
-            rl_hit = status != "COMPLETED" and alloc_watch.detect_rate_limit_text(f"{error_text}\n{reply_text}")
-            alloc_watch.settle_run(
-                root,
-                platform=spec.model_family,
-                run_id=run_id,
-                cost_usd=cost_val,
-                rate_limited=rl_hit,
-                detail=redact_clip(error_text, 200, keep="head") if rl_hit else "",
+                    error_text = "The API endpoint returned an empty reply."
+            except PolicyRefusalError:
+                tracker.stop_heartbeat()
+                tracker.set("failed", error_kind="policy_refusal")
+                if metered:
+                    alloc_watch.release_reservation(root, spec.model_family, run_id)
+                raise
+            except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+                status = "FAILED"
+                exit_code = 1
+                error_text = cli_error_text(exc)
+            finally:
+                tracker.stop_heartbeat()
+        else:
+            assert cmd_preview is not None
+            child_env = os.environ.copy()
+            child_env.update(
+                {
+                    "HZM_ROOT": str(root),
+                    "HZM_PROJECT": repo_id,
+                    "HZM_CALL_MODE": mode,
+                    "HZM_SEAT": target,
+                    "HZM_CALL_DEPTH": str(eff_depth),
+                    "HZM_MAX_DEPTH": str(eff_max_depth),
+                    "HZM_ALLOWED_NESTED": str(max_nested),
+                    "HZM_PARENT_RUN_ID": run_id,
+                    "HZM_AUTHORIZED_BY": auth_label,
+                    "HZM_ROLE": role,
+                }
             )
-        except Exception as exc:  # noqa: BLE001 - settlement is bookkeeping; the run must still settle.
-            status = "FAILED"
-            exit_code = exit_code or 1
-            settle_failed = True
-            error_text = (f"{error_text}\n" if error_text else "") + (
-                f"Allocation settlement failed: {redact_clip(type(exc).__name__, 60, keep='head')}")
-    if "total_cost_usd" in driver_meta and run_status.bounded_number(driver_meta["total_cost_usd"]) is None:
-        del driver_meta["total_cost_usd"]  # out-of-range numbers are dropped, never carried into records
+            if eff_incursion_depth:
+                child_env["HZM_INCURSION_DEPTH"] = eff_incursion_depth
+            if swarm_id:
+                child_env["HZM_SWARM_ID"] = swarm_id
+            if spec.driver == "wsl_codex_cli":
+                # WSL does not inherit arbitrary Windows environment variables. Translate the
+                # cockpit path, and carry seat, project and nesting context into Linux.
+                exports = ["HZM_ROOT/p", "HZM_PROJECT", "HZM_SEAT", "HZM_CALL_MODE", "HZM_CALL_DEPTH", "HZM_MAX_DEPTH",
+                           "HZM_ALLOWED_NESTED", "HZM_PARENT_RUN_ID", "HZM_AUTHORIZED_BY", "HZM_SWARM_ID",
+                           "HZM_ROLE", "HZM_INCURSION_DEPTH"]
+                names = {item.split("/")[0] for item in exports}
+                previous = [item for item in child_env.get("WSLENV", "").split(":")
+                            if item and item.split("/")[0] not in names]
+                child_env["WSLENV"] = ":".join(previous + exports)
+            stdout_log = run_dir / "stdout.log"
+            stderr_log = run_dir / "stderr.log"
+            try:
+                wire_input: str | None = envelope_text
+                if input_format == "agy-stream":
+                    wire_input = json.dumps({"event": "user", "message": {"content": envelope_text}}) + "\n"
+                elif input_format == "file":
+                    wire_input = None
+                timed_out = False
+                exc_note = ""
+                with stdout_log.open("wb") as out_f, stderr_log.open("wb") as err_f:
+                    proc, group = _start_contained(
+                        cmd_preview,
+                        stdin=subprocess.PIPE if wire_input is not None else subprocess.DEVNULL,
+                        stdout=out_f,
+                        stderr=err_f,
+                        cwd=str(eff_cwd),
+                        env=child_env,
+                    )
+                    tracker.set("started", pid=proc.pid, kill_scope=group.scope, contained=group.contained)
+                    _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id, repo_path=repo_path,
+                                       caller=caller, target=target, subject=eff_subject, channel=ch_name,
+                                       run_id=run_id, driver=spec.driver, timeout_sec=eff_timeout_sec,
+                                       swarm_id=swarm_id, depth=eff_depth, vis=vis)
+                    tracker.start_heartbeat([stdout_log, stderr_log, output_file])
+                    writer: threading.Thread | None = None
+                    if wire_input is not None and proc.stdin is not None:
+                        # Match text-mode subprocess.run: UTF-8 with platform newlines on stdin.
+                        payload = wire_input.replace("\n", os.linesep).encode("utf-8", errors="replace")
+                        writer = threading.Thread(target=_feed_stdin, args=(proc.stdin, payload), daemon=True)
+                        writer.start()
+                    try:
+                        proc.wait(timeout=eff_timeout_sec)
+                    except subprocess.TimeoutExpired as exc:
+                        timed_out = True
+                        exc_note = cli_error_text(exc)
+                        cleanup = group.kill()
+                    except BaseException as exc:  # noqa: BLE001 - Ctrl-C/SystemExit: kill driver, re-raised below.
+                        interrupted = exc
+                        cleanup = group.kill()
+                    finally:
+                        tracker.stop_heartbeat()
+                        group.close()
+                        if writer is not None:
+                            writer.join(timeout=5)
+                raw_out = _read_log_text(stdout_log)
+                raw_err = _read_log_text(stderr_log)
+                stdout_log.write_text(raw_out, encoding="utf-8", newline="\n")
+                stderr_log.write_text(raw_err, encoding="utf-8", newline="\n")
+                if interrupted is not None:
+                    status = "FAILED"
+                    exit_code = 130
+                    error_text = f"Interrupted while waiting for the driver ({type(interrupted).__name__})."
+                    reply_text = ""
+                elif not timed_out:
+                    exit_code = proc.returncode
+                    parsed_out = _guarded_parse(spec.driver, raw_out, output_file)
+                    if parsed_out is None:
+                        parse_failed = True
+                        status = "FAILED"
+                        exit_code = proc.returncode or 1
+                        error_text = "The driver output could not be parsed."
+                    else:
+                        reply_text, remote_session_id, driver_meta = parsed_out
+                    if parse_failed:
+                        pass  # settled below as failed / driver_error
+                    elif proc.returncode != 0 or driver_meta.get("is_error") is True:
+                        status = "FAILED"
+                        exit_code = proc.returncode or 1
+                        error_text = redact_clip(reply_text if driver_meta.get("is_error") else
+                                                 (raw_err or raw_out or "").strip(), 1200)
+                    elif driver_meta.get("async") is True:
+                        status = "DISPATCHED_ASYNC"
+                    elif not reply_text:
+                        status = "FAILED"
+                        exit_code = 1
+                        error_text = "The adapter exited without returning a reply."
+                else:
+                    status = "TIMEOUT"
+                    exit_code = 124
+                    salvaged, remote_session_id, partial_meta = (
+                        _guarded_parse(spec.driver, raw_out, output_file) or ("", None, {}))
+                    if partial_meta:
+                        driver_meta.update(partial_meta)
+                    if not salvaged and raw_out.strip():
+                        salvaged = raw_out.strip()
+                    if not salvaged and output_file.is_file():
+                        try:
+                            salvaged = output_file.read_text(encoding="utf-8", errors="replace").strip()
+                        except OSError:
+                            salvaged = ""
+                    if salvaged:
+                        salvaged_tail = redact_clip(salvaged, 8000)
+                        driver_meta["partial_output"] = salvaged_tail
+                        reply_text = f"[PARTIAL OUTPUT BEFORE TIMEOUT]\n{salvaged_tail}"
+                        error_text = f"Timed out after {eff_timeout_sec}s (salvaged {len(salvaged)} chars): {exc_note}"
+                    else:
+                        error_text = f"Timed out after {eff_timeout_sec}s: {exc_note}"
+            except OSError as exc:
+                status = "FAILED"
+                exit_code = 1
+                error_text = cli_error_text(exc)
+            if cleanup is not None:
+                driver_meta["cleanup"] = cleanup
+                if not cleanup["ok"]:
+                    error_text = (f"{error_text}\n" if error_text else "") + f"Driver cleanup FAILED: {cleanup['detail']}"
 
-    receipt: dict[str, Any] = {
-        "project_guide_sha256": guide_hashes,
-        "schema_version": RECEIPT_SCHEMA,
-        "status": status,
-        "run_id": run_id,
-        "from_seat": caller,
-        "to_seat": target,
-        "repo_id": repo_id,
-        "visibility": vis,
-        "cwd": str(eff_cwd),
-        "role": role,
-        "mode": mode,
-        "owned_files": owned_list,
-        "isolated_readonly_snapshot": isolated_readonly_snapshot,
-        "authorized_by": auth_label,
-        "channel": ch_name,
-        "request_msg_id": request_msg_id,
-        "reply_msg_id": None,
-        "swarm_id": swarm_id,
-        "parent_run_id": parent_run_id,
-        "depth": eff_depth,
-        "max_depth": eff_max_depth,
-        "max_nested": max_nested,
-        "incursion_depth": eff_incursion_depth,
-        "timeout_sec": eff_timeout_sec,
-        "driver": spec.driver,
-        "model": spec.model,
-        "model_family": spec.model_family,
-        "hosting": spec.hosting,
-        "exit_code": exit_code,
-        "elapsed_ms": elapsed_ms,
-        "remote_session_id": remote_session_id,
-        "provider_handle": remote_session_id,
-        "driver_meta": driver_meta,
-        "guide_mode": eff_guide_mode,
-        "prompt_bytes": prompt_bytes,
-        "prompt_sha256": prompt_sha256,
-        "prompt_budget_warning": prompt_budget_warning,
-        "partial_output": driver_meta.get("partial_output") or None,
-        "alloc_warning": alloc_warning,
-        "reply_text": reply_text,
-        "error": error_text,
-        "packet_text": packet_text,
-        "receipt_path": str(run_dir / "receipt.json"),
-        "finished_utc": utc_now_str(),
-        "cleanup": cleanup,
-    }
-    atomic_write_json(run_dir / "receipt.json", receipt)
-    tracker.set(
-        run_status.RECEIPT_TO_STATE.get(status, status.lower()),
-        receipt_status=status,
-        exit_code=exit_code,
-        cleanup=cleanup,
-        driver_elapsed_ms=elapsed_ms,
-        finished_utc=receipt["finished_utc"],
-        error_kind=("driver_error" if (settle_failed or parse_failed) else _error_kind(status, exit_code, interrupted, reply_text))
-        if status in ("FAILED", "TIMEOUT") else None,
-    )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+        # 8b. Idempotently settle per-platform allocation reservation & auto-detect rate-limit hits
+        # Settlement can never strand a run: any failure here still ends in a terminal status and a receipt.
+        settle_failed = False
+        if metered and status != "DISPATCHED_ASYNC":
+            try:
+                raw_cost = driver_meta.get("total_cost_usd")
+                bounded = run_status.bounded_number(raw_cost)
+                cost_val: float | None = float(bounded) if bounded is not None else None
+                rl_hit = status != "COMPLETED" and alloc_watch.detect_rate_limit_text(f"{error_text}\n{reply_text}")
+                alloc_watch.settle_run(
+                    root,
+                    platform=spec.model_family,
+                    run_id=run_id,
+                    cost_usd=cost_val,
+                    rate_limited=rl_hit,
+                    detail=redact_clip(error_text, 200, keep="head") if rl_hit else "",
+                )
+            except Exception as exc:  # noqa: BLE001 - settlement is bookkeeping; the run must still settle.
+                status = "FAILED"
+                exit_code = exit_code or 1
+                settle_failed = True
+                error_text = (f"{error_text}\n" if error_text else "") + (
+                    f"Allocation settlement failed: {redact_clip(type(exc).__name__, 60, keep='head')}")
+        if "total_cost_usd" in driver_meta and run_status.bounded_number(driver_meta["total_cost_usd"]) is None:
+            del driver_meta["total_cost_usd"]  # out-of-range numbers are dropped, never carried into records
+
+        receipt: dict[str, Any] = {
+            "project_guide_sha256": guide_hashes,
+            "schema_version": RECEIPT_SCHEMA,
+            "status": status,
+            "run_id": run_id,
+            "from_seat": caller,
+            "to_seat": target,
+            "repo_id": repo_id,
+            "visibility": vis,
+            "cwd": str(eff_cwd),
+            "role": role,
+            "mode": mode,
+            "owned_files": owned_list,
+            "isolated_readonly_snapshot": isolated_readonly_snapshot,
+            "authorized_by": auth_label,
+            "channel": ch_name,
+            "request_msg_id": request_msg_id,
+            "reply_msg_id": None,
+            "swarm_id": swarm_id,
+            "parent_run_id": parent_run_id,
+            "depth": eff_depth,
+            "max_depth": eff_max_depth,
+            "max_nested": max_nested,
+            "incursion_depth": eff_incursion_depth,
+            "timeout_sec": eff_timeout_sec,
+            "driver": spec.driver,
+            "model": spec.model,
+            "model_family": spec.model_family,
+            "hosting": spec.hosting,
+            "exit_code": exit_code,
+            "elapsed_ms": elapsed_ms,
+            "remote_session_id": remote_session_id,
+            "provider_handle": remote_session_id,
+            "driver_meta": driver_meta,
+            "guide_mode": eff_guide_mode,
+            "prompt_bytes": prompt_bytes,
+            "prompt_sha256": prompt_sha256,
+            "prompt_budget_warning": prompt_budget_warning,
+            "partial_output": driver_meta.get("partial_output") or None,
+            "alloc_warning": alloc_warning,
+            "reply_text": reply_text,
+            "error": error_text,
+            "packet_text": packet_text,
+            "receipt_path": str(run_dir / "receipt.json"),
+            "finished_utc": utc_now_str(),
+            "cleanup": cleanup,
+        }
+        atomic_write_json(run_dir / "receipt.json", receipt)
+        tracker.set(
+            run_status.RECEIPT_TO_STATE.get(status, status.lower()),
+            receipt_status=status,
+            exit_code=exit_code,
+            cleanup=cleanup,
+            driver_elapsed_ms=elapsed_ms,
+            finished_utc=receipt["finished_utc"],
+            error_kind=("driver_error" if (settle_failed or parse_failed) else _error_kind(status, exit_code, interrupted, reply_text))
+            if status in ("FAILED", "TIMEOUT") else None,
+        )
+    except Exception as exc:
+        receipt = _settle_crashed_run(run_dir, tracker, exc, run_id=run_id, caller=caller, target=target,
+                                      repo_id=repo_id, metered=metered, root=root, spec=spec)
+        if isinstance(exc, PolicyRefusalError):
+            raise  # settled on disk; a policy refusal still reaches the caller as one
+        return receipt
     # 9. Post the response into the seat_bus thread only after the receipt and terminal state are on disk,
     # so a rejected bus message can never strand a finished run in 'started' without a receipt.
     reply_msg_id: str | None = None
@@ -2477,7 +2495,7 @@ def invoke_seat(
             )
             reply_msg_id = posted["message"]["id"]
         except Exception as exc:  # noqa: BLE001 - the bus is a notification; the receipt is the record.
-            bus_error = redact_clip(f"{type(exc).__name__}: {exc}", 300, keep="head")
+            bus_error = cli_error_text(exc)
         receipt["reply_msg_id"] = reply_msg_id
         if bus_error:
             receipt["bus_error"] = bus_error
@@ -2485,6 +2503,44 @@ def invoke_seat(
         tracker.set(reply_msg_id=reply_msg_id, bus_rejected=bool(bus_error))
     if interrupted is not None:
         raise interrupted
+    return receipt
+
+
+def _settle_crashed_run(run_dir: Path, tracker: Any, exc: BaseException, *, run_id: str, caller: str,
+                        target: str, repo_id: str, metered: bool, root: Path, spec: Any) -> dict[str, Any]:
+    """Write a terminal status and a minimal receipt for a run that raised between launch and receipt.
+    Each step is best effort and independent, so one failing write cannot block the others."""
+    kind = "policy_refusal" if isinstance(exc, PolicyRefusalError) else "driver_error"
+    receipt: dict[str, Any] = {
+        "schema_version": RECEIPT_SCHEMA,
+        "status": "FAILED",
+        "run_id": run_id,
+        "from_seat": caller,
+        "to_seat": target,
+        "repo_id": repo_id,
+        "error": cli_error_text(exc),
+        "error_kind": kind,
+        "receipt_path": str(run_dir / "receipt.json"),
+        "finished_utc": utc_now_str(),
+    }
+    try:
+        atomic_write_json(run_dir / "receipt.json", receipt)
+    except Exception:  # noqa: BLE001, S110 - best effort; the other settlement writes still run.
+        pass
+    try:
+        tracker.stop_heartbeat()
+    except Exception:  # noqa: BLE001, S110 - best effort; the other settlement writes still run.
+        pass
+    try:
+        tracker.set("failed", receipt_status="FAILED", error_kind=kind, finished_utc=receipt["finished_utc"])
+    except Exception:  # noqa: BLE001, S110 - best effort; the other settlement writes still run.
+        pass
+    if metered:
+        try:
+            alloc_watch.settle_run(root, platform=spec.model_family, run_id=run_id, cost_usd=None,
+                                   rate_limited=False, detail="")
+        except Exception:  # noqa: BLE001, S110 - best effort; the other settlement writes still run.
+            pass
     return receipt
 
 
@@ -2660,7 +2716,7 @@ class _ProcessGroup:
                     detail.append(f"taskkill exit {tk.returncode}: "
                                   f"{redact_clip((tk.stderr or tk.stdout).strip(), 160, keep='head')}")
             except (OSError, subprocess.SubprocessError) as exc:
-                detail.append(f"taskkill error: {exc}")
+                detail.append(f"taskkill error ({type(exc).__name__})")
             tree_dead = None if not detail else False  # Without a job, children cannot be verified.
         else:
             import signal
@@ -2670,7 +2726,7 @@ class _ProcessGroup:
             except ProcessLookupError:
                 pass
             except OSError as exc:
-                detail.append(f"killpg failed: {exc}")
+                detail.append(f"killpg failed ({type(exc).__name__})")
         try:
             self.proc.kill()
         except OSError:
@@ -2775,7 +2831,7 @@ def _bus_safe(text: str, vis: str) -> str:
 
 def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:
     if as_json:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(hzm_paths.dumps_redacted(payload))
         return code
     if payload.get("status") == "FAIL":
         print(f"[FAIL] {payload.get('error')}", file=sys.stderr)
@@ -2832,7 +2888,7 @@ def _emit(payload: dict[str, Any], as_json: bool, code: int = 0) -> int:
         print(payload["packet_text"])
     elif payload.get("reply_text"):
         print("--- REPLY ---")
-        print(payload["reply_text"][:2000])
+        print(redact_clip(payload["reply_text"], 2000, keep="head"))
     if payload.get("error"):
         print(f"  error: {payload['error']}", file=sys.stderr)
     return code
@@ -3294,13 +3350,13 @@ def _main(argv: list[str] | None = None) -> int:
             if args.run_id:
                 row, status_doc = run_status.read_status(root, args.run_id)
                 if args.json:
-                    print(json.dumps({"run": row, "status": status_doc}, indent=2, ensure_ascii=False))
+                    print(hzm_paths.dumps_redacted({"run": row, "status": status_doc}))
                 else:
                     print(run_status.format_run_detail(row, status_doc))
                 return 0
             rows = run_status.list_runs(root, limit=max(1, args.limit), active_only=args.active)
             if args.json:
-                print(json.dumps({"runs": rows}, indent=2, ensure_ascii=False))
+                print(hzm_paths.dumps_redacted({"runs": rows}))
             else:
                 print(run_status.format_runs_table(rows))
             return 0

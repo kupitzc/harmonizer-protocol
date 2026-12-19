@@ -1600,7 +1600,8 @@ def test_rejected_final_bus_message_still_writes_receipt_and_terminal_state(
     res = cross_invoke.invoke_seat(root, from_seat="neon", to_seat="peer2", repo_arg="priv-proj",
                                    prompt="go", authorized_by="colin", timeout_sec=30, ignore_alloc=True)
     assert res["status"] == "COMPLETED" and res["reply_msg_id"] is None
-    assert "secret token" in res["bus_error"]
+    # Fixed template by exception type: the rejection reason text is never echoed.
+    assert res["bus_error"] and "secret token" not in res["bus_error"]
     run_dir = Path(res["receipt_path"]).parent
     assert json.loads((run_dir / "receipt.json").read_text(encoding="utf-8"))["bus_error"]
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))

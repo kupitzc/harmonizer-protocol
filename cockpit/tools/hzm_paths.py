@@ -40,18 +40,22 @@ WINDOWS_RESERVED_RE = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*
 
 VALID_VISIBILITIES = frozenset({"public", "private", "commercial", "zone_only", "local_only"})
 
-# A path separator in any encoding: backslash runs (raw or JSON-escaped any number of times), slash
-# runs, \\u005c / \\x5c / %5C, and the forward-slash forms \\u002f / \\x2f / %2F. Home paths are matched
-# on the ORIGINAL text with this separator, so no decoding step is needed to see them.
-SEP = r"(?:\\+u005[cC]|\\+x5[cC]|\\+u002[fF]|\\+x2[fF]|%5[cC]|%2[fF]|\\+|/+)+"
+# One path-separator unit in any encoding: a backslash, a slash, \u005c / \x5c / %5C, or the
+# forward-slash forms \u002f / \x2f / %2F (JSON-escaped backslashes are runs of units).
+_SEP_UNIT = r"(?:\\(?:u005[cC]|x5[cC]|u002[fF]|x2[fF])|%5[cC]|%2[fF]|\\|/)"
+# Possessive: a separator run is consumed once and never backtracked into (linear time).
+SEP = rf"(?:{_SEP_UNIT})++"
+# A separator run may only START where no separator precedes it, so a long run is scanned once.
+_RUN_START = r"(?<![\\/])(?<!%5[cC])(?<!%2[fF])(?<!\\u005[cC])(?<!\\x5[cC])(?<!\\u002[fF])(?<!\\x2[fF])"
 _COLON = r"(?::|%3[aA]|\\+u003[aA]|\\+x3[aA])"
-# A user-name segment ends at a separator, whitespace, a quote, backtick or angle bracket, or at an escape start.
-_NAME = r"[^/\\\s%\"'<>`]+"
+# The user-name segment runs to the next separator in ANY encoding, a quote, backtick, angle bracket,
+# line break or the end, so spaces ("Alice Smith") and percent codes (%41lice) are masked with it.
+_NAME = rf"(?:(?!{_SEP_UNIT})[^\"'<>`\r\n])++"
 
 FORBIDDEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Home paths need no leading boundary: a path glued to a flag (-I/home/x, -LC:/Users/x) is caught.
     (re.compile(rf"[A-Za-z]{_COLON}{SEP}(?i:Users){SEP}{_NAME}"), "hardcoded personal user path"),
-    (re.compile(rf"{SEP}(?:Users|home){SEP}{_NAME}"), "hardcoded POSIX home path"),
+    (re.compile(rf"{_RUN_START}{SEP}(?:Users|home){SEP}{_NAME}"), "hardcoded POSIX home path"),
     (re.compile(r"local_private", re.IGNORECASE), "local_private path reference"),
     (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY", re.IGNORECASE), "private key material"),
     (
@@ -170,50 +174,23 @@ def swarm_channel(swarm_id: str) -> str:
     return clean_channel(f"swarm--{clean_slug(swarm_id, 'swarm id')}")
 
 
-_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
-_HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
-_PERCENT_ESCAPE_RE = re.compile(r"%([0-9a-fA-F]{2})")
-_MULTI_BACKSLASH_RE = re.compile(r"\\{2,}")
 _FOLD_MAX_ROUNDS = 8
-
-
-def _collapse_backslashes(text: str) -> str:
-    return _MULTI_BACKSLASH_RE.sub(lambda _m: "\\", text)
-
-
-def _decode_unicode(text: str) -> str:
-    return _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
-
-
-def _decode_hex(text: str) -> str:
-    return _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
-
-
-def _decode_percent(text: str) -> str:
-    return _PERCENT_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
-
-
-def _decode_json_punct(text: str) -> str:
-    return text.replace("\\/", "/").replace('\\"', '"')
-
-
-# Each folding step does ONE kind of transformation, and every intermediate result is checked.
-_FOLD_STEPS = (_collapse_backslashes, _decode_unicode, _decode_hex, _decode_percent, _decode_json_punct)
-
-
-def _fold_once(text: str) -> str:
-    """One full round: every step once, in order (used only to find the fixed point)."""
-    for step in _FOLD_STEPS:
-        text = step(text)
-    return text
+# Each folding rule does ONE kind of transformation; every intermediate result is checked.
+_FOLD_RULES: tuple[tuple[re.Pattern[str], Any], ...] = (
+    (re.compile(r"\\{2,}"), lambda _m: "\\"),                                   # collapse backslash runs
+    (re.compile(r"\\u([0-9a-fA-F]{4})"), lambda m: chr(int(m.group(1), 16))),   # \uXXXX
+    (re.compile(r"\\x([0-9a-fA-F]{2})"), lambda m: chr(int(m.group(1), 16))),   # \xXX
+    (re.compile(r"%([0-9a-fA-F]{2})"), lambda m: chr(int(m.group(1), 16))),     # %XX
+    (re.compile(r"\\([/\"])"), lambda m: m.group(1)),                          # JSON \/ and \"
+)
 
 
 def _fold_steps(text: str):
-    """Yield (step, result) pairs, one transformation kind at a time, until a full round changes nothing."""
+    """Yield each folding stage, one transformation kind at a time, until a full round changes nothing."""
     for _ in range(_FOLD_MAX_ROUNDS):
         changed = False
-        for step in _FOLD_STEPS:
-            nxt = step(text)
+        for rx, fn in _FOLD_RULES:
+            nxt = rx.sub(fn, text)
             if nxt != text:
                 changed = True
                 text = nxt
@@ -228,28 +205,62 @@ def fold_stages(text: str) -> list[str]:
 
 
 def fold_separator_escapes(text: str) -> str:
-    """Undo escaping to a fixed point before matching, so nested encodings cannot hide a secret.
+    """The fixed point of folding (for callers that only need it; matching checks every stage)."""
+    return fold_stages(text)[-1]
 
-    Each round collapses backslash runs (nested JSON string escaping), decodes \\uXXXX, \\xXX and
-    %XX escapes, and the JSON \\/ and \\" escapes; rounds repeat until nothing changes (cap 8).
-    Used for matching only; callers never decode untrusted text for any other purpose.
-    """
+
+def _mapped_stages(text: str):
+    """Yield (stage, spans): spans[i] is the half-open range of ORIGINAL characters that stage
+    character i came from, so a match found in any stage can be masked on the original text."""
+    spans = [(i, i + 1) for i in range(len(text))]
+    yield text, spans
     for _ in range(_FOLD_MAX_ROUNDS):
-        folded = _fold_once(text)
-        if folded == text:
-            break
-        text = folded
-    return text
+        changed = False
+        for rx, fn in _FOLD_RULES:
+            chars: list[str] = []
+            nspans: list[tuple[int, int]] = []
+            pos = 0
+            for m in rx.finditer(text):
+                chars.append(text[pos:m.start()])
+                nspans.extend(spans[pos:m.start()])
+                rep = fn(m)
+                whole = (spans[m.start()][0], spans[m.end() - 1][1])
+                chars.append(rep)
+                nspans.extend([whole] * len(rep))
+                pos = m.end()
+            if pos:
+                chars.append(text[pos:])
+                nspans.extend(spans[pos:])
+                text, spans, changed = "".join(chars), nspans, True
+                yield text, spans
+        if not changed:
+            return
 
 
 _LOCAL_PATH_LABELS = frozenset({"hardcoded personal user path", "hardcoded POSIX home path", "operator home path"})
 _OPERATOR_CACHE: dict[tuple, list[tuple[re.Pattern[str], str]]] = {}
 
 
+def _encoded_literal(value: str) -> str:
+    """A regex for ``value`` where every character may also appear percent-encoded or \\x / \\u
+    escaped (with any run of escaping backslashes), and separators in any encoding."""
+    out = []
+    for ch in value:
+        if ch in "/\\":
+            out.append(SEP)
+            continue
+        o = ord(ch)
+        alts = [re.escape(ch), rf"\\+u{o:04x}"]
+        if o < 256:
+            alts += [f"%{o:02x}", rf"\\+x{o:02x}"]
+        out.append("(?:" + "|".join(alts) + ")")
+    return "".join(out)
+
+
 def _operator_patterns() -> list[tuple[re.Pattern[str], str]]:
-    """Runtime-only patterns for THIS machine's operator: the literal home directory and user name in
-    any separator encoding. Built from Path.home(), USERPROFILE, HOME, USERNAME and USER at call time;
-    no real value is ever written into source."""
+    """Runtime-only patterns for THIS machine's operator: the literal home directory and user name,
+    spaces included, with any character escaped or percent-encoded. Built from Path.home(),
+    USERPROFILE, HOME, USERNAME and USER at call time; no real value is ever written into source."""
     try:
         home_dirs = {str(Path.home())}
     except (RuntimeError, OSError):
@@ -266,13 +277,15 @@ def _operator_patterns() -> list[tuple[re.Pattern[str], str]]:
         parts = [p for p in re.split(r"[/\\]+", home) if p]
         if len(parts) < 2:
             continue
-        drive = re.escape(parts[0][:-1]) + _COLON if parts[0].endswith(":") else re.escape(parts[0])
-        body = SEP.join(re.escape(p) for p in parts[1:])
-        prefix = drive + SEP if parts[0].endswith(":") else SEP + drive + SEP
+        if parts[0].endswith(":"):
+            prefix = re.escape(parts[0][:-1]) + _COLON + SEP
+        else:
+            prefix = _RUN_START + SEP + _encoded_literal(parts[0]) + SEP
+        body = SEP.join(_encoded_literal(p) for p in parts[1:])
         pats.append((re.compile(prefix + body, re.IGNORECASE), "operator home path"))
-    for name in sorted(n for n in names if len(n) >= 3):
-        pats.append((re.compile(SEP + re.escape(name) + r"(?![A-Za-z0-9_.-])", re.IGNORECASE),
-                     "operator home path"))
+    for name in sorted(n for n in names if len(n.strip()) >= 3):
+        pats.append((re.compile(_RUN_START + SEP + _encoded_literal(name) + r"(?![A-Za-z0-9_.-])",
+                                re.IGNORECASE), "operator home path"))
     _OPERATOR_CACHE.clear()
     _OPERATOR_CACHE[key] = pats
     return pats
@@ -282,38 +295,64 @@ def _all_patterns() -> list[tuple[re.Pattern[str], str]]:
     return [*FORBIDDEN_PATTERNS, *_operator_patterns()]
 
 
-def redact_secrets(text: Any, *, keep_local_paths: bool = False) -> str:
-    """Mask everything check_safe_text refuses.
+_UNMASKABLE = "<REDACTED:unmaskable_content>"
 
-    Matching covers the original text and every single-kind folding stage. When nothing matches the
-    text is returned unchanged. Matches are masked in place in the original first; only if something
-    is still flagged after that (a token visible only once decoded) is one folding step applied and the
-    result masked again, step by step, until nothing changes.
+
+def redact_secrets(text: Any, *, keep_local_paths: bool = False) -> str:
+    """Mask everything check_safe_text refuses, on the ORIGINAL characters.
+
+    Every pattern is matched on the original text and on every single-kind folding stage; a match in
+    a stage is mapped back to the original characters it came from. The union of those spans is
+    replaced; the rest of the text (JSON escaping included) is never rewritten. If the result would
+    still fail the forbidden check, the whole value is replaced.
     """
     out = str(text or "")
     if forbidden_label(out, allow_local_paths=keep_local_paths) is None:
         return out
     pats = [(pat, label) for pat, label in _all_patterns()
             if not (keep_local_paths and label in _LOCAL_PATH_LABELS)]
-
-    def _mask(value: str) -> str:
+    found: list[tuple[int, int, str]] = []
+    for stage, spans in _mapped_stages(out):
         for pat, label in pats:
-            value = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", value)
-        return value
+            for m in pat.finditer(stage):
+                if m.end() > m.start():
+                    found.append((spans[m.start()][0], spans[m.end() - 1][1], label))
+    found.sort()
+    pieces: list[str] = []
+    pos = 0
+    i = 0
+    while i < len(found):
+        start, end, label = found[i]
+        while i + 1 < len(found) and found[i + 1][0] < end:
+            i += 1
+            end = max(end, found[i][1])
+        pieces.append(out[pos:start] if start >= pos else "")
+        pieces.append(f"<REDACTED:{label.replace(' ', '_')}>")
+        pos = max(pos, end)
+        i += 1
+    pieces.append(out[pos:])
+    result = "".join(pieces)
+    if forbidden_label(result, allow_local_paths=keep_local_paths) is not None:
+        return _UNMASKABLE  # the final check never accepts a partial mask
+    return result
 
-    out = _mask(out)
-    if forbidden_label(out, allow_local_paths=keep_local_paths) is None:
-        return out  # masked in place: the rest of the text (e.g. JSON escaping) is untouched
-    for _ in range(_FOLD_MAX_ROUNDS):
-        changed = False
-        for step in _FOLD_STEPS:
-            nxt = step(out)
-            if nxt != out:
-                changed = True
-                out = _mask(nxt)
-        if not changed:
-            break
-    return out
+
+def dumps_redacted(value: Any) -> str:
+    """CLI JSON output: sanitize the OBJECT, then serialize (never redact serialized text)."""
+    return json.dumps(redact_obj(value), indent=2, ensure_ascii=False)
+
+
+def redact_obj(value: Any, *, keep_local_paths: bool = False) -> Any:
+    """Structured redaction: every string leaf (dict keys included) is redacted; structure is kept.
+    JSON output is sanitized this way BEFORE it is serialized."""
+    if isinstance(value, str):
+        return redact_secrets(value, keep_local_paths=keep_local_paths)
+    if isinstance(value, dict):
+        return {redact_secrets(str(k), keep_local_paths=keep_local_paths):
+                redact_obj(v, keep_local_paths=keep_local_paths) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_obj(v, keep_local_paths=keep_local_paths) for v in value]
+    return value
 
 
 def redact_clip(text: Any, limit: int, *, keep: str = "tail") -> str:
@@ -577,7 +616,17 @@ class RedactingStream:
         self._inner = inner
 
     def write(self, text: str) -> int:
-        self._inner.write(redact_secrets(text))
+        masked = redact_secrets(text)
+        if masked != text:
+            # Already-serialized JSON is never rewritten as text: it is parsed, redacted leaf by leaf
+            # and serialized again, so the output stays valid JSON.
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                obj = None
+            if isinstance(obj, (dict, list)):
+                masked = json.dumps(redact_obj(obj), indent=2, ensure_ascii=False) + ("\n" if text.endswith("\n") else "")
+        self._inner.write(masked)
         return len(text)
 
     def __getattr__(self, name: str) -> Any:
@@ -743,7 +792,7 @@ def win_to_wsl_path(path: Path | str) -> str:
 def create_exclusive_json(path: Path, payload: dict[str, Any]) -> None:
     """Publish a complete message exactly once, including for concurrent readers."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    data = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8", "backslashreplace")
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".message-", suffix=".tmp")
     tmp = Path(name)
     try:
@@ -766,7 +815,9 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        # backslashreplace: a lone surrogate (from an escaped one in untrusted output) is written as a
+        # JSON \uXXXX escape instead of raising, so a record can always be written.
+        with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace", newline="\n") as handle:
             handle.write(text)
         os.replace(tmp_path, path)
     except Exception:

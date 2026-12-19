@@ -625,7 +625,7 @@ def _semantic_boundary_for_repo(repo_id: str) -> tuple[str, str]:
         if low == prefix or low.startswith(prefix):
             return prefix, label
     clean = low.replace("_", "-").strip("-") or "workspace"
-    pretty = " ".join(part.capitalize() for part in clean.split("-"))[:28]
+    pretty = hzm_paths.redact_clip(" ".join(part.capitalize() for part in clean.split("-")), 28, keep="head")
     return clean, pretty
 
 
@@ -1229,8 +1229,8 @@ class _OnceSnapshot:
         if self._snap is None:
             try:
                 self._snap = hzm_paths.load_projects_index(self._root)
-            except (OSError, ValueError):
-                self._snap = {}  # unreadable registry: nothing project-scoped is shown
+            except (OSError, ValueError, TypeError):
+                self._snap = {}  # unreadable or malformed registry: nothing project-scoped is shown
         return self._snap
 
 
@@ -2949,7 +2949,7 @@ def make_handler(
                         cache._items.pop("seat_health", None)
                         cache._items.pop("goldwave_fabric", None)
                 except (ValueError, TypeError, KeyError) as exc:
-                    self._send_json(400, {"error": str(exc)})
+                    self._send_json(400, {"error": hzm_paths.cli_error_text(exc)})
                     return
                 self._send_json(200, res)
                 return
@@ -2978,7 +2978,7 @@ def make_handler(
                     source="cockpit_hud",
                 )
             except (ValueError, TypeError, KeyError) as exc:
-                self._send_json(400, {"error": str(exc)})
+                self._send_json(400, {"error": hzm_paths.cli_error_text(exc)})
                 return
             self._send_json(200, res)
 

@@ -658,7 +658,7 @@ def spawn_worker(
             depth=depth,
             max_depth=int(ledger["limits"]["max_depth"]),
             max_nested=0 if role == "auditor" else max(0, int(max_nested)),
-            owned_files=norm_owned,
+            owned_files=norm_owned or None,  # None = no scope given; an explicit [] is refused
             isolated_readonly_snapshot=isolated_ro_snapshot,
             coords=coords,
             refs=refs,

@@ -51,6 +51,7 @@ from hzm_paths import (
     inbox_channel,
     outbound_gate,
     outbound_repo_id,
+    redact_clip,
     refuse_forbidden_inputs,
     resolve_repo,
     room_channel,
@@ -1111,7 +1112,7 @@ def _emit(payload: dict[str, Any], as_json: bool, brief: bool = False, code: int
                 body_text = str(m.get("body") or "")
                 preview = body_text.strip().splitlines()[0] if body_text.strip() else ""
                 if preview:
-                    print(f"     {preview[:160]}")
+                    print(f"     {redact_clip(preview, 160, keep='head')}")
     elif action == "read":
         m = payload["message"]
         print(f"=== {m['id']} [{m['channel']} · {m['kind']}/{m['priority']}] ===")

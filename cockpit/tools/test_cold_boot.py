@@ -234,7 +234,8 @@ def test_boot_injection_failure_is_logged_not_swallowed(
     lines = cross_invoke._build_cold_boot_context_lines(ws, repo_id="demo-priv", cwd=ws, prompt="x",
                                                         session_id=None, vis="private")
     assert lines == []
-    assert "cold-boot context skipped (RuntimeError: cold boot broke)" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "cold-boot context skipped" in err and "RuntimeError" in err and "cold boot broke" not in err
 
 
 def test_cold_boot_ships_in_wheel_and_sdist() -> None:

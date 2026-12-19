@@ -248,10 +248,9 @@ def _seat(value: str) -> str:
 def _check_safe_text(fields: list[str]) -> None:
     import hzm_paths
 
-    try:
-        hzm_paths.check_safe_text(fields)
-    except ValueError as exc:
-        raise ValueError(str(exc).replace("record", "seat flag")) from None
+    label = hzm_paths.forbidden_label("\n".join(f for f in fields if f))
+    if label is not None:
+        raise InputRefusedError(f"Refusing to write seat flag containing {label}.")
 
 
 def _git_stdout(repo_path: Path | None, args: list[str]) -> str | None:
@@ -703,13 +702,13 @@ def _delta_digest(text: str, max_chars: int = 800) -> str:
         elif section == "carry":
             out.append(ln)
         elif section == "changed" and s.startswith("- ") and changed_bullets < 2:
-            out.append(ln if len(ln) <= 220 else ln[:217].rstrip() + "...")
+            out.append(ln if len(ln) <= 220 else hzm_paths.redact_clip(ln, 217, keep="head").rstrip() + "...")
             changed_bullets += 1
     digest = "\n".join(out).strip()
     if not digest:
         digest = text.strip()
     if len(digest) > max_chars:
-        digest = digest[: max_chars - 3].rstrip() + "..."
+        digest = hzm_paths.redact_clip(digest, max_chars - 3, keep="head").rstrip() + "..."
     return digest
 
 
@@ -775,7 +774,7 @@ def _campaign_summary(
         ctx = campaign.context_for(root, repo_id, repo, vis, state, placement)
         return campaign.pickup_summary(root, ctx, seat, brief=brief)
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        return {"error": str(exc)}
+        return {"error": hzm_paths.cli_error_text(exc)}
 
 
 def _inbox_summary(
@@ -791,7 +790,7 @@ def _inbox_summary(
     try:
         import seat_bus
     except ImportError as exc:
-        return {"error": str(exc)} if include_global else None
+        return {"error": hzm_paths.cli_error_text(exc)} if include_global else None
     try:
         if include_global:
             return seat_bus.pickup_unread_summary(
@@ -799,7 +798,7 @@ def _inbox_summary(
             )
         return seat_bus.pickup_unread_summary(root, repo_id, repo, vis, seat, brief=brief)
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        return {"error": str(exc)}
+        return {"error": hzm_paths.cli_error_text(exc)}
 
 
 def _send_command(repo_id: str, seat: str) -> str | None:
@@ -893,7 +892,7 @@ def _pickup_recall_pointers(
 
     gw_url = os.environ.get("HZM_GOLDWAVE_URL", "http://127.0.0.1:8788").rstrip("/")
     qs = urllib.parse.urlencode(
-        {"q": q[:220], "top": max(1, min(6, int(top_k))), "vault_only": "1" if vault_only else "0"}
+        {"q": hzm_paths.redact_clip(q, 220, keep="head"), "top": max(1, min(6, int(top_k))), "vault_only": "1" if vault_only else "0"}
     )
     try:
         with urllib.request.urlopen(f"{gw_url}/api/recall?{qs}", timeout=0.35) as resp:
@@ -941,7 +940,7 @@ def _alloc_summary(root: Path, brief: bool) -> dict | None:
         except TypeError:
             return alloc_watch.pickup_alloc_summary(root, brief=brief)
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        return {"error": str(exc)}
+        return {"error": hzm_paths.cli_error_text(exc)}
 
 
 BIG_ALLOC_MODES = frozenset({"audit_prep", "campaign_multi_agent"})
@@ -1094,6 +1093,7 @@ def _packet_alloc_summary(root: Path, seat: str, *, now: datetime) -> tuple[str 
         info = alloc_watch.evaluate_platform(entry, thresholds, now)
         status = info["status"]
         note = " ".join(str(info.get("note") or "").split())
+        note = hzm_paths.redact_secrets(note)  # redact first, clip after
         if len(note) > 80:
             note = note[:77].rstrip() + "..."
         note_tag = f" [{note}]" if note else ""
@@ -1113,7 +1113,7 @@ def _packet_alloc_summary(root: Path, seat: str, *, now: datetime) -> tuple[str 
 
         return f"{plat}={status}{note_tag}", None
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-        return None, str(exc)
+        return None, hzm_paths.cli_error_text(exc)
 
 
 def _project_unread_item(item: dict) -> dict[str, object]:
@@ -1287,7 +1287,7 @@ def _packet_campaign_slice(
         omitted_rev = max(0, len(eligible) - len(capped_rev))
         return capped_mine, omitted_mine, capped_rev, omitted_rev, None
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        return [], 0, [], 0, str(exc)
+        return [], 0, [], 0, hzm_paths.cli_error_text(exc)
 
 
 def _build_pickup_packet(
@@ -1822,7 +1822,7 @@ def _print_next(nxt: dict | None, label: str, matches: list[str] | None = None) 
 
 def _emit(payload: dict, as_json: bool, code: int) -> int:
     if as_json:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(hzm_paths.dumps_redacted(payload))
         return code
     if payload.get("status") == "FAIL":
         print(f"[FAIL] {payload.get('error')}", file=sys.stderr)

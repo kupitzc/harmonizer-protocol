@@ -86,9 +86,16 @@ def test_runtime_operator_home_is_caught_in_any_encoding(monkeypatch: pytest.Mon
 
 def test_operator_values_are_never_in_source() -> None:
     import os
+    import re as _re
     src = Path(hzm_paths.__file__).read_text(encoding="utf-8")
     name = os.environ.get("USERNAME") or os.environ.get("USER") or ""
-    assert len(name) < 3 or name not in src
+    common = {"root", "user", "admin", "runner", "ubuntu", "test", "users", "home"}
+    if len(name) < 3 or name.lower() in common:
+        return  # too short or too common to mean anything in source
+    # Whole path components or whole words only: an ordinary name may occur inside other words.
+    assert not _re.search(rf"(?<![A-Za-z0-9_]){_re.escape(name)}(?![A-Za-z0-9_])", src, _re.IGNORECASE)
+    home = str(Path.home())
+    assert home not in src and home.replace("\\", "/") not in src
 
 
 @pytest.mark.parametrize("home", HOMES)

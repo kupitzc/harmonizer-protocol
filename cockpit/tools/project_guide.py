@@ -29,6 +29,7 @@ from hzm_paths import (
     check_safe_text,
     file_lock,
     local_runtime_dir,
+    redact_clip,
     use_utf8_output,
 )
 from where import is_local_only, load_manifest
@@ -344,7 +345,7 @@ def _git(mirror, *args, data=None, index=None):
                             capture_output=True, env=env, timeout=60, creationflags=HIDDEN_CONSOLE)
     if result.returncode:
         raise ValueError(f"Guide publication failed during git {args[0]}: "
-                         + result.stderr.decode("utf-8", "replace").strip()[:500])
+                         + redact_clip(result.stderr.decode("utf-8", "replace").strip(), 500, keep="head"))
     return result.stdout.decode("utf-8").strip()
 
 

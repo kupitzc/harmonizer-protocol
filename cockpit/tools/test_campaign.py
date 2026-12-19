@@ -225,7 +225,8 @@ def test_unreadable_item_fails_commands_but_not_pickup(tmp_path, monkeypatch):
     buf = io.StringIO()
     with redirect_stdout(buf):
         assert sf.main(["--root", str(tmp_path), "--json", "pickup", "--seat", "neon", "--repo", "sample"]) == 0
-    assert "broken.json" in json.loads(buf.getvalue())["campaign"]["error"]
+    err = json.loads(buf.getvalue())["campaign"]["error"]
+    assert err and "broken.json" not in err  # fixed template by type; no file names or free text
 
 
 def test_rejects_unsafe_text_ids_links_and_bad_input(tmp_path, monkeypatch):

@@ -31,6 +31,7 @@ from hzm_paths import (
     clean_slug,
     discover_root,
     file_lock,
+    redact_clip,
     runs_dir,
     use_utf8_output,
     utc_now_str,
@@ -728,7 +729,7 @@ def settle_run(
         if rate_limited:
             entry["throttled"] = True
             entry["throttled_utc"] = utc_now_str()
-            entry["throttle_detail"] = detail[:240] if detail else "rate limit detected"
+            entry["throttle_detail"] = redact_clip(detail, 240, keep="head") if detail else "rate limit detected"
             entry["anchor_pct"] = 0.0
             entry["anchor_utc"] = utc_now_str()
             entry["anchor_source"] = "rate_limit_hit"

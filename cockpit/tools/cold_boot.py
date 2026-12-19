@@ -91,7 +91,7 @@ _SIBLING_AGENT_FILES = ("START_HERE.md", "CLAUDE.md", "GEMINI.md", "COLD_START.m
 
 
 def _note_skip(section: str, exc: BaseException) -> None:
-    print(f"cold_boot: {section} skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
+    print(f"cold_boot: {section} skipped ({hzm_paths.cli_error_text(exc)})", file=sys.stderr)
 
 
 def _safe_rel(path: Path, root: Path) -> str | None:
@@ -334,10 +334,10 @@ def _extract_doc_brief(md_path: Path) -> tuple[str, str, int, str]:
             continue
         if s.startswith("#"):
             if not heading:
-                heading = s.lstrip("#").strip()[:100]
+                heading = hzm_paths.redact_clip(s.lstrip("#").strip(), 100, keep="head")
             continue
         if not summary:
-            summary = " ".join(s.split())[:150]
+            summary = hzm_paths.redact_clip(" ".join(s.split()), 150, keep="head")
             if heading:
                 break
     return heading or md_path.name, summary, len(raw), digest
@@ -434,6 +434,28 @@ def _restricted_project_paths(
     return out
 
 
+def _disclosure_mode(root_res: Path, index: Any, target_dir: Path | None, proj_rec: dict | None) -> str:
+    """What may be listed, decided by PATH from the canonical index (never by a successful ID lookup).
+
+    - inside a registered public checkout (any row, whatever its ID): "public";
+    - a target with no project record that is not the workspace root: "deny" (only registered public
+      checkouts with no restricted path under them are listed);
+    - otherwise the record's own visibility (the workspace root keeps the workspace view).
+    """
+    if index is None or not hasattr(index, "is_public_checkout"):
+        return "deny"
+    if target_dir is not None:
+        try:
+            tgt = target_dir.resolve()
+        except OSError:
+            return "deny"
+        if index.is_public_checkout(tgt):
+            return "public"
+        if proj_rec is None and tgt != root_res:
+            return "deny"
+    return str((proj_rec or {}).get("visibility") or "")
+
+
 def discover_core_dirs(
     root: Path,
     target_dir: Path | None = None,
@@ -459,12 +481,18 @@ def discover_core_dirs(
         # Visibility is unknown, so no directory name can be shown safely.
         return {"workspace": [], "project": [], "project_entry_files": [], "withheld": "registry_unreadable"}
     hidden = _restricted_project_paths(root_res, index, visibility, pol)
+    deny = visibility == "deny" or index is None
+    public_paths = set(index.public_paths) if index is not None else set()
+    restricted = [p for p, v in (index.path_visibility.items() if index is not None else ()) if v != "public"]
 
     def _hidden(path: Path) -> bool:
         try:
             res = path.resolve()
         except OSError:
             return True
+        if deny:
+            # Default deny: only a registered public checkout with no restricted path under it.
+            return res not in public_paths or any(r == res or r.is_relative_to(res) for r in restricted)
         return any(res == h or res.is_relative_to(h) for h in hidden)
 
     ws_dirs: list[str] = []
@@ -610,7 +638,7 @@ def collect_live_delta(
                 ph = str(row.get("phase") or "").lower()
                 raw_note = str(row.get("task") or row.get("last_action") or ph).strip()
                 if len(raw_note) > 48:
-                    raw_note = raw_note[:45].rstrip() + "..."
+                    raw_note = hzm_paths.redact_clip(raw_note, 45, keep="head").rstrip() + "..."
                 label = f"{sname}({raw_note})"
                 if ph == "active":
                     delta["active_seats"].append(label)
@@ -691,11 +719,6 @@ def build_cold_boot_packet(
         eff_repo = inferred or hzm_paths.GLOBAL_REPO_ID
 
     proj_rec = idx.get(eff_repo)
-    # Disclosure keys on the public-checkout fact, never on the merged visibility: a public checkout
-    # stays public for what may be shown, whatever restricted alias shares its path.
-    disclosure_vis = str((proj_rec or {}).get("visibility") or "")
-    if proj_rec is not None and registry is not None and registry.is_public_checkout(Path(str(proj_rec["path"]))):
-        disclosure_vis = "public"
     target_dir: Path | None = None
     if explicit_global:
         target_dir = root_res
@@ -724,6 +747,7 @@ def build_cold_boot_packet(
         except (ValueError, OSError):
             pass
 
+    disclosure_vis = _disclosure_mode(root_res, registry, target_dir, proj_rec)
     agents_chain = discover_agents_hierarchy(root_res, walk_target, policy=policy, rel_paths=rel_paths)
     core_dirs = discover_core_dirs(
         root_res,
@@ -813,8 +837,8 @@ def build_cold_boot_packet(
         "path": display_proj_path,
         "rel_path": proj_rel or ".",
         "test_cmd": (proj_rec or {}).get("test_cmd"),
-        "milestone": str((proj_rec or {}).get("milestone") or "")[:220],
-        "next_action": str((proj_rec or {}).get("next_action") or "")[:220],
+        "milestone": hzm_paths.redact_clip((proj_rec or {}).get("milestone") or "", 220, keep="head"),
+        "next_action": hzm_paths.redact_clip((proj_rec or {}).get("next_action") or "", 220, keep="head"),
         "has_project_agents_md": has_project_agents,
     }
 
