@@ -334,14 +334,16 @@ class RunTracker:
                     **output_stats(tail_paths),
                 )
 
-        self._thread = threading.Thread(target=_beat, name="hzm-call-heartbeat", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=_beat, name="hzm-call-heartbeat", daemon=True)
+        thread.start()  # if this raises, no thread is recorded, so stop_heartbeat never joins it
+        self._thread = thread
 
     def stop_heartbeat(self) -> None:
+        """Safe to call at any time: joins only a thread that actually started."""
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
+        thread, self._thread = self._thread, None
+        if thread is not None and thread.ident is not None:
+            thread.join(timeout=5)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:

@@ -255,13 +255,14 @@ _SLICE_ALLOWLIST = {
     ("cold_boot.py", "delta['freezes'][:4]"), ("cold_boot.py", "hashlib.sha256(raw).hexdigest()[:12]"),
     ("cold_boot.py", "proj_dirs[:max_entries]"), ("cold_boot.py", "sub_cats[:8]"),
     ("cold_boot.py", "ws_dirs[:max_entries]"),
+    ("cold_boot.py", "parts[:i + 1]"),  # path-part tuple, used to walk ancestor directories
     ("cross_invoke.py", "_bus_safe(f'Started: {subject}', vis)[:200]"),  # redacted first, then clipped
     ("cross_invoke.py", "p_dirs[:10]"), ("cross_invoke.py", "uuid.uuid4().hex[:8]"),
     ("hzm_paths.py", "hashlib.sha256(repo_id.encode('utf-8')).hexdigest()[:12]"),
     ("hzm_paths.py", "hashlib.sha256(str(candidate).encode('utf-8')).hexdigest()[:12]"),
     ("hzm_paths.py", "name[:48]"),
     ("hzm_paths.py", "out[pos:]"), ("hzm_paths.py", "out[pos:start]"),
-    ("hzm_paths.py", "err.object[err.start:err.end]"),  # decoding internals, never output
+    ("hzm_paths.py", "codes[i:i + n]"),  # byte-code list being decoded, never output
     ("hzm_paths.py", "parts[0][:-1]"), ("hzm_paths.py", "parts[1:]"), ("hzm_paths.py", "red[-limit:]"),
     ("hzm_paths.py", "red[:limit]"), ("hzm_paths.py", "spans[pos:]"), ("hzm_paths.py", "spans[pos:m.start()]"),
     ("hzm_paths.py", "text[pos:]"), ("hzm_paths.py", "text[pos:m.start()]"),

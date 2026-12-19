@@ -1683,7 +1683,20 @@ def _post_json(url: str, body: dict[str, Any], headers: dict[str, str], timeout:
         return bounded_json_loads(resp.read().decode("utf-8", errors="replace"))
 
 
-_AGY_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_ASYNC_HANDLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def _valid_async_handle(handle: Any) -> bool:
+    return isinstance(handle, str) and bool(_ASYNC_HANDLE_RE.fullmatch(handle)) and not has_forbidden_text(handle)
+
+
+def _dispatched_async_status(handle: Any) -> str:
+    """The ONLY way a run becomes DISPATCHED_ASYNC, for every adapter: an async job is accepted only
+    with a valid handle (conversation or session id) to follow it up. A test checks that this
+    status is produced nowhere else."""
+    if not _valid_async_handle(handle):
+        raise OperationRefusedError("The adapter accepted an async job without a valid handle.")
+    return "DISPATCHED_ASYNC"
 
 
 def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[str, str | None, dict[str, Any]]:
@@ -1713,12 +1726,10 @@ def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[s
     conv_id = conv_id if isinstance(conv_id, str) and conv_id else None
     state = conv.get("state") if isinstance(conv, dict) else None
     run_state = state.get("runState") if isinstance(state, dict) else None
-    run_state = run_state if isinstance(run_state, str) and _AGY_TOKEN_RE.fullmatch(run_state) else None
-    if conv_id is None or not _AGY_TOKEN_RE.fullmatch(conv_id) or has_forbidden_text(conv_id):
-        # No usable handle: an async dispatch without one could never be followed up.
-        raise OperationRefusedError("Antigravity returned no valid conversation id.")
+    run_state = run_state if isinstance(run_state, str) and _ASYNC_HANDLE_RE.fullmatch(run_state) else None
+    conv_id = conv_id if _valid_async_handle(conv_id) else None  # the async gate refuses a missing id
     return (
-        f"Dispatched Antigravity conversation {conv_id} (state={run_state or 'unknown'})",
+        f"Dispatched Antigravity conversation {conv_id or '(none)'} (state={run_state or 'unknown'})",
         conv_id,
         {"run_state": run_state},
     )
@@ -2181,6 +2192,8 @@ def invoke_seat(
         raise
 
     # Launch to receipt: guarded, so ANY exception still leaves a terminal status and a receipt.
+    cleanup: dict[str, Any] | None = None
+    driver_meta: dict[str, Any] = {}
     try:
         t0 = time.monotonic()
         parse_failed = False
@@ -2188,10 +2201,8 @@ def invoke_seat(
         exit_code: int | None = 0
         reply_text = ""
         remote_session_id: str | None = None
-        driver_meta: dict[str, Any] = {}
         packet_text: str | None = None
         error_text = ""
-        cleanup: dict[str, Any] | None = None
         interrupted: BaseException | None = None
 
         if spec.driver == "mailbox_bridge":
@@ -2209,11 +2220,12 @@ def invoke_seat(
         elif spec.driver == "agy_service":
             try:
                 reply_text, remote_session_id, driver_meta = _dispatch_agy_service(envelope_text, spec, eff_subject)
-                status = "DISPATCHED_ASYNC"  # only with a validated conversation id
+                status = _dispatched_async_status(remote_session_id)
             except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
                 status = "FAILED"
                 exit_code = 1
                 error_text = cli_error_text(exc)
+                reply_text = ""
                 parse_failed = True  # settled as failed / driver_error
         elif spec.driver == "openai_compat_api":
             tracker.set("started")
@@ -2311,15 +2323,24 @@ def invoke_seat(
                     except subprocess.TimeoutExpired as exc:
                         timed_out = True
                         exc_note = cli_error_text(exc)
-                        cleanup = group.kill()
+                        cleanup = _kill_tree(group)
                     except BaseException as exc:  # noqa: BLE001 - kill the driver first; re-raised after the receipt.
-                        interrupted = exc
-                        cleanup = group.kill()
+                        interrupted = exc  # the original is kept; no cleanup step below can replace it
+                        cleanup = _kill_tree(group)
                     finally:
-                        tracker.stop_heartbeat()
-                        group.close()
-                        if writer is not None:
-                            writer.join(timeout=5)
+                        # Independent cleanup steps: each one runs whatever the others did, and a
+                        # failure is recorded (by type) instead of raised.
+                        steps: list[tuple[str, Any]] = [("stop heartbeat", tracker.stop_heartbeat),
+                                                        ("close job", group.close)]
+                        if writer is None or writer.ident is None:
+                            # The writer never took ownership of stdin: close it here.
+                            if proc.stdin is not None:
+                                steps.append(("close stdin", proc.stdin.close))
+                        elif writer.is_alive():
+                            steps.append(("join stdin writer", lambda: writer.join(timeout=5)))
+                        cleanup_errors = _run_cleanup_steps(steps)
+                        if cleanup_errors:
+                            driver_meta["cleanup_errors"] = cleanup_errors
                 raw_out = _read_log_text(stdout_log)
                 raw_err = _read_log_text(stderr_log)
                 stdout_log.write_text(raw_out, encoding="utf-8", newline="\n")
@@ -2347,7 +2368,14 @@ def invoke_seat(
                         error_text = redact_clip(reply_text if driver_meta.get("is_error") else
                                                  (raw_err or raw_out or "").strip(), 1200)
                     elif driver_meta.get("async") is True:
-                        status = "DISPATCHED_ASYNC"
+                        try:
+                            status = _dispatched_async_status(remote_session_id)
+                        except OperationRefusedError as exc:
+                            status = "FAILED"
+                            exit_code = 1
+                            error_text = cli_error_text(exc)
+                            reply_text = ""
+                            parse_failed = True  # settled as failed / driver_error
                     elif not reply_text:
                         status = "FAILED"
                         exit_code = 1
@@ -2471,7 +2499,8 @@ def invoke_seat(
         )
     except BaseException as exc:  # any failure from launch to receipt still settles the run (re-raised below)
         receipt = _settle_crashed_run(run_dir, tracker, exc, run_id=run_id, caller=caller, target=target,
-                                      repo_id=repo_id, metered=metered, root=root, spec=spec)
+                                      repo_id=repo_id, metered=metered, root=root, spec=spec,
+                                      cleanup=cleanup, cleanup_errors=driver_meta.get("cleanup_errors"))
         if isinstance(exc, PolicyRefusalError) or not isinstance(exc, Exception):
             raise  # settled on disk; a policy refusal or Ctrl-C still reaches the caller
         return receipt
@@ -2520,6 +2549,25 @@ def invoke_seat(
     return receipt
 
 
+def _kill_tree(group: Any) -> dict[str, Any]:
+    """Kill and verify the driver's tree; a kill that raises is reported, never raised."""
+    try:
+        return group.kill()
+    except BaseException as exc:  # noqa: BLE001 - cleanup must not replace the original exception.
+        return {"ok": False, "detail": f"kill raised {type(exc).__name__}", "tree_verified": False}
+
+
+def _run_cleanup_steps(steps: list[tuple[str, Any]]) -> list[str]:
+    """Run every step in its own try; return '<step>: <ExceptionType>' for each that raised."""
+    errors: list[str] = []
+    for name, fn in steps:
+        try:
+            fn()
+        except BaseException as exc:  # noqa: BLE001 - suppress and record; the original is re-raised later.
+            errors.append(f"{name}: {type(exc).__name__}")
+    return errors
+
+
 def _finalize_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     """The receipt builder's last step: the document must serialize as JSON (ASCII-escaped, so a lone
     surrogate cannot fail the write). Runs inside the launch-to-receipt guard."""
@@ -2528,7 +2576,8 @@ def _finalize_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def _settle_crashed_run(run_dir: Path, tracker: Any, exc: BaseException, *, run_id: str, caller: str,
-                        target: str, repo_id: str, metered: bool, root: Path, spec: Any) -> dict[str, Any]:
+                        target: str, repo_id: str, metered: bool, root: Path, spec: Any,
+                        cleanup: dict[str, Any] | None = None, cleanup_errors: list[str] | None = None) -> dict[str, Any]:
     """Write a terminal status and a minimal receipt for a run that raised between launch and receipt.
     Each step is best effort and independent, so one failing write cannot block the others."""
     kind = ("policy_refusal" if isinstance(exc, PolicyRefusalError)
@@ -2544,6 +2593,8 @@ def _settle_crashed_run(run_dir: Path, tracker: Any, exc: BaseException, *, run_
         "error_kind": kind,
         "receipt_path": str(run_dir / "receipt.json"),
         "finished_utc": utc_now_str(),
+        "cleanup": cleanup,  # kill/verify evidence, kept in the fallback receipt
+        "cleanup_errors": cleanup_errors or None,
     }
     try:
         atomic_write_json(run_dir / "receipt.json", receipt)

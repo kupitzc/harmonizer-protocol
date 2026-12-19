@@ -15,7 +15,6 @@ Privacy boundary (identical to seat_flag.py):
 from __future__ import annotations
 
 import argparse
-import codecs
 import contextlib
 import errno
 import hashlib
@@ -178,20 +177,47 @@ def swarm_channel(swarm_id: str) -> str:
 _FOLD_MAX_ROUNDS = 8
 
 
-def _latin1_fallback(err: UnicodeDecodeError) -> tuple[str, int]:
-    # A byte that is not valid UTF-8 is read as Latin-1 (the old per-byte reading), never dropped.
-    return err.object[err.start:err.end].decode("latin-1"), err.end
+_BYTE_CODE = re.compile(r"(?:%|\\x)([0-9a-fA-F]{2})")
 
 
-codecs.register_error("hzm_latin1_fallback", _latin1_fallback)
-_HEX_PAIR = re.compile(r"[0-9a-fA-F]{2}")
+def _utf8_len(lead: int) -> int:
+    if lead < 0x80:
+        return 1
+    if 0xC2 <= lead <= 0xDF:
+        return 2
+    if 0xE0 <= lead <= 0xEF:
+        return 3
+    if 0xF0 <= lead <= 0xF4:
+        return 4
+    return 0
+
+
+def _byte_run_chars(run: str) -> list[tuple[str, int, int]]:
+    """Decode a run of %XX (or \\xXX) codes as UTF-8 bytes, one character at a time, returning
+    (character, start, end) where start/end are offsets in ``run`` of exactly the codes that formed
+    that character. Bytes that are not valid UTF-8 are read as Latin-1, one per character."""
+    codes = [(int(m.group(1), 16), m.start(), m.end()) for m in _BYTE_CODE.finditer(run)]
+    out: list[tuple[str, int, int]] = []
+    i = 0
+    while i < len(codes):
+        n = _utf8_len(codes[i][0])
+        ch = None
+        if n and i + n <= len(codes):
+            try:
+                ch = bytes(c[0] for c in codes[i:i + n]).decode("utf-8")
+            except UnicodeDecodeError:
+                ch = None
+        if ch is None:
+            n, ch = 1, chr(codes[i][0])
+        out.append((ch, codes[i][1], codes[i + n - 1][2]))
+        i += n
+    return out
 
 
 def _decode_byte_run(m: re.Match[str]) -> str:
-    """Decode a run of %XX (or \\xXX) codes as UTF-8 bytes, so a multi-byte character such as
-    %C3%AB folds to one character; invalid bytes fall back to Latin-1."""
-    raw = bytes(int(h, 16) for h in _HEX_PAIR.findall(m.group(0).replace("\\x", "").replace("%", "")))
-    return raw.decode("utf-8", errors="hzm_latin1_fallback")
+    return "".join(ch for ch, _a, _b in _byte_run_chars(m.group(0)))
+
+
 # Each folding rule does ONE kind of transformation; every intermediate result is checked.
 _FOLD_RULES: tuple[tuple[re.Pattern[str], Any], ...] = (
     (re.compile(r"\\{2,}"), lambda _m: "\\"),                                   # collapse backslash runs
@@ -240,10 +266,17 @@ def _mapped_stages(text: str):
             for m in rx.finditer(text):
                 chars.append(text[pos:m.start()])
                 nspans.extend(spans[pos:m.start()])
-                rep = fn(m)
-                whole = (spans[m.start()][0], spans[m.end() - 1][1])
-                chars.append(rep)
-                nspans.extend([whole] * len(rep))
+                base = m.start()
+                if fn is _decode_byte_run:
+                    # Each decoded character maps to exactly the codes that formed it.
+                    for ch, a, b in _byte_run_chars(m.group(0)):
+                        chars.append(ch)
+                        nspans.append((spans[base + a][0], spans[base + b - 1][1]))
+                else:
+                    rep = fn(m)
+                    whole = (spans[m.start()][0], spans[m.end() - 1][1])
+                    chars.append(rep)
+                    nspans.extend([whole] * len(rep))
                 pos = m.end()
             if pos:
                 chars.append(text[pos:])

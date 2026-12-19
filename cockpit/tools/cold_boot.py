@@ -433,10 +433,10 @@ class _Disclosure:
     """The one answer to "may this path (or its name) be shown to this packet's audience", read from
     the canonical ProjectIndex by PATH. Two audiences:
 
-    - "public": a public checkout, a target with no project record (failed inference), a cloud
-      envelope for the workspace, or an unreadable registry. Only paths inside a registered public
-      checkout are shown, and none at or under a local-only row or a restricted row that sits below
-      that checkout (a private or zone-only alias at the checkout's own path does not restrict it).
+    - "public": a target inside a public checkout, a target with no project record (failed
+      inference), a cloud envelope for the workspace, or an unreadable registry. A path is shown only
+      if a row at or above it is public and every row on the chain from the workspace root to it is
+      public (any restricted row on the chain, above or below a public one, withholds it).
       Anything else, unregistered workspace folders included, is denied.
     - "team": a registered non-public project, or the workspace map the local operator asked for.
       Everything except local-only paths (a local-only target still sees its own tree).
@@ -463,18 +463,24 @@ class _Disclosure:
         return self.index.effective_visibility(res) != "local_only"
 
     def _public(self, res: Path) -> bool:
-        pubs = [pub for pub in self.index.public_paths if res == pub or res.is_relative_to(pub)]
-        if not pubs:
+        """Public only if some row at or above the path is public and NO row anywhere along the
+        chain from the workspace root to the path is anything else: the most restrictive row on the
+        chain decides, so a public registration below a restricted one never reopens it."""
+        if not any(res == pub or res.is_relative_to(pub) for pub in self.index.public_paths):
             return False
-        deepest = max(pubs, key=lambda q: len(q.parts))
-        for rpath, rvis in self.index.path_visibility.items():
-            if rvis == "public" or not (res == rpath or res.is_relative_to(rpath)):
-                continue
-            if rvis == "local_only":
-                return False  # local-only always wins, even over a public alias at the same path
-            if rpath != deepest and rpath.is_relative_to(deepest):
-                return False  # a restricted row inside the public checkout covers this path
-        return True
+        return all(rvis == "public" for rpath, rvis in self.index.path_visibility.items()
+                   if res == rpath or res.is_relative_to(rpath))
+
+
+def _commands(cmd_repo: str, seat: str | None) -> dict[str, str]:
+    clean_seat = (seat or "SEAT").strip().lower() if seat else "SEAT"
+    return {
+        "boot": f"hzm-boot --repo {cmd_repo} --seat {clean_seat}",
+        "pickup": f"hzm-flag pickup --seat {clean_seat} --repo {cmd_repo} --packet",
+        "start": f'hzm-flag start --seat {clean_seat} --repo {cmd_repo} --task "TASK" --json',
+        "stop": f'hzm-flag stop --seat {clean_seat} --repo {cmd_repo} --run-id RUN_ID --knows "..." --last-action "..."',
+        "find": f"hzm-where find WORDS --project {cmd_repo}",
+    }
 
 
 def _apply_disclosure(packet: dict[str, Any], disc: _Disclosure, root_res: Path, target_dir: Path | None) -> dict[str, Any]:
@@ -508,12 +514,21 @@ def _apply_disclosure(packet: dict[str, Any], disc: _Disclosure, root_res: Path,
         core["project"], core["project_entry_files"] = [], []
     packet["core_dirs"] = core
 
+    tgt_res = target_dir.resolve() if (tgt_ok and target_dir is not None) else None
+
+    def dir_ok(d: Path) -> bool:
+        # An ancestor of a disclosed target is already named by the target's own path.
+        return (tgt_res is not None and tgt_res.is_relative_to(d)) or disc.allows(d)
+
     chain: list[dict[str, Any]] = []
     for item in packet.get("agents_chain") or []:
-        d = root_res / str(item.get("dir_rel") or ".")
-        # An ancestor of a disclosed target is already named by the target's own path.
-        ancestor = tgt_ok and target_dir is not None and target_dir.resolve().is_relative_to(d.resolve())
-        if not (ancestor or ok(item.get("dir_rel") or ".")):
+        d = (root_res / str(item.get("dir_rel") or ".")).resolve()
+        if not d.is_relative_to(root_res):
+            break
+        # Every directory from the workspace root down to this one, with or without an AGENTS.md.
+        parts = d.relative_to(root_res).parts
+        steps = [root_res, *[root_res.joinpath(*parts[:i + 1]) for i in range(len(parts))]]
+        if not all(dir_ok(x) for x in steps):
             break  # the hierarchy stops above the first directory this audience may not see
         chain.append(item)
     packet["agents_chain"] = chain
@@ -521,11 +536,26 @@ def _apply_disclosure(packet: dict[str, Any], disc: _Disclosure, root_res: Path,
     packet["active_projects"] = [p for p in packet.get("active_projects") or [] if ok(p.get("path"))]
 
     proj = packet.get("project") or {}
+    delta = packet.get("live_delta") or {}
     if not tgt_ok:
-        for key in ("path", "rel_path"):
+        # The project itself may not be shown: name no project and carry nothing derived from it
+        # (identity, headings, commands, its seat notes, git state or delta document).
+        for key in ("path", "rel_path", "id", "name", "category", "status"):
             if key in proj:
                 proj[key] = "<withheld>"
-    delta = packet.get("live_delta") or {}
+        proj.update({"test_cmd": None, "milestone": "", "next_action": ""})
+        packet["commands"] = _commands("<ID>", packet.get("seat"))
+        for key in ("active_seats", "blocked_seats"):
+            if key in delta:
+                delta[key] = []
+        if "unread_bus" in delta:
+            delta["unread_bus"] = 0
+        if "git" in delta:
+            delta["git"] = {"is_git": False, "head": None, "dirty_count": 0}
+        if delta:
+            delta["delta_doc"] = None
+    # Derived flags and counts come from the filtered data only.
+    proj["has_project_agents_md"] = any(item.get("scope") in ("project", "intermediate") for item in chain)
     if delta.get("delta_doc") and not ok(delta["delta_doc"]):
         delta["delta_doc"] = None
     freezes = []
@@ -901,15 +931,7 @@ def build_cold_boot_packet(
     else:
         display_proj_path = str(target_dir)
 
-    clean_seat = (seat or "SEAT").strip().lower() if seat else "SEAT"
-    cmd_repo = eff_repo if eff_repo != hzm_paths.GLOBAL_REPO_ID else "<ID>"
-    commands = {
-        "boot": f"hzm-boot --repo {cmd_repo} --seat {clean_seat}",
-        "pickup": f"hzm-flag pickup --seat {clean_seat} --repo {cmd_repo} --packet",
-        "start": f'hzm-flag start --seat {clean_seat} --repo {cmd_repo} --task "TASK" --json',
-        "stop": f'hzm-flag stop --seat {clean_seat} --repo {cmd_repo} --run-id RUN_ID --knows "..." --last-action "..."',
-        "find": f"hzm-where find WORDS --project {cmd_repo}",
-    }
+    commands = _commands(eff_repo if eff_repo != hzm_paths.GLOBAL_REPO_ID else "<ID>", seat)
 
     # Compact active projects list for _global workspace boots (strictly excluding local-only paths)
     active_projects: list[dict[str, str]] = []

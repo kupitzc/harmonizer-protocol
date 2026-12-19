@@ -205,6 +205,7 @@ include = [
     "/cockpit/tools/test_round7.py",
     "/cockpit/tools/test_round8.py",
     "/cockpit/tools/test_round9.py",
+    "/cockpit/tools/test_round10.py",
     "/cockpit/tools/test_cross_invoke.py",
     "/cockpit/tools/test_free_swarm.py",
     "/cockpit/tools/test_handoff_bundle.py",
