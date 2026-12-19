@@ -2865,10 +2865,14 @@ def wake_seat(
     seat_info = (health.get("seats") or {}).get(target)
 
     if recover and seat_info and seat_info.get("auto_recoverable") and target == "local":
-        rec = recover_local_service(root, "ollama")
-        recovery_trace.append(rec)
-        health = probe_seat_health(root, include_services=True)
-        seat_info = (health.get("seats") or {}).get(target)
+        if dry_run:
+            # A preview must never start or restart a local daemon.
+            recovery_trace.append({"target": "ollama", "action": "skipped", "reason": "dry_run"})
+        else:
+            rec = recover_local_service(root, "ollama")
+            recovery_trace.append(rec)
+            health = probe_seat_health(root, include_services=True)
+            seat_info = (health.get("seats") or {}).get(target)
 
     candidates: list[str | None] = [None]
     if seat_info:

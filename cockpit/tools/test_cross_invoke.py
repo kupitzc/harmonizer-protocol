@@ -1601,3 +1601,27 @@ def test_rejected_final_bus_message_still_writes_receipt_and_terminal_state(
     assert json.loads((run_dir / "receipt.json").read_text(encoding="utf-8"))["bus_error"]
     status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
     assert status["state"] == "done" and status["bus_error"]
+
+
+def test_dry_run_wake_with_recover_never_starts_local_services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _make_workspace(tmp_path)
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("recover_local_service must not run during a dry-run wake")
+
+    monkeypatch.setattr(cross_invoke, "recover_local_service", _forbidden)
+    monkeypatch.setattr(cross_invoke, "probe_seat_health", lambda r, include_services=True: {
+        "seats": {"local": {"auto_recoverable": True, "ready_drivers": ["ollama_cli"], "state": "DOWN",
+                            "human_recovery_hint": "start ollama"}},
+    })
+    seen: dict[str, object] = {}
+
+    def _fake_invoke(r: Path, **kw: object) -> dict[str, object]:
+        seen.update(kw)
+        return {"status": "DRY_RUN", "run_id": "wake-dry-1"}
+
+    monkeypatch.setattr(cross_invoke, "invoke_seat", _fake_invoke)
+    w = cross_invoke.wake_seat(root, from_seat="neon", to_seat="local", repo_arg="priv-proj",
+                               prompt="ping", recover=True, dry_run=True)
+    assert w["status"] == "DRY_RUN" and seen["dry_run"] is True
+    assert w["wake_recovery_trace"] == [{"target": "ollama", "action": "skipped", "reason": "dry_run"}]
