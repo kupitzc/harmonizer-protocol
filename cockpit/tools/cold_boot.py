@@ -25,9 +25,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -107,16 +108,73 @@ def _is_blocked(path: Path, root: Path, policy: privacy_policy.PrivacyPolicy) ->
     return bool(rel is not None and rel not in ("", ".") and policy.is_forbidden_path(rel))
 
 
-def _load_projects(root: Path) -> list[dict[str, Any]]:
+def _load_registry(root: Path) -> list[dict[str, Any]] | None:
+    """Read projects.json through the canonical parser (utf-8-sig, validated visibility).
+
+    Returns the raw rows with normalized visibility, or ``None`` when the registry is missing or
+    unreadable. Callers must treat ``None`` as "visibility unknown" and fail closed.
+    """
     manifest = root / "projects.json"
     if not manifest.is_file():
-        return []
+        return None
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-        projs = data.get("projects")
-        return [p for p in projs if isinstance(p, dict) and p.get("id")] if isinstance(projs, list) else []
-    except (OSError, ValueError):
-        return []
+        index = hzm_paths.load_projects_index(root)
+        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError) as exc:
+        _note_skip("projects.json (visibility unknown, listing no subdirectories)", exc)
+        return None
+    rows: list[dict[str, Any]] = []
+    for raw in data.get("projects") or []:
+        if not isinstance(raw, dict):
+            continue
+        pid = str(raw.get("id") or "").strip().lower()
+        if pid in index:
+            rows.append(dict(raw, id=pid, visibility=index[pid]["visibility"]))
+    return rows
+
+
+def _load_projects(root: Path) -> list[dict[str, Any]]:
+    return _load_registry(root) or []
+
+
+_ABS_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])[A-Za-z]:(?:\\\\|\\|/)[^\s\"'`|,;]*"  # Windows drive path, raw or JSON-escaped
+    r"|\\\\[^\s\"'`|,;]+"  # UNC path
+    r"|(?<![\w.:/~-])/(?:[^\s\"'`|,;/]+/?)+)"  # POSIX absolute path (not URLs, not a/b words)
+)
+
+
+def _is_abs_any(raw: str) -> bool:
+    return bool(raw) and (
+        Path(raw).is_absolute()
+        or PurePosixPath(raw).is_absolute()
+        or PureWindowsPath(raw).is_absolute()
+        or raw.startswith(("\\", "/"))
+    )
+
+
+def _sanitize_rel_text(text: str, root: Path) -> str:
+    """Replace every absolute path in ``text`` with its workspace-relative form or ``<abs-path>``."""
+
+    def _sub(m: re.Match[str]) -> str:
+        token = m.group(0).replace("\\\\", "\\")
+        try:
+            rel = Path(token).resolve().relative_to(root.resolve()).as_posix() if Path(token).is_absolute() else None
+        except (OSError, ValueError):
+            rel = None
+        return rel if rel else "<abs-path>"
+
+    return _ABS_PATH_RE.sub(_sub, text)
+
+
+def _sanitize_rel_tree(value: Any, root: Path) -> Any:
+    if isinstance(value, str):
+        return _sanitize_rel_text(value, root)
+    if isinstance(value, list):
+        return [_sanitize_rel_tree(v, root) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_rel_tree(v, root) for k, v in value.items()}
+    return value
 
 
 def _projects_index(projects: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -298,6 +356,7 @@ def discover_core_dirs(
     max_entries: int = 14,
     projects: list[dict[str, Any]] | None = None,
     visibility: str | None = None,
+    registry_ok: bool = True,
 ) -> dict[str, Any]:
     """Return compact workspace core directories and target project's top-level layout.
 
@@ -306,6 +365,9 @@ def discover_core_dirs(
     """
     pol = policy or privacy_policy.load_policy(root)
     root_res = root.resolve()
+    if not registry_ok:
+        # Visibility is unknown, so no directory name can be shown safely.
+        return {"workspace": [], "project": [], "project_entry_files": [], "withheld": "registry_unreadable"}
     hidden = _restricted_project_paths(root_res, projects or [], visibility, pol)
 
     def _hidden(path: Path) -> bool:
@@ -515,7 +577,8 @@ def build_cold_boot_packet(
     """Assemble the complete hierarchical cold-boot packet for a project or workspace."""
     root_res = root.resolve()
     policy = privacy_policy.load_policy(root_res)
-    projects = _load_projects(root_res)
+    registry = _load_registry(root_res)
+    projects = registry or []
     idx = _projects_index(projects)
 
     explicit_global = (repo_arg or "").strip() == hzm_paths.GLOBAL_REPO_ID
@@ -561,6 +624,7 @@ def build_cold_boot_packet(
         policy=policy,
         projects=projects,
         visibility=str((proj_rec or {}).get("visibility") or ""),
+        registry_ok=registry is not None,
     )
     live_delta = (
         collect_live_delta(root_res, eff_repo, target_dir, seat=seat, rel_paths=rel_paths)
@@ -602,10 +666,9 @@ def build_cold_boot_packet(
             if vis in ("local-only", "local_only") or str(p.get("status") or "").lower() != "active":
                 continue
             raw_path = str(p.get("path") or "")
-            if rel_paths and raw_path:
-                rp = Path(raw_path)
-                if rp.is_absolute():
-                    raw_path = _safe_rel(rp, root_res) or "<external>"
+            if rel_paths and raw_path and _is_abs_any(raw_path):
+                raw_path = _safe_rel(Path(raw_path), root_res) if Path(raw_path).is_absolute() else None
+                raw_path = raw_path or "<external>"
             active_projects.append(
                 {
                     "id": str(p["id"]),
@@ -641,8 +704,14 @@ def build_cold_boot_packet(
         "active_projects": active_projects,
         "commands": commands,
     }
+    if rel_paths:
+        # Every path-bearing field (test_cmd, milestone, manifest paths, delta docs...) leaves workspace-relative.
+        packet = _sanitize_rel_tree(packet, root_res)
     packet["terse_block"] = render_cold_boot_card(packet, terse=True)
     packet["markdown"] = render_cold_boot_card(packet, terse=False)
+    if rel_paths:
+        packet["terse_block"] = _sanitize_rel_text(packet["terse_block"], root_res)
+        packet["markdown"] = _sanitize_rel_text(packet["markdown"], root_res)
     packet["bytes"] = len(packet["terse_block"].encode("utf-8"))
     return packet
 

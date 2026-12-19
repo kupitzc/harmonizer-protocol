@@ -248,3 +248,59 @@ def test_cold_boot_ships_in_wheel_and_sdist() -> None:
     for name in ("wheel", "sdist"):
         assert "/cockpit/tools/cold_boot.py" in targets[name]["include"], name
         assert "/cockpit/tools/run_status.py" in targets[name]["include"], name
+
+
+# --- Regression tests for the second Mira HOLD on cold boot ---
+
+
+def _add_scratch_local(ws: Path) -> dict:
+    (ws / "projects" / "ai" / "demo-pub" / "scratch_local").mkdir()
+    manifest = json.loads((ws / "projects.json").read_text(encoding="utf-8-sig"))
+    manifest["projects"].append({"id": "pub-scratch", "path": "projects/ai/demo-pub/scratch_local",
+                                 "visibility": "local_only", "status": "active"})
+    return manifest
+
+
+def test_bom_registry_is_read_and_local_only_dir_stays_hidden(tmp_path: Path) -> None:
+    import cross_invoke
+
+    ws = _make_ws(tmp_path)
+    manifest = _add_scratch_local(ws)
+    (ws / "projects.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(manifest).encode("utf-8"))
+    pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-pub", include_pickup=False, rel_paths=True)
+    assert pkt["project"]["visibility"] == "public"
+    assert "scratch_local/" not in pkt["core_dirs"]["project"] and "pkg/" in pkt["core_dirs"]["project"]
+    lines = cross_invoke._build_cold_boot_context_lines(ws, repo_id="demo-pub", cwd=ws / "projects" / "ai" / "demo-pub",
+                                                        prompt="audit", session_id=None, vis="public")
+    assert "scratch_local" not in "\n".join(lines)
+
+
+def test_unreadable_registry_fails_closed_with_no_subdirectories(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path)
+    _add_scratch_local(ws)
+    (ws / "projects.json").write_text("{not json", encoding="utf-8")
+    pkt = cold_boot.build_cold_boot_packet(ws, cwd=ws / "projects" / "ai" / "demo-pub", include_pickup=False,
+                                           rel_paths=True)
+    assert pkt["core_dirs"]["workspace"] == [] and pkt["core_dirs"]["project"] == []
+    assert pkt["core_dirs"]["withheld"] == "registry_unreadable"
+    assert "scratch_local" not in json.dumps(pkt)
+
+
+def test_rel_paths_sanitize_test_cmd_and_posix_manifest_paths(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path / "ws")
+    manifest = json.loads((ws / "projects.json").read_text(encoding="utf-8"))
+    manifest["projects"][0]["test_cmd"] = f"python {tmp_path / 'outside' / 'run.py'} --cfg /home/bob/cfg.toml"
+    manifest["projects"][0]["next_action"] = f"see {ws / 'tools' / 'x.py'} and https://example.org/a/b"
+    manifest["projects"].append({"id": "posix-ext", "path": "/home/bob/posix-ext", "visibility": "private",
+                                 "status": "active"})
+    (ws / "projects.json").write_text(json.dumps(manifest), encoding="utf-8")
+    for repo in ("demo-priv", "_global", "posix-ext"):
+        pkt = cold_boot.build_cold_boot_packet(ws, repo_arg=repo, include_pickup=False, rel_paths=True)
+        dumped = json.dumps(pkt)
+        assert "/home/bob" not in dumped and str(tmp_path) not in dumped
+        assert str(tmp_path).replace("\\", "\\\\") not in dumped
+    pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-priv", include_pickup=False, rel_paths=True)
+    assert pkt["project"]["test_cmd"] == "python <abs-path> --cfg <abs-path>"
+    assert "tools/x.py" in pkt["project"]["next_action"] and "https://example.org/a/b" in pkt["project"]["next_action"]
+    glob = cold_boot.build_cold_boot_packet(ws, repo_arg="_global", include_pickup=False, rel_paths=True)
+    assert {p["id"]: p["path"] for p in glob["active_projects"]}["posix-ext"] == "<external>"
