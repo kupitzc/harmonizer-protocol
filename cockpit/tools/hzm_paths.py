@@ -15,6 +15,7 @@ Privacy boundary (identical to seat_flag.py):
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
 import errno
 import hashlib
@@ -175,12 +176,28 @@ def swarm_channel(swarm_id: str) -> str:
 
 
 _FOLD_MAX_ROUNDS = 8
+
+
+def _latin1_fallback(err: UnicodeDecodeError) -> tuple[str, int]:
+    # A byte that is not valid UTF-8 is read as Latin-1 (the old per-byte reading), never dropped.
+    return err.object[err.start:err.end].decode("latin-1"), err.end
+
+
+codecs.register_error("hzm_latin1_fallback", _latin1_fallback)
+_HEX_PAIR = re.compile(r"[0-9a-fA-F]{2}")
+
+
+def _decode_byte_run(m: re.Match[str]) -> str:
+    """Decode a run of %XX (or \\xXX) codes as UTF-8 bytes, so a multi-byte character such as
+    %C3%AB folds to one character; invalid bytes fall back to Latin-1."""
+    raw = bytes(int(h, 16) for h in _HEX_PAIR.findall(m.group(0).replace("\\x", "").replace("%", "")))
+    return raw.decode("utf-8", errors="hzm_latin1_fallback")
 # Each folding rule does ONE kind of transformation; every intermediate result is checked.
 _FOLD_RULES: tuple[tuple[re.Pattern[str], Any], ...] = (
     (re.compile(r"\\{2,}"), lambda _m: "\\"),                                   # collapse backslash runs
     (re.compile(r"\\u([0-9a-fA-F]{4})"), lambda m: chr(int(m.group(1), 16))),   # \uXXXX
-    (re.compile(r"\\x([0-9a-fA-F]{2})"), lambda m: chr(int(m.group(1), 16))),   # \xXX
-    (re.compile(r"%([0-9a-fA-F]{2})"), lambda m: chr(int(m.group(1), 16))),     # %XX
+    (re.compile(r"(?:\\x[0-9a-fA-F]{2})+"), _decode_byte_run),               # \xXX runs, as UTF-8 bytes
+    (re.compile(r"(?:%[0-9a-fA-F]{2})+"), _decode_byte_run),                   # %XX runs, as UTF-8 bytes
     (re.compile(r"\\([/\"])"), lambda m: m.group(1)),                          # JSON \/ and \"
 )
 
@@ -250,9 +267,19 @@ def _encoded_literal(value: str) -> str:
             out.append(SEP)
             continue
         o = ord(ch)
-        alts = [re.escape(ch), rf"\\+u{o:04x}"]
+        # An escape's own backslash may already be part of the separator run before it (the run is
+        # possessive), so "\\" + "u5c71" is accepted right after a backslash.
+        esc = r"(?:\\+|(?<=\\))"
+        alts = [re.escape(ch), rf"{esc}u{o:04x}"]
         if o < 256:
-            alts += [f"%{o:02x}", rf"\\+x{o:02x}"]
+            alts += [f"%{o:02x}", rf"{esc}x{o:02x}"]
+        if o > 127:
+            utf8 = ch.encode("utf-8", errors="surrogatepass")
+            alts += ["".join(f"%{b:02x}" for b in utf8), esc + "".join(rf"\\*x{b:02x}" for b in utf8)]
+            # Output decoded with the wrong code page: replacement characters or UTF-8 read as Latin-1.
+            alts += ["\ufffd+", re.escape(utf8.decode("latin-1")), re.escape(utf8.decode("cp1252", errors="replace"))]
+        if ch == " ":
+            alts.append(r"\+")  # form-encoded space
         out.append("(?:" + "|".join(alts) + ")")
     return "".join(out)
 

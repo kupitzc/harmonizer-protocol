@@ -80,6 +80,7 @@ from hzm_paths import (
     cli_error_text,
     discover_root,
     ensure_index,
+    has_forbidden_text,
     is_local_only_path,
     load_projects_index,
     outbound_gate,
@@ -1169,6 +1170,7 @@ def _build_cold_boot_context_lines(
             terse=True,
             rel_paths=True,
             registry_snapshot=projects,
+            for_envelope=True,
         )
     except Exception as exc:  # noqa: BLE001 - optional context; logged so a broken install is visible.
         print(f"hzm call: cold-boot context skipped ({cli_error_text(exc)})", file=sys.stderr)
@@ -1681,6 +1683,9 @@ def _post_json(url: str, body: dict[str, Any], headers: dict[str, str], timeout:
         return bounded_json_loads(resp.read().decode("utf-8", errors="replace"))
 
 
+_AGY_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
 def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[str, str | None, dict[str, Any]]:
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
@@ -1708,9 +1713,12 @@ def _dispatch_agy_service(prompt: str, spec: AdapterSpec, title: str) -> tuple[s
     conv_id = conv_id if isinstance(conv_id, str) and conv_id else None
     state = conv.get("state") if isinstance(conv, dict) else None
     run_state = state.get("runState") if isinstance(state, dict) else None
-    run_state = run_state if isinstance(run_state, str) else None
+    run_state = run_state if isinstance(run_state, str) and _AGY_TOKEN_RE.fullmatch(run_state) else None
+    if conv_id is None or not _AGY_TOKEN_RE.fullmatch(conv_id) or has_forbidden_text(conv_id):
+        # No usable handle: an async dispatch without one could never be followed up.
+        raise OperationRefusedError("Antigravity returned no valid conversation id.")
     return (
-        f"Dispatched Antigravity conversation {conv_id or '(unknown)'} (state={run_state or 'unknown'})",
+        f"Dispatched Antigravity conversation {conv_id} (state={run_state or 'unknown'})",
         conv_id,
         {"run_state": run_state},
     )
@@ -2201,11 +2209,12 @@ def invoke_seat(
         elif spec.driver == "agy_service":
             try:
                 reply_text, remote_session_id, driver_meta = _dispatch_agy_service(envelope_text, spec, eff_subject)
-                status = "DISPATCHED_ASYNC"
+                status = "DISPATCHED_ASYNC"  # only with a validated conversation id
             except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
                 status = "FAILED"
                 exit_code = 1
                 error_text = cli_error_text(exc)
+                parse_failed = True  # settled as failed / driver_error
         elif spec.driver == "openai_compat_api":
             tracker.set("started")
             _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id, repo_path=repo_path,
@@ -2281,25 +2290,29 @@ def invoke_seat(
                         cwd=str(eff_cwd),
                         env=child_env,
                     )
-                    tracker.set("started", pid=proc.pid, kill_scope=group.scope, contained=group.contained)
-                    _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id, repo_path=repo_path,
-                                       caller=caller, target=target, subject=eff_subject, channel=ch_name,
-                                       run_id=run_id, driver=spec.driver, timeout_sec=eff_timeout_sec,
-                                       swarm_id=swarm_id, depth=eff_depth, vis=vis)
-                    tracker.start_heartbeat([stdout_log, stderr_log, output_file])
                     writer: threading.Thread | None = None
-                    if wire_input is not None and proc.stdin is not None:
-                        # Match text-mode subprocess.run: UTF-8 with platform newlines on stdin.
-                        payload = wire_input.replace("\n", os.linesep).encode("utf-8", errors="replace")
-                        writer = threading.Thread(target=_feed_stdin, args=(proc.stdin, payload), daemon=True)
-                        writer.start()
+                    # This try owns the process from the line after it started: ANY exception or
+                    # BaseException in setup or the wait (status write, Started note, heartbeat, stdin
+                    # writer, Ctrl-C) kills and verifies the tree and closes the handles; the run is
+                    # then settled with a receipt and the exception re-raised (see `interrupted`).
                     try:
+                        tracker.set("started", pid=proc.pid, kill_scope=group.scope, contained=group.contained)
+                        _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id,
+                                           repo_id=repo_id, repo_path=repo_path, caller=caller, target=target,
+                                           subject=eff_subject, channel=ch_name, run_id=run_id, driver=spec.driver,
+                                           timeout_sec=eff_timeout_sec, swarm_id=swarm_id, depth=eff_depth, vis=vis)
+                        tracker.start_heartbeat([stdout_log, stderr_log, output_file])
+                        if wire_input is not None and proc.stdin is not None:
+                            # Match text-mode subprocess.run: UTF-8 with platform newlines on stdin.
+                            payload = wire_input.replace("\n", os.linesep).encode("utf-8", errors="replace")
+                            writer = threading.Thread(target=_feed_stdin, args=(proc.stdin, payload), daemon=True)
+                            writer.start()
                         proc.wait(timeout=eff_timeout_sec)
                     except subprocess.TimeoutExpired as exc:
                         timed_out = True
                         exc_note = cli_error_text(exc)
                         cleanup = group.kill()
-                    except BaseException as exc:  # noqa: BLE001 - Ctrl-C/SystemExit: kill driver, re-raised below.
+                    except BaseException as exc:  # noqa: BLE001 - kill the driver first; re-raised after the receipt.
                         interrupted = exc
                         cleanup = group.kill()
                     finally:
@@ -2313,8 +2326,8 @@ def invoke_seat(
                 stderr_log.write_text(raw_err, encoding="utf-8", newline="\n")
                 if interrupted is not None:
                     status = "FAILED"
-                    exit_code = 130
-                    error_text = f"Interrupted while waiting for the driver ({type(interrupted).__name__})."
+                    exit_code = 130 if not isinstance(interrupted, Exception) else 1
+                    error_text = f"The driver was stopped: the call was interrupted ({type(interrupted).__name__})."
                     reply_text = ""
                 elif not timed_out:
                     exit_code = proc.returncode
@@ -2444,6 +2457,7 @@ def invoke_seat(
             "finished_utc": utc_now_str(),
             "cleanup": cleanup,
         }
+        receipt = _finalize_receipt(receipt)
         atomic_write_json(run_dir / "receipt.json", receipt)
         tracker.set(
             run_status.RECEIPT_TO_STATE.get(status, status.lower()),
@@ -2455,11 +2469,11 @@ def invoke_seat(
             error_kind=("driver_error" if (settle_failed or parse_failed) else _error_kind(status, exit_code, interrupted, reply_text))
             if status in ("FAILED", "TIMEOUT") else None,
         )
-    except Exception as exc:
+    except BaseException as exc:  # any failure from launch to receipt still settles the run (re-raised below)
         receipt = _settle_crashed_run(run_dir, tracker, exc, run_id=run_id, caller=caller, target=target,
                                       repo_id=repo_id, metered=metered, root=root, spec=spec)
-        if isinstance(exc, PolicyRefusalError):
-            raise  # settled on disk; a policy refusal still reaches the caller as one
+        if isinstance(exc, PolicyRefusalError) or not isinstance(exc, Exception):
+            raise  # settled on disk; a policy refusal or Ctrl-C still reaches the caller
         return receipt
     # 9. Post the response into the seat_bus thread only after the receipt and terminal state are on disk,
     # so a rejected bus message can never strand a finished run in 'started' without a receipt.
@@ -2506,11 +2520,19 @@ def invoke_seat(
     return receipt
 
 
+def _finalize_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+    """The receipt builder's last step: the document must serialize as JSON (ASCII-escaped, so a lone
+    surrogate cannot fail the write). Runs inside the launch-to-receipt guard."""
+    json.dumps(receipt, ensure_ascii=True, sort_keys=True)
+    return receipt
+
+
 def _settle_crashed_run(run_dir: Path, tracker: Any, exc: BaseException, *, run_id: str, caller: str,
                         target: str, repo_id: str, metered: bool, root: Path, spec: Any) -> dict[str, Any]:
     """Write a terminal status and a minimal receipt for a run that raised between launch and receipt.
     Each step is best effort and independent, so one failing write cannot block the others."""
-    kind = "policy_refusal" if isinstance(exc, PolicyRefusalError) else "driver_error"
+    kind = ("policy_refusal" if isinstance(exc, PolicyRefusalError)
+            else "driver_error" if isinstance(exc, Exception) else "interrupted")
     receipt: dict[str, Any] = {
         "schema_version": RECEIPT_SCHEMA,
         "status": "FAILED",
@@ -2547,7 +2569,7 @@ def _settle_crashed_run(run_dir: Path, tracker: Any, exc: BaseException, *, run_
 def _error_kind(status: str, exit_code: int | None, interrupted: BaseException | None, reply_text: str) -> str:
     """Classify a failure as an enum; status.json carries this instead of any error text."""
     if interrupted is not None:
-        return "interrupted"
+        return "interrupted" if not isinstance(interrupted, Exception) else "driver_error"
     if status == "TIMEOUT":
         return "timeout"
     if exit_code not in (None, 0, 1):

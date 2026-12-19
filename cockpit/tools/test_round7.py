@@ -84,18 +84,24 @@ def test_runtime_operator_home_is_caught_in_any_encoding(monkeypatch: pytest.Mon
     assert not hzm_paths.has_forbidden_text("zed42abc is a word, see /zed42abc/")
 
 
+_COMMON_NAMES = {"root", "user", "admin", "runner", "ubuntu", "test", "users", "home", "local", "alice",
+                 "guest", "owner", "default", "public", "developer", "builder", "worker", "vagrant"}
+
+
 def test_operator_values_are_never_in_source() -> None:
+    """Scan for full path forms only (home-folder prefix + name, built from runtime values), never
+    bare words; skip when the name is short or common, where a match would mean nothing."""
     import os
-    import re as _re
     src = Path(hzm_paths.__file__).read_text(encoding="utf-8")
     name = os.environ.get("USERNAME") or os.environ.get("USER") or ""
-    common = {"root", "user", "admin", "runner", "ubuntu", "test", "users", "home"}
-    if len(name) < 3 or name.lower() in common:
-        return  # too short or too common to mean anything in source
-    # Whole path components or whole words only: an ordinary name may occur inside other words.
-    assert not _re.search(rf"(?<![A-Za-z0-9_]){_re.escape(name)}(?![A-Za-z0-9_])", src, _re.IGNORECASE)
     home = str(Path.home())
-    assert home not in src and home.replace("\\", "/") not in src
+    if len(Path(home).parts) >= 3:  # a real per-user home, not "/" or "/root"
+        for form in {home, home.replace("\\", "/"), home.replace("\\", "\\\\")}:
+            assert form not in src
+    if len(name) < 6 or name.lower() in _COMMON_NAMES:
+        return
+    for prefix in ("\\Users\\", "/Users/", "/home/", "\\\\Users\\\\"):
+        assert (prefix + name).lower() not in src.lower()
 
 
 @pytest.mark.parametrize("home", HOMES)

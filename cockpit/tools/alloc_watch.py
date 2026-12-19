@@ -837,7 +837,8 @@ def pickup_alloc_summary(
         if s == "UNLIMITED":
             parts.append(f"{plat}=LOCAL")
         elif info["est_remaining_pct"] is not None:
-            rst = f",rst={info['reset_utc'][11:16]}Z" if info.get("reset_utc") else ""
+            reset_dt = _parse_utc(info.get("reset_utc"))  # a parsed time, never raw stored text
+            rst = f",rst={reset_dt.strftime('%H:%M')}Z" if reset_dt is not None else ""
             parts.append(f"{plat}={s}(~{info['est_remaining_pct']:.0f}%{rst})")
         else:
             parts.append(f"{plat}={s}")

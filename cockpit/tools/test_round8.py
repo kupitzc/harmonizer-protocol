@@ -229,9 +229,14 @@ def test_alloc_note_with_a_token_exposes_no_fragment(tmp_path: Path, monkeypatch
     assert line is not None and GHP[:8] not in line
 
 
+# Reviewed in round 9 with one question: can untrusted text cross this cut unredacted? Every entry is
+# one of: a slice of a LIST (its items are sanitized where they are rendered); a hash or uuid hex; a
+# parser offset or fixed prefix/suffix strip whose result is used whole or only compared; a slice of
+# text that was already redacted (redact_clip internals, _bus_safe, note after redact_secrets); or
+# redaction/decoding internals that never reach output. Byte cuts of file text and slices of raw
+# stored text are not allowed (the doc-brief byte cut and the alloc reset-time slice were removed).
 _SLICE_ALLOWLIST = {
-    ("alloc_watch.py", "entry['settled_run_ids'][-MAX_SETTLED_HISTORY:]"), ("alloc_watch.py", "info['reset_utc'][11:16]"),
-    ("alloc_watch.py", "uuid.uuid4().hex[:12]"), ("cockpit_hud.py", "(a3.get('comms') or [])[:6]"),
+    ("alloc_watch.py", "entry['settled_run_ids'][-MAX_SETTLED_HISTORY:]"), ("alloc_watch.py", "uuid.uuid4().hex[:12]"), ("cockpit_hud.py", "(a3.get('comms') or [])[:6]"),
     ("cockpit_hud.py", "(a3.get('freezes') or [])[:6]"), ("cockpit_hud.py", "(a3.get('plans') or [])[:8]"),
     ("cockpit_hud.py", "(campaigns.get('board_items') or [])[:20]"), ("cockpit_hud.py", "(data.get('scopes') or [])[:4]"),
     ("cockpit_hud.py", "(h1.get('items') or [])[:12]"), ("cockpit_hud.py", "(h2.get('items') or [])[:12]"),
@@ -248,13 +253,15 @@ _SLICE_ALLOWLIST = {
     ("cold_boot.py", "(ls.get('scopes') or [])[:3]"), ("cold_boot.py", "active_projs[:12]"),
     ("cold_boot.py", "delta['active_seats'][:4]"), ("cold_boot.py", "delta['blocked_seats'][:3]"),
     ("cold_boot.py", "delta['freezes'][:4]"), ("cold_boot.py", "hashlib.sha256(raw).hexdigest()[:12]"),
-    ("cold_boot.py", "proj_dirs[:max_entries]"), ("cold_boot.py", "raw[:8192]"), ("cold_boot.py", "sub_cats[:8]"),
+    ("cold_boot.py", "proj_dirs[:max_entries]"), ("cold_boot.py", "sub_cats[:8]"),
     ("cold_boot.py", "ws_dirs[:max_entries]"),
     ("cross_invoke.py", "_bus_safe(f'Started: {subject}', vis)[:200]"),  # redacted first, then clipped
     ("cross_invoke.py", "p_dirs[:10]"), ("cross_invoke.py", "uuid.uuid4().hex[:8]"),
     ("hzm_paths.py", "hashlib.sha256(repo_id.encode('utf-8')).hexdigest()[:12]"),
     ("hzm_paths.py", "hashlib.sha256(str(candidate).encode('utf-8')).hexdigest()[:12]"),
-    ("hzm_paths.py", "name[:48]"), ("hzm_paths.py", "out[pos:]"), ("hzm_paths.py", "out[pos:start]"),
+    ("hzm_paths.py", "name[:48]"),
+    ("hzm_paths.py", "out[pos:]"), ("hzm_paths.py", "out[pos:start]"),
+    ("hzm_paths.py", "err.object[err.start:err.end]"),  # decoding internals, never output
     ("hzm_paths.py", "parts[0][:-1]"), ("hzm_paths.py", "parts[1:]"), ("hzm_paths.py", "red[-limit:]"),
     ("hzm_paths.py", "red[:limit]"), ("hzm_paths.py", "spans[pos:]"), ("hzm_paths.py", "spans[pos:m.start()]"),
     ("hzm_paths.py", "text[pos:]"), ("hzm_paths.py", "text[pos:m.start()]"),
@@ -357,8 +364,10 @@ def test_antigravity_string_state_settles_with_a_receipt(tmp_path: Path, monkeyp
 def test_exception_at_each_stage_still_settles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
     ws = _ws(tmp_path, [{"id": "pub", "path": "pub", "visibility": "public"}])
     _adapter(ws, tmp_path, "okseat", "print('ok')\n", family="openai")
+    fired: list[str] = []
 
     def _boom(*a, **k):
+        fired.append(stage)
         raise RuntimeError("injected")
 
     target = {
@@ -367,25 +376,32 @@ def test_exception_at_each_stage_still_settles(tmp_path: Path, monkeypatch: pyte
         "launch": (cross_invoke, "_start_contained"),
         "parse": (cross_invoke, "parse_driver_output"),
         "settle": (cross_invoke.alloc_watch, "settle_run"),
-        "receipt_build": (cross_invoke, "_error_kind"),
+        "receipt_build": (cross_invoke, "_finalize_receipt"),
     }[stage]
     monkeypatch.setattr(*target, _boom)
-    res = cross_invoke.invoke_seat(ws, from_seat="claude", to_seat="okseat", repo_arg="pub", prompt="p",
-                                   authorized_by="Colin")
-    st = _status(res)
+    try:
+        cross_invoke.invoke_seat(ws, from_seat="claude", to_seat="okseat", repo_arg="pub", prompt="p",
+                                 authorized_by="Colin")
+    except RuntimeError:
+        assert stage in ("started_note", "heartbeat")  # re-raised only after the run settled
+    assert fired, "the injection never fired"
+    receipts = list(ws.rglob("receipt.json"))
+    assert len(receipts) == 1
+    st = json.loads((receipts[0].parent / "status.json").read_text(encoding="utf-8"))
     assert st["state"] in run_status.TERMINAL_STATES, (stage, st)
-    assert Path(res["receipt_path"]).is_file()
 
 
 # --- 6. robustness -------------------------------------------------------------------------------
 
 def test_ten_thousand_backslashes_match_quickly() -> None:
     text = "\\" * 10000
-    t0 = time.perf_counter()
-    hzm_paths.has_forbidden_text(text)
-    hzm_paths.has_forbidden_text(text + "Users\\x")
-    hzm_paths.redact_secrets("C:" + text + "Users" + text + "bob")
-    assert (time.perf_counter() - t0) < 0.05 * 3
+    hzm_paths.has_forbidden_text("warm up")  # compile the patterns outside the timed calls
+    for call in (lambda: hzm_paths.has_forbidden_text(text),
+                 lambda: hzm_paths.has_forbidden_text(text + "Users\\x"),
+                 lambda: hzm_paths.redact_secrets("C:" + text + "Users" + text + "bob")):
+        t0 = time.perf_counter()
+        call()
+        assert (time.perf_counter() - t0) < 0.05  # each call, as the docs say
 
 
 def test_hud_survives_a_structurally_invalid_registry(tmp_path: Path) -> None:

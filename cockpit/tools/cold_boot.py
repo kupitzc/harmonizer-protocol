@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -325,10 +326,23 @@ def _extract_doc_brief(md_path: Path) -> tuple[str, str, int, str]:
     """Return (heading, 1-line summary, bytes, sha256_12) without loading huge files."""
     raw = md_path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()[:12]
-    text = raw[:8192].decode("utf-8", errors="replace")
+    # Only whole lines within the first 8 KiB: a line the byte budget would cut is dropped, never
+    # half-read, so a token across the boundary cannot escape redaction. Each line is redacted
+    # before it is shortened (redact_clip).
+    lines: list[str] = []
+    budget = 8192
+    with io.BytesIO(raw) as handle:
+        while budget > 0:
+            line = handle.readline(budget)
+            if not line:
+                break
+            budget -= len(line)
+            if not line.endswith(b"\n") and handle.tell() < len(raw):
+                break  # incomplete final line
+            lines.append(line.decode("utf-8", errors="replace"))
     heading = ""
     summary = ""
-    for line in text.splitlines():
+    for line in lines:
         s = line.strip()
         if not s or s.startswith("<!--") or s == "---":
             continue
@@ -415,45 +429,114 @@ def discover_agents_hierarchy(
     return chain
 
 
-def _restricted_project_paths(
-    root: Path,
-    index: hzm_paths.ProjectIndex | None,
-    visibility: str | None,
-    policy: privacy_policy.PrivacyPolicy,
-) -> list[Path]:
-    """Paths to hide, from the pass-1 restriction table (every registry row with a path, whatever its ID).
+class _Disclosure:
+    """The one answer to "may this path (or its name) be shown to this packet's audience", read from
+    the canonical ProjectIndex by PATH. Two audiences:
 
-    For a public target every registered path that is not itself a public checkout is hidden; a path
-    where a public row and a restricted alias meet is the public checkout itself and stays visible."""
-    public_target = str(visibility or "").lower() == "public"
-    public_paths = index.public_paths if index is not None else set()
-    out: list[Path] = []
-    for path, vis in (index.path_visibility.items() if index is not None else ()):
-        if vis == "local_only" or (public_target and path not in public_paths):
-            out.append(path)  # hard-banned paths are blocked separately; hiding them too is harmless
-    return out
-
-
-def _disclosure_mode(root_res: Path, index: Any, target_dir: Path | None, proj_rec: dict | None) -> str:
-    """What may be listed, decided by PATH from the canonical index (never by a successful ID lookup).
-
-    - inside a registered public checkout (any row, whatever its ID): "public";
-    - a target with no project record that is not the workspace root: "deny" (only registered public
-      checkouts with no restricted path under them are listed);
-    - otherwise the record's own visibility (the workspace root keeps the workspace view).
+    - "public": a public checkout, a target with no project record (failed inference), a cloud
+      envelope for the workspace, or an unreadable registry. Only paths inside a registered public
+      checkout are shown, and none at or under a local-only row or a restricted row that sits below
+      that checkout (a private or zone-only alias at the checkout's own path does not restrict it).
+      Anything else, unregistered workspace folders included, is denied.
+    - "team": a registered non-public project, or the workspace map the local operator asked for.
+      Everything except local-only paths (a local-only target still sees its own tree).
     """
-    if index is None or not hasattr(index, "is_public_checkout"):
-        return "deny"
-    if target_dir is not None:
+
+    def __init__(self, root: Path, index: Any, audience: str, own: Path | None = None) -> None:
+        self.root = root
+        self.index = index if hasattr(index, "path_visibility") else None
+        self.audience = audience if audience in ("public", "team") else "public"
+        self.own = own
+
+    def allows(self, path: Path | str) -> bool:
         try:
-            tgt = target_dir.resolve()
-        except OSError:
-            return "deny"
-        if index.is_public_checkout(tgt):
-            return "public"
-        if proj_rec is None and tgt != root_res:
-            return "deny"
-    return str((proj_rec or {}).get("visibility") or "")
+            p = Path(path)
+            res = (p if p.is_absolute() else self.root / p).resolve()
+        except (OSError, ValueError):
+            return False
+        if self.index is None:
+            return self.audience == "team"
+        if self.audience == "public":
+            return self._public(res)
+        if self.own is not None and (res == self.own or res.is_relative_to(self.own)):
+            return True
+        return self.index.effective_visibility(res) != "local_only"
+
+    def _public(self, res: Path) -> bool:
+        pubs = [pub for pub in self.index.public_paths if res == pub or res.is_relative_to(pub)]
+        if not pubs:
+            return False
+        deepest = max(pubs, key=lambda q: len(q.parts))
+        for rpath, rvis in self.index.path_visibility.items():
+            if rvis == "public" or not (res == rpath or res.is_relative_to(rpath)):
+                continue
+            if rvis == "local_only":
+                return False  # local-only always wins, even over a public alias at the same path
+            if rpath != deepest and rpath.is_relative_to(deepest):
+                return False  # a restricted row inside the public checkout covers this path
+        return True
+
+
+def _apply_disclosure(packet: dict[str, Any], disc: _Disclosure, root_res: Path, target_dir: Path | None) -> dict[str, Any]:
+    """Final packet-level filter, run once after the packet is built and before anything renders it
+    (JSON, text, Markdown, call envelope). Every path-bearing field keeps a path or name only if
+    ``disc`` allows it; unknown values and placeholders are dropped for a public audience."""
+    def ok(rel: Any) -> bool:
+        text = str(rel or "")
+        if not text or text.startswith("<"):
+            return disc.audience == "team" and bool(text)
+        return disc.allows(text)
+
+    core = packet.get("core_dirs") or {}
+    ws: list[str] = []
+    for entry in core.get("workspace") or []:
+        if entry.startswith("projects/{") and entry.endswith("}/"):
+            names = entry.removeprefix("projects/{").removesuffix("}/").split(",")
+            kept = [n for n in names if disc.allows(root_res / "projects" / n)]
+            if kept:
+                ws.append("projects/{" + ",".join(kept) + "}/")
+            elif disc.allows(root_res / "projects"):
+                ws.append("projects/")
+        elif disc.allows(root_res / entry.rstrip("/")):
+            ws.append(entry)
+    core["workspace"] = ws
+    tgt_ok = target_dir is not None and disc.allows(target_dir)
+    if tgt_ok and target_dir is not None:
+        core["project"] = [n for n in core.get("project") or [] if disc.allows(target_dir / n.rstrip("/"))]
+        core["project_entry_files"] = [n for n in core.get("project_entry_files") or [] if disc.allows(target_dir / n)]
+    else:
+        core["project"], core["project_entry_files"] = [], []
+    packet["core_dirs"] = core
+
+    chain: list[dict[str, Any]] = []
+    for item in packet.get("agents_chain") or []:
+        d = root_res / str(item.get("dir_rel") or ".")
+        # An ancestor of a disclosed target is already named by the target's own path.
+        ancestor = tgt_ok and target_dir is not None and target_dir.resolve().is_relative_to(d.resolve())
+        if not (ancestor or ok(item.get("dir_rel") or ".")):
+            break  # the hierarchy stops above the first directory this audience may not see
+        chain.append(item)
+    packet["agents_chain"] = chain
+
+    packet["active_projects"] = [p for p in packet.get("active_projects") or [] if ok(p.get("path"))]
+
+    proj = packet.get("project") or {}
+    if not tgt_ok:
+        for key in ("path", "rel_path"):
+            if key in proj:
+                proj[key] = "<withheld>"
+    delta = packet.get("live_delta") or {}
+    if delta.get("delta_doc") and not ok(delta["delta_doc"]):
+        delta["delta_doc"] = None
+    freezes = []
+    for f in delta.get("freezes") or []:
+        scopes = str(f).split(":", 1)[1] if ":" in str(f) else ""
+        paths = [sc.split(":", 1)[1] for sc in scopes.split(",") if sc.upper().startswith("FILE:")]
+        if all(ok(x) for x in paths):
+            freezes.append(f)
+    if "freezes" in delta:
+        delta["freezes"] = freezes
+    return packet
 
 
 def discover_core_dirs(
@@ -466,6 +549,7 @@ def discover_core_dirs(
     visibility: str | None = None,
     registry_ok: bool = True,
     index: hzm_paths.ProjectIndex | None = None,
+    disclosure: _Disclosure | None = None,
 ) -> dict[str, Any]:
     """Return compact workspace core directories and target project's top-level layout.
 
@@ -480,20 +564,11 @@ def discover_core_dirs(
     if not registry_ok:
         # Visibility is unknown, so no directory name can be shown safely.
         return {"workspace": [], "project": [], "project_entry_files": [], "withheld": "registry_unreadable"}
-    hidden = _restricted_project_paths(root_res, index, visibility, pol)
-    deny = visibility == "deny" or index is None
-    public_paths = set(index.public_paths) if index is not None else set()
-    restricted = [p for p, v in (index.path_visibility.items() if index is not None else ()) if v != "public"]
+    disc = disclosure or _Disclosure(
+        root_res, index, "public" if str(visibility or "").lower() in ("public", "deny") else "team")
 
     def _hidden(path: Path) -> bool:
-        try:
-            res = path.resolve()
-        except OSError:
-            return True
-        if deny:
-            # Default deny: only a registered public checkout with no restricted path under it.
-            return res not in public_paths or any(r == res or r.is_relative_to(res) for r in restricted)
-        return any(res == h or res.is_relative_to(h) for h in hidden)
+        return not disc.allows(path)
 
     ws_dirs: list[str] = []
     if root_res.is_dir():
@@ -688,6 +763,34 @@ def collect_live_delta(
     return delta
 
 
+def _packet_disclosure(root_res: Path, registry: Any, repo_arg: str | None, cwd_path: Path | None,
+                       target_dir: Path | None, proj_rec: dict | None, for_envelope: bool) -> _Disclosure:
+    """Pick the packet's audience. The workspace map is only for a local operator who asked for it
+    (no --repo, or --repo _global, from the workspace root); failed project inference, a cloud
+    envelope without a project, and an unreadable registry all get the public (default-deny) view."""
+    if registry is None:
+        return _Disclosure(root_res, None, "public")
+    asked = (repo_arg or "").strip()
+    at_root = True
+    if cwd_path is not None:
+        try:
+            at_root = cwd_path.resolve() == root_res
+        except OSError:
+            at_root = False
+    if not for_envelope and (asked == hzm_paths.GLOBAL_REPO_ID or (not asked and at_root)):
+        return _Disclosure(root_res, registry, "team")
+    if proj_rec is None or target_dir is None:
+        return _Disclosure(root_res, registry, "public")
+    try:
+        tgt = target_dir.resolve()
+    except OSError:
+        return _Disclosure(root_res, registry, "public")
+    if registry.is_public_checkout(tgt):
+        return _Disclosure(root_res, registry, "public")
+    own = tgt if str(proj_rec.get("visibility") or "") in ("local_only", "local-only") else None
+    return _Disclosure(root_res, registry, "team", own)
+
+
 def build_cold_boot_packet(
     root: Path,
     *,
@@ -698,8 +801,11 @@ def build_cold_boot_packet(
     terse: bool = True,
     rel_paths: bool = False,
     registry_snapshot: dict[str, dict[str, Any]] | None = None,
+    for_envelope: bool = False,
 ) -> dict[str, Any]:
     """Assemble the complete hierarchical cold-boot packet for a project or workspace.
+
+    ``for_envelope`` marks a packet that travels in a call envelope: it never gets the workspace map.
 
     Pass ``registry_snapshot`` (a ``hzm_paths.parse_projects_index`` result) to reuse the caller's
     already-validated registry, so a call's privacy decision and its boot context share one read.
@@ -747,16 +853,16 @@ def build_cold_boot_packet(
         except (ValueError, OSError):
             pass
 
-    disclosure_vis = _disclosure_mode(root_res, registry, target_dir, proj_rec)
+    disclosure = _packet_disclosure(root_res, registry, repo_arg, cwd_path, target_dir, proj_rec, for_envelope)
     agents_chain = discover_agents_hierarchy(root_res, walk_target, policy=policy, rel_paths=rel_paths)
     core_dirs = discover_core_dirs(
         root_res,
         target_dir,
         policy=policy,
         projects=projects,
-        visibility=disclosure_vis,
         registry_ok=registry is not None,
         index=registry,
+        disclosure=disclosure,
     )
     live_delta: dict[str, Any] = {}
     if include_pickup:
@@ -853,6 +959,8 @@ def build_cold_boot_packet(
         "active_projects": active_projects,
         "commands": commands,
     }
+    # One final disclosure filter over every path-bearing field, before any rendering.
+    packet = _apply_disclosure(packet, disclosure, root_res, target_dir)
     if rel_paths:
         # Allowlist, not filter: only structurally safe fields survive (see _allowlisted_packet).
         packet = _allowlisted_packet(packet, registry or {})
