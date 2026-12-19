@@ -375,7 +375,8 @@ def _scan_live_calls(root: Path, recent_sec: float = 600.0) -> list[dict[str, An
     except (OSError, ValueError):
         return []
     now = time.time()
-    keep: list[dict[str, Any]] = list(active)
+    # Live calls always come first; stale and recently finished rows only fill what is left of the 8.
+    keep: list[dict[str, Any]] = [r for r in active if r["active"]] + [r for r in active if not r["active"]]
     seen = {r["run_id"] for r in keep}
     for r in recent:
         if r["run_id"] in seen or r["active"]:

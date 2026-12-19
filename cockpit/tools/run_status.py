@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from datetime import datetime
@@ -37,15 +38,41 @@ LAST_LINE_CHARS = 200
 TAIL_BYTES = 8192
 
 
+_ESCAPE_FOLDS = (("\\u005c", "\\"), ("\\u005C", "\\"), ("\\u002f", "/"), ("\\u002F", "/"), ("\\/", "/"))
+_MULTI_BACKSLASH_RE = re.compile(r"\\{2,}")
+
+
+def _fold_escapes(text: str) -> str:
+    """Undo JSON/unicode escaping of path separators so escaped home paths match the patterns."""
+    for old, new in _ESCAPE_FOLDS:
+        text = text.replace(old, new)
+    return _MULTI_BACKSLASH_RE.sub(lambda _m: "\\", text)
+
+
 def redact_text(text: str) -> str:
-    """Mask anything check_safe_text would refuse (home paths, local_private, keys, tokens)."""
+    """Mask anything check_safe_text would refuse (home paths, local_private, keys, tokens).
+
+    Matching runs on a copy with separator escapes folded (``C:\\\\Users\\\\x`` -> ``C:\\Users\\x``), so JSON
+    driver output cannot slip a home path past the patterns. Returns the redacted original text.
+    """
     out = str(text or "")
+    folded = _fold_escapes(out)
     for pat, label in FORBIDDEN_PATTERNS:
-        out = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", out)
+        if pat.search(folded):
+            # Redact on the folded form: it is the only form the patterns can see.
+            out = folded = pat.sub(f"<REDACTED:{label.replace(' ', '_')}>", folded)
     return out
 
 
-REDACTED_FIELDS = ("last_output_line", "error")
+def redact_tree(value: Any) -> Any:
+    """Recursively redact every string in a JSON-like value (keys included)."""
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, list):
+        return [redact_tree(v) for v in value]
+    if isinstance(value, dict):
+        return {redact_text(str(k)): redact_tree(v) for k, v in value.items()}
+    return value
 
 
 def heartbeat_interval() -> float:
@@ -116,10 +143,7 @@ class RunTracker:
                 self.doc["state"] = state
                 self.doc["history"].append({"state": state, "utc": now})
                 self.doc[f"{state}_utc"] = now
-            for key in REDACTED_FIELDS:
-                if isinstance(fields.get(key), str):
-                    fields[key] = redact_text(fields[key])
-            self.doc.update(fields)
+            self.doc.update(redact_tree(fields))
             self.doc["elapsed_sec"] = round(time.monotonic() - self._t0, 1)
             self.doc["updated_utc"] = now
             self._write()
@@ -179,7 +203,7 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
         "timeout_sec": src.get("timeout_sec"),
         "channel": src.get("channel"),
         "started_utc": src.get("started_utc") or request.get("started_utc"),
-        "last_output_line": redact_text((status or {}).get("last_output_line", "")),
+        "last_output_line": (status or {}).get("last_output_line", ""),
         "heartbeat_utc": (status or {}).get("heartbeat_utc"),
         "has_status": status is not None,
     }
@@ -219,7 +243,7 @@ def summarize_run(run_dir: Path, now: float | None = None) -> dict[str, Any]:
             state = "stale"
     out["state"] = state
     out["active"] = state in ACTIVE_STATES
-    return out
+    return redact_tree(out)
 
 
 def _run_dirs(root: Path) -> list[Path]:
@@ -291,7 +315,8 @@ def read_status(root: Path, run_id: str) -> tuple[dict[str, Any], dict[str, Any]
     run_dir = runs_dir(root) / run_id
     if not run_dir.is_dir():
         raise ValueError(f"No run directory for {run_id!r}")
-    return summarize_run(run_dir), _read_json(run_dir / "status.json")
+    status = _read_json(run_dir / "status.json")
+    return summarize_run(run_dir), (redact_tree(status) if status is not None else None)
 
 
 __all__ = [

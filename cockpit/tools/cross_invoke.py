@@ -2135,17 +2135,15 @@ def invoke_seat(
             timed_out = False
             exc_note = ""
             with stdout_log.open("wb") as out_f, stderr_log.open("wb") as err_f:
-                proc = subprocess.Popen(
+                proc, group = _start_contained(
                     cmd_preview,
                     stdin=subprocess.PIPE if wire_input is not None else subprocess.DEVNULL,
                     stdout=out_f,
                     stderr=err_f,
                     cwd=str(eff_cwd),
                     env=child_env,
-                    start_new_session=(os.name != "nt"),
                 )
-                group = _ProcessGroup(proc)
-                tracker.set("started", pid=proc.pid, kill_scope=group.scope)
+                tracker.set("started", pid=proc.pid, kill_scope=group.scope, contained=group.contained)
                 _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id,
                                    caller=caller, target=target, subject=eff_subject, channel=ch_name,
                                    run_id=run_id, driver=spec.driver, timeout_sec=eff_timeout_sec,
@@ -2293,7 +2291,8 @@ def invoke_seat(
         cleanup=cleanup,
         driver_elapsed_ms=elapsed_ms,
         finished_utc=receipt["finished_utc"],
-        error=error_text[-300:] if error_text else "",
+        # Redact the full text first so truncation can never cut a secret into an unmatched fragment.
+        error=run_status.redact_text(error_text)[-300:] if error_text else "",
     )
     # 9. Post the response into the seat_bus thread only after the receipt and terminal state are on disk,
     # so a rejected bus message can never strand a finished run in 'started' without a receipt.
@@ -2329,7 +2328,7 @@ def invoke_seat(
             )
             reply_msg_id = posted["message"]["id"]
         except Exception as exc:  # noqa: BLE001 - the bus is a notification; the receipt is the record.
-            bus_error = f"{type(exc).__name__}: {exc}"[:300]
+            bus_error = run_status.redact_text(f"{type(exc).__name__}: {exc}")[:300]
         receipt["reply_msg_id"] = reply_msg_id
         if bus_error:
             receipt["bus_error"] = bus_error
@@ -2353,24 +2352,85 @@ def _feed_stdin(stream: Any, payload: bytes) -> None:
             pass
 
 
+_CREATE_SUSPENDED = 0x00000004
+_JOB_LIMIT_BREAKAWAY_FLAGS = 0x00000800 | 0x00001000  # BREAKAWAY_OK | SILENT_BREAKAWAY_OK
+
+
+def _start_contained(cmd: list[str], **popen_kwargs: Any) -> tuple[subprocess.Popen[Any], _ProcessGroup]:
+    """Start a driver so its whole tree is contained before it runs a single instruction.
+
+    Windows: create the process suspended, assign it to a fresh Job Object, then resume it, so no
+    descendant can exist outside the job. POSIX: a new session/process group.
+    """
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = int(popen_kwargs.get("creationflags", 0)) | _CREATE_SUSPENDED
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        group = _ProcessGroup(proc)
+    except BaseException:
+        proc.kill()
+        proc.wait(timeout=15)
+        raise
+    return proc, group
+
+
 class _ProcessGroup:
     """Owns a driver's whole process tree so a timeout or interrupt can kill it and verify it is gone.
 
-    Windows: a Job Object (children inherit it; TerminateJobObject + ActiveProcesses check).
-    Fallback: ``taskkill /T /F`` whose result is checked. POSIX: a new session, killed by process group.
+    Windows: a Job Object attached while the driver is still suspended (see ``_start_contained``);
+    TerminateJobObject + ActiveProcesses check. ``tree_verified`` is reported only when containment
+    was guaranteed from the first instruction and the job is empty after the kill.
+    Fallback: ``taskkill /T /F`` (never verified). POSIX: a process group (group checked, tree unverified,
+    since a descendant can leave the group with setsid).
     """
 
     _JOB_BASIC_ACCOUNTING = 1
+    _JOB_BASIC_LIMITS = 2
 
     def __init__(self, proc: subprocess.Popen[Any]) -> None:
         self.proc = proc
         self._job: int | None = None
-        self.scope = "process"
+        self.contained = False
         if os.name == "nt":
             self._job = self._attach_job(proc)
             self.scope = "job" if self._job else "taskkill"
+            # Attached while suspended: nothing has run yet, so every descendant inherits the job.
+            # Our job never sets a breakaway limit, and Windows resolves breakaway from the child's
+            # immediate job upward, stopping at the first job that forbids it, so an enclosing job's
+            # (silent) breakaway permission cannot pull a descendant out of ours.
+            self.contained = bool(self._job)
+            self._resume(proc)
         else:
             self.scope = "pgid"
+
+    @staticmethod
+    def _resume(proc: subprocess.Popen[Any]) -> None:
+        import ctypes
+
+        ntdll = ctypes.WinDLL("ntdll")
+        status = ntdll.NtResumeProcess(ctypes.c_void_p(int(proc._handle)))  # type: ignore[attr-defined]
+        if status != 0:
+            raise OSError(f"Could not resume suspended driver (NTSTATUS {status & 0xFFFFFFFF:#010x})")
+
+    @classmethod
+    def _job_breakaway_flags(cls, k32: Any, job: int) -> int:
+        """Return our job's breakaway limit bits (expected 0); a failed query counts as unsafe."""
+        import ctypes
+
+        class _BasicLimits(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32),
+                        ("SchedulingClass", ctypes.c_uint32)]
+
+        info = _BasicLimits()
+        if not k32.QueryInformationJobObject(ctypes.c_void_p(job), cls._JOB_BASIC_LIMITS, ctypes.byref(info),
+                                             ctypes.sizeof(info), None):
+            return -1
+        return int(info.LimitFlags) & _JOB_LIMIT_BREAKAWAY_FLAGS
 
     @staticmethod
     def _attach_job(proc: subprocess.Popen[Any]) -> int | None:
@@ -2381,6 +2441,9 @@ class _ProcessGroup:
             k32.CreateJobObjectW.restype = ctypes.c_void_p
             job = k32.CreateJobObjectW(None, None)
             if not job:
+                return None
+            if _ProcessGroup._job_breakaway_flags(k32, int(job)) != 0:
+                k32.CloseHandle(ctypes.c_void_p(job))
                 return None
             handle = getattr(proc, "_handle", None)
             if handle is None or not k32.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(int(handle))):
@@ -2454,15 +2517,19 @@ class _ProcessGroup:
                 tree_dead = False
                 detail.append("process group still has live members")
             except ProcessLookupError:
-                tree_dead = True
+                tree_dead = None  # Group is empty, but a setsid descendant cannot be ruled out.
             except OSError:
                 tree_dead = False
                 detail.append("process group could not be checked")
         ok = main_dead and tree_dead is not False
-        if ok and tree_dead is None:
-            detail.append("children not verifiable without a job object")
-        return {"ok": bool(ok), "scope": self.scope, "main_exited": main_dead,
-                "tree_verified": bool(tree_dead), "detail": "; ".join(detail) or "tree terminated"}
+        verified = bool(tree_dead) and self.scope == "job" and self.contained
+        if ok and not verified:
+            if self.scope == "pgid":
+                detail.append("process group emptied; descendants that left the group are not verifiable")
+            else:
+                detail.append("children not verifiable without a job object")
+        return {"ok": bool(ok), "scope": self.scope, "contained": self.contained, "main_exited": main_dead,
+                "tree_verified": verified, "detail": "; ".join(detail) or "tree terminated and verified"}
 
     def close(self) -> None:
         if self._job:

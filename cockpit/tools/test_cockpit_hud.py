@@ -1107,3 +1107,36 @@ def test_scan_live_calls_keeps_active_row_and_redacts(tmp_path: Path) -> None:
     calls = cockpit_hud._scan_live_calls(tmp_path)
     assert calls[0]["run_id"] == active.name and calls[0]["active"]
     assert token not in json.dumps(calls) and "<REDACTED:secret_token>" in calls[0]["last_output_line"]
+
+
+def test_scan_live_calls_puts_active_before_newer_stale_runs(tmp_path: Path) -> None:
+    runs = tmp_path / ".hzm" / "runs"
+    now = hzm_paths.utc_now_str()
+    active = runs / "run_20261101T000000_000000Z_claude_to_mira_activeee"
+    active.mkdir(parents=True)
+    (active / "status.json").write_text(json.dumps({
+        "state": "working", "timeout_sec": 900, "started_utc": now, "heartbeat_utc": now, "heartbeat_sec": 30,
+    }), encoding="utf-8")
+    for i in range(8):
+        d = runs / f"run_20261218T00000{i}_000000Z_neon_to_mira_stale00{i}"
+        d.mkdir()
+        (d / "status.json").write_text(json.dumps({
+            "state": "working", "timeout_sec": 60, "started_utc": "2026-12-01T00:00:00Z",
+            "heartbeat_utc": "2026-12-01T00:00:30Z", "heartbeat_sec": 1,
+        }), encoding="utf-8")
+    calls = cockpit_hud._scan_live_calls(tmp_path)
+    assert len(calls) == 8
+    assert calls[0]["run_id"] == active.name and calls[0]["active"]
+    assert all(c["state"] == "stale" for c in calls[1:])
+
+
+def test_scan_live_calls_redacts_json_escaped_home_paths(tmp_path: Path) -> None:
+    run = tmp_path / ".hzm" / "runs" / "run_20261218T000000_000000Z_claude_to_mira_escaped0"
+    run.mkdir(parents=True)
+    now = hzm_paths.utc_now_str()
+    (run / "status.json").write_text(json.dumps({
+        "state": "working", "timeout_sec": 900, "started_utc": now, "heartbeat_utc": now, "heartbeat_sec": 30,
+        "last_output_line": '{"cwd": "C:\\\\Users\\\\bobsecret\\\\proj"}',
+    }), encoding="utf-8")
+    calls = cockpit_hud._scan_live_calls(tmp_path)
+    assert "bobsecret" not in json.dumps(calls)

@@ -1457,7 +1457,9 @@ def test_timeout_kills_and_verifies_whole_process_tree(tmp_path: Path, monkeypat
     res = cross_invoke.invoke_seat(root, from_seat="neon", to_seat="tree-peer", repo_arg="priv-proj",
                                    prompt="go", authorized_by="colin", timeout_sec=4, ignore_alloc=True)
     assert res["status"] == "TIMEOUT"
-    assert res["cleanup"]["ok"] is True and res["cleanup"]["tree_verified"] is True
+    assert res["cleanup"]["ok"] is True
+    # Verified only when the driver was contained from its first instruction (Windows job, no breakaway).
+    assert res["cleanup"]["tree_verified"] is (os.name == "nt")
     grandchild = int(pid_file.read_text(encoding="utf-8"))
     deadline = time.monotonic() + 5
     while _pid_alive(grandchild) and time.monotonic() < deadline:
@@ -1625,3 +1627,121 @@ def test_dry_run_wake_with_recover_never_starts_local_services(tmp_path: Path, m
                                prompt="ping", recover=True, dry_run=True)
     assert w["status"] == "DRY_RUN" and seen["dry_run"] is True
     assert w["wake_recovery_trace"] == [{"target": "ollama", "action": "skipped", "reason": "dry_run"}]
+
+
+# --- Regression tests for the second Mira HOLD on live call status ---
+
+
+def test_heartbeat_redacts_json_escaped_paths_and_errors_before_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _make_workspace(tmp_path)
+    script = _write_mock_cli(tmp_path, "escaped", (
+        "import json, sys, time\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'cwd': 'C:\\\\Users\\\\bobsecret\\\\proj'}), flush=True)\n"
+        "time.sleep(1.0)\n"
+        "sys.stderr.write('C:\\\\Users\\\\bobsecret\\\\' + 'y' * 290)\n"
+        "sys.exit(1)\n"
+    ))
+    _register(root, "esc-peer", script)
+    monkeypatch.setenv("HZM_CALL_HEARTBEAT_SEC", "0.2")
+    res = cross_invoke.invoke_seat(root, from_seat="neon", to_seat="esc-peer", repo_arg="priv-proj",
+                                   prompt="go", authorized_by="colin", timeout_sec=30, ignore_alloc=True)
+    assert res["status"] == "FAILED"
+    run_dir = Path(res["receipt_path"]).parent
+    status_raw = (run_dir / "status.json").read_text(encoding="utf-8")
+    assert "bobsecret" not in status_raw
+    assert json.loads(status_raw)["heartbeats"] >= 1
+    # Detail mode returns the whole status, sanitized.
+    raw = json.loads(status_raw)
+    raw["extra"] = {"nested": ["C:\\Users\\bobsecret\\deep", "/home/bobsecret/x"]}
+    (run_dir / "status.json").write_text(json.dumps(raw), encoding="utf-8")
+    assert cross_invoke.main(["runs", res["run_id"], "--root", str(root), "--json"]) == 0
+    out = capsys.readouterr().out
+    assert "bobsecret" not in out and "<REDACTED:" in out
+
+
+def _child_pid_script(tmp_path: Path, pid_file: Path) -> list[str]:
+    script = _write_mock_cli(tmp_path, "early_child", (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(120)\n"
+    ))
+    return [sys.executable, str(script)]
+
+
+def _wait_for(path: Path, seconds: float = 15.0) -> int:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text(encoding="utf-8").strip():
+            return int(path.read_text(encoding="utf-8"))
+        time.sleep(0.05)
+    raise AssertionError("child pid never written")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Job Object containment is Windows-only")
+def test_child_spawned_at_startup_is_inside_the_job(tmp_path: Path) -> None:
+    import ctypes
+
+    pid_file = tmp_path / "early.pid"
+    proc, group = cross_invoke._start_contained(_child_pid_script(tmp_path, pid_file),
+                                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL)
+    try:
+        child = _wait_for(pid_file)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        handle = k32.OpenProcess(0x1000, False, child)
+        assert handle
+        in_job = ctypes.c_int(0)
+        try:
+            assert k32.IsProcessInJob(ctypes.c_void_p(handle), ctypes.c_void_p(group._job), ctypes.byref(in_job))
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(handle))
+        assert in_job.value == 1, "a child spawned at startup escaped the job"
+        result = group.kill()
+        assert result["ok"] and result["tree_verified"] and result["contained"]
+        assert not _pid_alive(child)
+    finally:
+        group.close()
+        if proc.poll() is None:
+            proc.kill()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows uncontained path is covered by the job-attach-failure test")
+def test_uncontained_tree_is_never_reported_verified(tmp_path: Path) -> None:
+    pid_file = tmp_path / "unc.pid"
+    _proc, group = cross_invoke._start_contained(_child_pid_script(tmp_path, pid_file),
+                                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL)
+    try:
+        _wait_for(pid_file)
+        result = group.kill()
+        assert result["tree_verified"] is False and result["contained"] is False
+        assert "not verif" in result["detail"]
+    finally:
+        group.close()
+        child = int(pid_file.read_text(encoding="utf-8"))
+        if _pid_alive(child):
+            os.kill(child, 9)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Job Object fallback is Windows-only")
+def test_job_attach_failure_falls_back_unverified(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cross_invoke._ProcessGroup, "_attach_job", staticmethod(lambda proc: None))
+    pid_file = tmp_path / "fallback.pid"
+    _proc, group = cross_invoke._start_contained(_child_pid_script(tmp_path, pid_file),
+                                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL)
+    try:
+        assert group.scope == "taskkill" and not group.contained
+        child = _wait_for(pid_file)  # The suspended driver was still resumed.
+        result = group.kill()
+        assert result["tree_verified"] is False and result["contained"] is False
+        assert "not verifiable" in result["detail"]
+    finally:
+        group.close()
+        if _pid_alive(child):
+            os.kill(child, 9)
