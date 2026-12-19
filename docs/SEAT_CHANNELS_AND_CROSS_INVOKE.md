@@ -107,11 +107,28 @@ python -B tools/cross_invoke.py --root <HZM_ROOT> invoke --from neon --to claude
 
 **Live call status.** A live call is visible while it runs, not only when the receipt lands:
 
-- `.hzm/runs/<run_id>/status.json` (`harmonizer.run_status.v1`) moves `queued -> started -> working -> done | timeout | failed` with timestamps. While the driver runs, a heartbeat rewrites it every `HZM_CALL_HEARTBEAT_SEC` seconds (default 30) with elapsed seconds and output counters: bytes, lines and the time of the last write. It never holds driver output or free-text errors; a failure carries an `error_kind` (`timeout`, `interrupted`, `driver_exit`, `driver_error`, `no_reply`, `policy_refusal`). Every key is type- and enum-checked on write and on read, and a bad value drops only that key. Terminal states are final: a late heartbeat cannot reopen a finished run. `stdout.log` and `stderr.log` fill as the driver writes; read them directly if you need the content.
-- When the driver starts, a short `system` note ("Received and started", run id, target, driver, timeout) is threaded onto the bus request. The existing reply or escalation remains the end message. Driver text posted to the bus is redacted with the same patterns the bus write gate enforces.
-- `hzm runs` lists recent calls with state, elapsed time, timeout and output counters (`--active`, `--limit N`, `--json`); `hzm runs <run_id>` shows one call's state history. A call with no heartbeat for three intervals and past its timeout shows as `stale`. A run directory whose name is not a well-formed run ID is listed only as `<withheld:hash>`.
+- `.hzm/runs/<run_id>/status.json` (`harmonizer.run_status.v1`) moves `queued -> started -> working -> done | timeout | failed` with timestamps. While the driver runs, a heartbeat rewrites it every `HZM_CALL_HEARTBEAT_SEC` seconds (default 30) with elapsed seconds and output counters: bytes, lines and the time of the last write. It holds no driver output and no free-text errors; a failure carries an `error_kind` (`timeout`, `interrupted`, `driver_exit`, `driver_error`, `no_reply`, `policy_refusal`). `stdout.log` and `stderr.log` fill as the driver writes; read them directly if you need the content.
+- When the driver starts, a short `system` note ("Received and started", run id, target, driver, timeout) is threaded onto the bus request. The existing reply or escalation remains the end message.
+- `hzm runs` lists recent calls with state, elapsed time, timeout and output counters (`--active`, `--limit N`, `--json`); `hzm runs <run_id>` shows one call's state history. A call with no heartbeat for three intervals and past its timeout shows as `stale`.
 - The cockpit HUD lists active and recently finished calls in the seat radar, with the same counters.
-- Seat, channel and project IDs are checked against their patterns and the forbidden-content patterns before any run, channel or message ID is composed from them; a call with a bad ID is refused.
+
+**What the code guarantees.**
+
+- *Status documents.* Every key of `status.json` is on an allowlist and checked for type or allowed values (IDs against a pattern and the forbidden-content check, enums, bounded non-negative numbers, ISO timestamps), on write and on read. A value that fails drops that key only. Run directory names that are not well-formed run IDs are shown as `<withheld:hash>`.
+- *Terminal states.* Writes to `status.json` go through one function that reads, checks and replaces the file under a lock file. Once the file holds `done`, `timeout`, `failed`, `queued_manual` or `dispatched_async`, its state never changes again; later writes that keep the same state may add fields (for example the reply message ID). This holds for writers that use the lock; a process that edits the file directly is not prevented.
+- *Identifiers.* Seat, channel, project, swarm and parent-run IDs, `authorized_by`, `owned_files`, session, driver and model values are checked in their original form, before they are lowercased, truncated or composed into anything. A value with forbidden content is refused, and the refusal names the field, never the value. `owned_files` must be repository-relative.
+- *Final outbound gate.* The assembled prompt envelope, every bus record, every seat-flag file and every HUD row is serialized whole and checked once more before it is written or served. An envelope, bus record or flag file that fails is refused; a HUD row that fails is left out.
+- *Matching.* The forbidden-content check first undoes escaping to a fixed point (nested JSON string escaping, `\uXXXX`, `\xXX` and `%XX`, at most eight rounds). Token prefixes match in any case and with no word boundary; home paths match with no leading boundary.
+- *Registry.* `projects.json` is read once per operation. Every row with a usable path contributes its visibility to a path table, whatever its ID; the most restrictive visibility at a path or any parent path is the effective one, and every resolver uses it. A row with a malformed ID is dropped and counted (never named), an ID used by several rows cannot be resolved, and an ID that matches a forbidden pattern resolves only for an effectively local-only project; such an ID is written outbound only as `<withheld:hash>`.
+- *Bus placement.* A call passes its one validated resolution (project ID, path, visibility) to the bus; the bus does not resolve again, and the local-path permission applies only when that resolution is local-only.
+
+**Known limits.** These are not caught:
+
+- A token split by whitespace or a line break, a token in base64, HTML entities or lookalike Unicode letters, and escapes nested deeper than eight rounds.
+- A user name on its own (for example `~name`) that is not part of a home path.
+- Raw driver output in local run files (`stdout.log`, `stderr.log`, the receipt's `reply_text`). These stay on the local machine and are not redacted.
+- A bus message for a project with a withheld ID stores `<withheld:hash>` as its project; pass `--repo` explicitly when exporting such a message.
+- The patterns can also match harmless text, such as a URL with a `/home/` or `/Users/` segment, or a word ending in `sk-` followed by 20 or more letters and digits.
 
 `receipt.json` keeps its `harmonizer.invoke_receipt.v1` format.
 

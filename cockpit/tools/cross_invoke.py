@@ -71,12 +71,16 @@ from hzm_paths import (
     clean_channel,
     clean_repo_id,
     clean_seat,
+    clean_slug,
     discover_root,
     is_local_only_path,
     load_projects_index,
+    outbound_gate,
     outbound_repo_id,
     redact_clip,
     redact_secrets,
+    refuse_forbidden_inputs,
+    resolve_repo_in,
     runs_dir,
     use_utf8_output,
     utc_compact_str,
@@ -85,6 +89,14 @@ from hzm_paths import (
 )
 
 REGISTRY_SCHEMA = "harmonizer.adapter_registry.v1"
+_PARENT_RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{3,159}$")
+
+
+def _is_abs_any_path(raw: str) -> bool:
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    return bool(raw) and (PurePosixPath(raw).is_absolute() or PureWindowsPath(raw).is_absolute()
+                          or bool(PureWindowsPath(raw).drive) or raw.startswith(("\\", "/", "~")))
 RECEIPT_SCHEMA = "harmonizer.invoke_receipt.v1"
 
 VALID_DRIVERS = (
@@ -167,26 +179,8 @@ def _resolve_repo_cached(
     repo_arg: str | None,
     projects: dict[str, dict[str, Any]],
 ) -> tuple[str, Path, str]:
-    """Resolve (repo_id, repo_path, visibility) using a preloaded projects index."""
-    if not repo_arg or repo_arg.strip().lower() == GLOBAL_REPO_ID:
-        return GLOBAL_REPO_ID, root.resolve(), "zone_only"
-    key = repo_arg.strip().lower()
-    if key in getattr(projects, "blocked_ids", ()):
-        raise ValueError("Ambiguous project ID: several projects.json rows share it. Fix the registry.")
-    candidate = (root / repo_arg).resolve()
-    if key not in projects:
-        key = next((pid for pid, row in projects.items() if Path(row["path"]) == candidate), "")
-    if key:
-        row = projects[key]
-        path = Path(row["path"])
-        return key, path, "local_only" if is_local_only_path(path, projects) else row["visibility"]
-    if not candidate.is_dir():
-        raise ValueError(f"Unknown project {redact_secrets(repo_arg)!r}. Check --root and projects.json.")
-    name = re.sub(r"[^a-z0-9._-]+", "-", candidate.name.lower()).strip("-.") or "workspace"
-    digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
-    visibility = "local_only" if is_local_only_path(candidate, projects) else "zone_only"
-    # A derived ID is validated like a registered one before any run/channel/message ID is composed from it.
-    return clean_repo_id(f"{name[:48]}-{digest}"), candidate, visibility
+    """Resolve (repo_id, repo_path, visibility) using a preloaded projects index (canonical resolver)."""
+    return resolve_repo_in(root, repo_arg, projects)
 
 
 def workspace_binding() -> Path:
@@ -1677,6 +1671,20 @@ def invoke_seat(
     incursion_depth: str | None = None,
     projects: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    # Every original caller value is checked before it is normalized, truncated or composed into an
+    # ID, path, envelope or message. Identifiers never get the local-path allowance.
+    refuse_forbidden_inputs({
+        "from_seat": from_seat, "to_seat": to_seat, "repo": repo_arg, "channel": channel,
+        "swarm_id": swarm_id, "parent_run_id": parent_run_id, "session_id": session_id,
+        "authorized_by": authorized_by if authorized_by is not None else os.environ.get("HZM_AUTHORIZED_BY"),
+        "owned_files": owned_files or [], "driver": driver_override, "model": model_override,
+    })
+    if swarm_id is not None:
+        swarm_id = clean_slug(swarm_id, "swarm id")
+    if parent_run_id is not None and not _PARENT_RUN_RE.fullmatch(parent_run_id):
+        raise ValueError("Invalid parent_run_id (pattern).")
+    if owned_files and any(_is_abs_any_path(str(f)) for f in owned_files):
+        raise ValueError("owned_files must be repository-relative paths.")
     caller = clean_seat(from_seat)
     target = clean_seat(to_seat)
     if mode not in VALID_MODES:
@@ -1761,14 +1769,14 @@ def invoke_seat(
         raise PolicyRefusalError("A local_only working directory requires a local_only project for its receipts.")
     if vis == "local_only" and spec.hosting != "local":
         raise PolicyRefusalError(
-            f"Privacy firewall: {repo_id!r} uses a local_only workspace; refusing non-local driver {spec.driver!r} for seat {target!r}. "
+            f"Privacy firewall: {outbound_repo_id(repo_id)!r} uses a local_only workspace; refusing non-local driver {spec.driver!r} for seat {target!r}. "
             "Route local_only shards to a hosting='local' adapter (e.g. ollama_cli)."
         )
     if vis == "local_only" and spec.driver in ("opencode_cli", "aider_cli"):
         model_low = (spec.model or "").strip().lower()
         if not model_low.startswith(LOCAL_CLI_MODEL_PREFIXES):
             raise PolicyRefusalError(
-                f"Privacy firewall: {spec.driver!r} on local_only repo {repo_id!r} requires an explicit local model prefix "
+                f"Privacy firewall: {spec.driver!r} on local_only repo {outbound_repo_id(repo_id)!r} requires an explicit local model prefix "
                 f"({', '.join(LOCAL_CLI_MODEL_PREFIXES)}), got {spec.model!r}."
             )
     if vis == "public" and "private-voice" in prompt.lower():
@@ -1881,6 +1889,7 @@ def invoke_seat(
         incursion_depth=eff_incursion_depth,
         boot_context_lines=boot_ctx_lines,
     )
+    outbound_gate(envelope_text, "envelope", allow_local_paths=(vis == "local_only"))
     prompt_bytes = len(envelope_text.encode("utf-8"))
     prompt_budget_warning: str | None = None
     if prompt_bytes > PROMPT_BUDGET_WARN_BYTES and spec.driver in LOCAL_DISK_DRIVERS:
@@ -1970,6 +1979,7 @@ def invoke_seat(
                 refs=bus_refs,
                 pin_artifact_sha=bus_pin_artifact,
                 allow_local_paths=(vis == "local_only"),
+                resolved=(repo_id, repo_path, vis),
             )
             request_msg_id = sent["message"]["id"]
 
@@ -1996,6 +2006,7 @@ def invoke_seat(
                 incursion_depth=eff_incursion_depth,
                 boot_context_lines=boot_ctx_lines,
             )
+            outbound_gate(envelope_text, "envelope", allow_local_paths=(vis == "local_only"))
             prompt_bytes = len(envelope_text.encode("utf-8"))
             prompt_budget_warning = (
                 f"Prompt envelope is {prompt_bytes} bytes (>{PROMPT_BUDGET_WARN_BYTES}) for disk-enabled "
@@ -2090,7 +2101,7 @@ def invoke_seat(
             error_text = str(exc)
     elif spec.driver == "openai_compat_api":
         tracker.set("started")
-        _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id,
+        _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id, repo_path=repo_path,
                            caller=caller, target=target, subject=eff_subject, channel=ch_name, run_id=run_id,
                            driver=spec.driver, timeout_sec=eff_timeout_sec, swarm_id=swarm_id, depth=eff_depth,
                            vis=vis)
@@ -2164,7 +2175,7 @@ def invoke_seat(
                     env=child_env,
                 )
                 tracker.set("started", pid=proc.pid, kill_scope=group.scope, contained=group.contained)
-                _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id,
+                _post_started_note(root, post_to_bus=post_to_bus, request_msg_id=request_msg_id, repo_id=repo_id, repo_path=repo_path,
                                    caller=caller, target=target, subject=eff_subject, channel=ch_name,
                                    run_id=run_id, driver=spec.driver, timeout_sec=eff_timeout_sec,
                                    swarm_id=swarm_id, depth=eff_depth, vis=vis)
@@ -2344,6 +2355,7 @@ def invoke_seat(
                 coords=coords_list,
                 refs=[f".hzm/runs/{run_id}/receipt.json"] if vis != "public" else [],
                 allow_local_paths=(vis == "local_only"),
+                resolved=(repo_id, repo_path, vis),
             )
             reply_msg_id = posted["message"]["id"]
         except Exception as exc:  # noqa: BLE001 - the bus is a notification; the receipt is the record.
@@ -2603,6 +2615,7 @@ def _post_started_note(
     swarm_id: str | None,
     depth: int,
     vis: str,
+    repo_path: Path | None = None,
 ) -> None:
     """Thread a short 'received, started' system note onto the request so bus/HUD show the call is live."""
     if not post_to_bus or not request_msg_id:
@@ -2627,6 +2640,7 @@ def _post_started_note(
             parent_run_id=run_id,
             depth=depth,
             allow_local_paths=(vis == "local_only"),
+            resolved=(repo_id, repo_path, vis) if repo_path is not None else None,
         )
     except (OSError, ValueError):
         pass  # A status note must never fail the call itself.

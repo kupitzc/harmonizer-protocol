@@ -27,19 +27,8 @@ PACKET_SCHEMA = "harmonizer.boot_packet.v1"
 PACKET_VOLATILE_KEYS = frozenset({"generated_utc", "packet_sha256"})
 
 COMMIT_RE = re.compile(r"[a-fA-F0-9]{4,64}")
-SEAT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-REPO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-
-FORBIDDEN_PATTERNS = [
-    (re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s]+", re.IGNORECASE), "hardcoded personal user path"),
-    (re.compile(r"local_private", re.IGNORECASE), "local_private path reference"),
-    (re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY"), "private key material"),
-    (
-        re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,})\b"),
-        "secret token",
-    ),
-]
-
+# Identifier patterns and forbidden-content patterns come from hzm_paths only (one source of truth).
+from hzm_paths import SEAT_RE
 
 # Operating modes and roles use the protocol's names (SPEC.md three modes,
 # zone-mission-lock owner_role, cross_invoke roles). Aliases accept the team's words.
@@ -218,35 +207,20 @@ def load_projects_index(root: Path) -> dict[str, dict]:
 
 
 def resolve_repo(root: Path, repo_arg: str) -> tuple[str, Path, str]:
-    projects = load_projects_index(root)
-    key = repo_arg.strip().lower()
-    if key in getattr(projects, "blocked_ids", ()):
-        raise ValueError("Ambiguous project ID: several projects.json rows share it. Fix the registry.")
+    """The canonical resolver (hzm_paths.resolve_repo_in) over the canonical index."""
+    import hzm_paths
+
     candidate = (root / repo_arg).resolve()
     if ".human-ai-cockpit" in candidate.as_posix().lower().split("/"):
         raise ValueError("Personal notebooks cannot be projects")
-    if key not in projects:
-        key = next((pid for pid, row in projects.items() if Path(row["path"]) == candidate), "")
-    if key:
-        row = projects[key]
-        return key, Path(row["path"]), row["visibility"]
-    if not candidate.is_dir():
-        raise ValueError(f"Unknown project {repo_arg!r}. Check --root and projects.json.")
-    # Unregistered paths are never evidence that a checkout is private.
-    name = re.sub(r"[^a-z0-9._-]+", "-", candidate.name.lower()).strip("-.") or "workspace"
-    digest = hashlib.sha256(str(candidate).encode()).hexdigest()[:12]
-    return f"{name[:48]}-{digest}", candidate, "zone_only"
+    return hzm_paths.resolve_repo_in(root, repo_arg, load_projects_index(root))
 
 
 def hzm_state_dir(root: Path, repo_id: str, repo_path: Path, visibility: str) -> tuple[Path, str]:
-    if visibility in ("private", "commercial"):
-        path, placement = repo_path / ".hzm", "in_repo"
-    else:
-        path, placement = root / "audit_lane" / "seat_flags" / repo_id, "zone_private"
-        if path.resolve().is_relative_to(repo_path.resolve()):
-            raise ValueError(
-                "Private Zone would be inside the target. Select an external workspace root."
-            )
+    """Storage placement from the canonical hzm_paths.hzm_state_dir, plus a seat-directory redirect check."""
+    import hzm_paths
+
+    path, placement = hzm_paths.hzm_state_dir(root, repo_id, repo_path, visibility)
     seats = path / "seats"
     if seats.resolve() != seats:
         raise ValueError("Refusing a redirected seat directory")
@@ -263,19 +237,18 @@ def _utc(text: str) -> datetime:
 
 
 def _seat(value: str) -> str:
-    name = value.lower().strip()
-    if not SEAT_RE.fullmatch(name) or bool(
-        re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", name)
-    ):
-        raise ValueError(f"Invalid seat ID: {value!r}")
-    return name
+    import hzm_paths
+
+    return hzm_paths.clean_seat(value)  # checks the original value first; never echoes it
 
 
 def _check_safe_text(fields: list[str]) -> None:
-    joined = "\n".join(fields)
-    for pat, label in FORBIDDEN_PATTERNS:
-        if pat.search(joined):
-            raise ValueError(f"Refusing to write seat flag containing {label}.")
+    import hzm_paths
+
+    try:
+        hzm_paths.check_safe_text(fields)
+    except ValueError as exc:
+        raise ValueError(str(exc).replace("record", "seat flag")) from None
 
 
 def _git_stdout(repo_path: Path | None, args: list[str]) -> str | None:
@@ -556,11 +529,8 @@ def cmd_plant(args: argparse.Namespace, root: Path) -> int:
     nxt = _next_node(args, previous)
     if nxt:
         record["next"] = nxt
-    _check_safe_text(
-        [str(v) for v in record.values() if not isinstance(v, (list, dict))]
-        + [i for v in record.values() if isinstance(v, list) for i in v]
-        + ([nxt["step"], *nxt.get("depth", []), *nxt.get("breadth", [])] if nxt else [])
-    )
+    # Final gate on the whole serialized record (every field, including ones added later) and the filename.
+    _check_safe_text([json.dumps(record, ensure_ascii=False), target.name])
     target.parent.mkdir(parents=True, exist_ok=True)
     _store(target, record, previous)
     payload = {"status": "PASS", "action": "planted", "path": str(target), "flag": record}

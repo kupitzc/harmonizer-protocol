@@ -31,6 +31,7 @@ from typing import Any
 from hzm_paths import (
     _identifier_is_clean,
     atomic_write_json,
+    file_lock,
     has_forbidden_text,
     redact_secrets,
     runs_dir,
@@ -82,9 +83,12 @@ def _int(*, signed: bool = False):
 
 
 def _num(value: Any) -> Any:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+    # Bound before any float conversion: a huge int (10**350) would overflow math.isfinite.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return _DROP
-    return value if value < _MAX_INT else _DROP
+    if isinstance(value, int):
+        return value if 0 <= value < _MAX_INT else _DROP
+    return value if math.isfinite(value) and 0 <= value < _MAX_INT else _DROP
 
 
 def _bool(value: Any) -> Any:
@@ -177,19 +181,28 @@ def withhold_run_id(name: str) -> str:
 
 
 def write_status(path: Path, doc: dict[str, Any]) -> bool:
-    """The only function that writes status.json. Terminal states are final: a write that would move
-    a terminal status back to an active state is refused (returns False)."""
+    """The only function that writes status.json.
+
+    The read-check-replace runs under a lock file, so two writers cannot interleave. Once the file
+    holds a terminal state, its state never changes again (no terminal -> active, no terminal ->
+    other terminal); field-only updates that keep the same terminal state are still written.
+    Returns False when the write was refused or could not be made.
+    """
     safe = sanitize_status(doc)
-    current = _read_json(path)
-    if (current is not None and current.get("state") in TERMINAL_STATES
-            and safe.get("state") not in TERMINAL_STATES):
+    try:
+        with file_lock(path.with_name(path.name + ".lock"), timeout_sec=5.0, stale_sec=30.0):
+            current = _read_json(path)
+            cur_state = current.get("state") if current is not None else None
+            if cur_state in TERMINAL_STATES and safe.get("state") != cur_state:
+                return False
+            for _ in range(3):
+                try:
+                    atomic_write_json(path, safe)
+                    return True
+                except OSError:  # Windows: a reader may briefly hold the file open.
+                    time.sleep(0.05)
+    except (OSError, TimeoutError):
         return False
-    for _ in range(3):
-        try:
-            atomic_write_json(path, safe)
-            return True
-        except OSError:  # Windows: a reader may briefly hold the file open.
-            time.sleep(0.05)
     return False
 
 
@@ -257,8 +270,8 @@ class RunTracker:
     def set(self, state: str | None = None, **fields: Any) -> None:
         with self._lock:
             now = utc_now_str()
-            if self.doc.get("state") in TERMINAL_STATES and state is not None and state not in TERMINAL_STATES:
-                return  # terminal is final: a late heartbeat or output scan never reopens a finished run
+            if self.doc.get("state") in TERMINAL_STATES and state is not None and state != self.doc.get("state"):
+                return  # terminal is final: no late heartbeat, scan or second verdict changes it
             if state and state != self.doc.get("state"):
                 self.doc["state"] = state
                 self.doc["history"].append({"state": state, "utc": now})

@@ -291,6 +291,19 @@ def _probe_nvidia_gpu() -> dict[str, Any]:
         return {"available": False}
 
 
+def _gate_rows(rows: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
+    """Final outbound gate on HUD rows: a row whose serialized form fails the forbidden check is
+    withheld whole (left out), so no field of it can reach the page."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            hzm_paths.outbound_gate(row, kind)
+        except ValueError:
+            continue
+        out.append(row)
+    return out
+
+
 def _scan_seat_flags(root: Path) -> list[dict[str, Any]]:
     projects = hzm_paths.load_projects_index(root)
     flags: list[dict[str, Any]] = []
@@ -355,7 +368,7 @@ def _scan_seat_flags(root: Path) -> list[dict[str, Any]]:
 
     phase_rank = {"active": 0, "blocked": 1, "checkpoint": 2, "stopped": 3}
     flags.sort(key=lambda x: (phase_rank.get(x["phase"], 4), -( _ts_epoch(x["updated_utc"]) )))
-    return flags[:28]
+    return _gate_rows(flags[:28], "HUD seat row")
 
 
 def _ts_epoch(iso: str) -> float:
@@ -387,7 +400,7 @@ def _scan_live_calls(root: Path, recent_sec: float = 600.0) -> list[dict[str, An
     # Counters only: the HUD never receives driver output, so it cannot display a leaked line.
     fields = ("run_id", "state", "active", "from_seat", "to_seat", "role", "elapsed_sec",
               "timeout_sec", "output_bytes", "output_lines", "last_output_utc", "error_kind", "finished_utc")
-    return [{k: r.get(k) for k in fields} for r in keep[:8]]
+    return _gate_rows([{k: r.get(k) for k in fields} for r in keep[:8]], "HUD call row")
 
 
 def _scan_active_freezes(root: Path) -> list[dict[str, Any]]:
@@ -514,7 +527,7 @@ def _scan_campaigns(root: Path) -> dict[str, Any]:
             pass
 
     return {
-        "board_items": board_items[:60],
+        "board_items": _gate_rows(board_items[:60], "HUD board row"),
         "at_home_items": at_home_items,
         "hub_projects": hub_projects,
         "inbox": inbox_status,

@@ -48,7 +48,9 @@ from hzm_paths import (
     dm_channel,
     file_lock,
     inbox_channel,
+    outbound_gate,
     outbound_repo_id,
+    refuse_forbidden_inputs,
     resolve_repo,
     room_channel,
     swarm_channel,
@@ -56,6 +58,7 @@ from hzm_paths import (
     utc_now_str,
 )
 
+PARENT_RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{3,159}$")
 MSG_SCHEMA = "harmonizer.seat_message.v1"
 ACK_SCHEMA = "harmonizer.seat_ack.v1"
 REPLY_PACKET_SCHEMA = "harmonizer.seat_reply_packet.v1"
@@ -311,7 +314,21 @@ def send_message(
     pin_artifact_sha: str | None = None,
     requires_human_clearance: bool = False,
     allow_local_paths: bool = False,
+    resolved: tuple[str, Path, str] | None = None,
 ) -> dict[str, Any]:
+    """Write one bus message.
+
+    ``resolved`` is the caller's single validated (repo_id, path, visibility) resolution. When given,
+    it is used as is: storage placement and the local-path permission both come from it, and the
+    registry is not read again. Without it the repo is resolved here, once. Either way the
+    local-path permission is granted only to a local-only resolution, and the fully assembled record
+    passes the final outbound gate before it is written.
+    """
+    refuse_forbidden_inputs({"from_seat": from_seat, "to_seats": list(to_seats), "repo": repo_arg,
+                             "channel": channel, "reply_to": reply_to, "swarm_id": swarm_id,
+                             "parent_run_id": parent_run_id})
+    if parent_run_id is not None and not PARENT_RUN_RE.fullmatch(parent_run_id):
+        raise ValueError("Invalid parent_run_id (pattern).")
     sender = clean_seat(from_seat)
     recipients = [clean_seat(s) for s in to_seats]
     if not recipients:
@@ -331,11 +348,11 @@ def send_message(
     if pin_artifact_sha is not None:
         anchors["artifact_sha256"] = _clean_sha(pin_artifact_sha, "--pin-artifact-sha")
 
+    repo_id, repo_path, vis = resolved if resolved is not None else resolve_repo(root, repo_arg)
+    allow_local_paths = bool(allow_local_paths) and vis == "local_only"  # tied to the one resolution
     coords_list = [c.strip() for c in (coords or []) if c.strip()]
     refs_list = [r.strip() for r in (refs or []) if r.strip()]
     check_safe_text([subject, body, *coords_list, *refs_list], allow_local_paths=allow_local_paths)
-
-    repo_id, repo_path, vis = resolve_repo(root, repo_arg)
     ch_root, placement = channels_root(root, repo_id, repo_path, vis)
 
     thread_id: str | None = None
@@ -403,6 +420,7 @@ def send_message(
     if anchors:
         payload["anchors"] = anchors
     msg_path = ch_dir / f"msg_{now_compact}_{sender}_{short_id}.json"
+    outbound_gate(payload, "bus record", allow_local_paths=allow_local_paths)
     create_exclusive_json(msg_path, payload)
     result: dict[str, Any] = {
         "schema_version": MSG_SCHEMA,

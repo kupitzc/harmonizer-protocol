@@ -39,19 +39,22 @@ WINDOWS_RESERVED_RE = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*
 VALID_VISIBILITIES = frozenset({"public", "private", "commercial", "zone_only", "local_only"})
 
 FORBIDDEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    # Home paths need no leading boundary: a path glued to a flag (-I/home/x, -LC:/Users/x) is caught.
     (re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s]+", re.IGNORECASE), "hardcoded personal user path"),
-    (re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^/\s]+"), "hardcoded POSIX home path"),
+    (re.compile(r"/(?:Users|home)/[^/\s]+"), "hardcoded POSIX home path"),
     (re.compile(r"local_private", re.IGNORECASE), "local_private path reference"),
-    (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY"), "private key material"),
+    (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY", re.IGNORECASE), "private key material"),
     (
         re.compile(
-            # No left or right boundary for the distinctive prefixes: neither a glued prefix
-            # (teamghp_..., team_ghp_...) nor a suffix can hide a token. "sk-" is common inside words
-            # (risk-, desk-), so a bare "sk-" run needs a non-alphanumeric left edge, unless the run
-            # has the mixed case and digits of a real key, in which case any prefix is caught.
-            r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}"
-            r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}"
-            r"|sk-(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,})"
+            # Prefixes match in any case and with no left or right boundary, so neither a glued prefix
+            # (teamghp_, team_ghp_) nor a suffix hides a token. "sk-" appears inside words (risk-,
+            # desk-), so a glued "sk-" needs a run of 20+ letters/digits (real keys; words have hyphens),
+            # and a free-standing "sk-" (non-alphanumeric left edge) needs 20+ of [A-Za-z0-9_-].
+            r"(?:ghp_[A-Za-z0-9]{20,}|gh[ousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}"
+            r"|AIza[0-9A-Za-z_-]{30,}"
+            r"|sk-(?:proj-|svcacct-|admin-|ant-)?[A-Za-z0-9_]{20,}"
+            r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,})",
+            re.IGNORECASE,
         ),
         "secret token",
     ),
@@ -156,22 +159,34 @@ def swarm_channel(swarm_id: str) -> str:
     return clean_channel(f"swarm--{clean_slug(swarm_id, 'swarm id')}")
 
 
-_ASCII_UNICODE_ESCAPE_RE = re.compile(r"\\u00([2-7][0-9a-fA-F])")
-_PERCENT_SEPARATOR_RE = re.compile(r"%(2[dDfF]|3[aA]|5[cCfF])")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+_PERCENT_ESCAPE_RE = re.compile(r"%([0-9a-fA-F]{2})")
 _MULTI_BACKSLASH_RE = re.compile(r"\\{2,}")
+_FOLD_MAX_ROUNDS = 8
+
+
+def _fold_once(text: str) -> str:
+    text = _MULTI_BACKSLASH_RE.sub(lambda _m: "\\", text)
+    text = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    text = _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    text = _PERCENT_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    return text.replace("\\/", "/").replace('\\"', '"')
 
 
 def fold_separator_escapes(text: str) -> str:
-    """Undo escaping so escaped secrets and paths are visible to FORBIDDEN_PATTERNS.
+    """Undo escaping to a fixed point before matching, so nested encodings cannot hide a secret.
 
-    Folds every ``\\u00XX`` escape of a printable ASCII character (so ``\\u005c`` and ``\\u005f``
-    cannot hide a separator or a token underscore), the JSON ``\\/`` escape, percent-encoded
-    ``- / : \\ _``, and runs of backslashes from nested JSON escaping.
+    Each round collapses backslash runs (nested JSON string escaping), decodes \\uXXXX, \\xXX and
+    %XX escapes, and the JSON \\/ and \\" escapes; rounds repeat until nothing changes (cap 8).
+    Used for matching only; callers never decode untrusted text for any other purpose.
     """
-    text = _ASCII_UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
-    text = _PERCENT_SEPARATOR_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
-    text = text.replace("\\/", "/")
-    return _MULTI_BACKSLASH_RE.sub(lambda _m: "\\", text)
+    for _ in range(_FOLD_MAX_ROUNDS):
+        folded = _fold_once(text)
+        if folded == text:
+            break
+        text = folded
+    return text
 
 
 _LOCAL_PATH_LABELS = frozenset({"hardcoded personal user path", "hardcoded POSIX home path"})
@@ -206,8 +221,7 @@ def redact_clip(text: Any, limit: int, *, keep: str = "tail") -> str:
 
 
 def has_forbidden_text(text: str) -> bool:
-    folded = fold_separator_escapes(text)
-    return any(pat.search(folded) for pat, _label in FORBIDDEN_PATTERNS)
+    return forbidden_label(text) is not None
 
 
 def check_safe_text(fields: list[str], *, allow_local_paths: bool = False) -> None:
@@ -227,18 +241,53 @@ def load_projects_index(root: Path) -> dict[str, dict[str, Any]]:
     return parse_projects_index(json.loads(registry.read_text(encoding="utf-8-sig")), root)
 
 
-class ProjectIndex(dict):
-    """A validated registry snapshot: ``{project_id: row}`` plus what was left out.
+_VIS_RANK = {"public": 0, "private": 1, "commercial": 2, "zone_only": 3, "local_only": 4}
 
-    ``withheld_count``: rows dropped for a malformed ID or path (never named anywhere).
-    ``blocked_ids``: IDs shared by two or more rows; all of those rows are dropped and resolving
-    the ID raises. ``restricted_paths``: local-only paths of dropped rows, so dropping a row can
-    never make anything under it look less private.
+
+def _more_restrictive(a: str, b: str) -> str:
+    return a if _VIS_RANK.get(a, 4) >= _VIS_RANK.get(b, 4) else b
+
+
+class ProjectIndex(dict):
+    """A validated registry snapshot: ``{project_id: row}`` plus every path restriction.
+
+    ``path_visibility`` (pass 1) holds the most restrictive declared visibility for every row with a
+    usable path, whatever its ID: malformed, reserved and duplicate rows included. A path's effective
+    visibility comes only from this table (same path or any parent, most restrictive wins), so
+    dropping a row can never make anything look less private. Rows kept in the dict (pass 2) carry
+    that effective visibility. ``withheld_count``: rows whose ID cannot be resolved (never named).
+    ``blocked_ids``: IDs shared by several rows; resolving one raises.
     """
 
+    path_visibility: dict[Path, str]
     withheld_count: int = 0
     blocked_ids: frozenset[str] = frozenset()
-    restricted_paths: tuple[Path, ...] = ()
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.path_visibility = {}
+
+    def effective_visibility(self, path: Path, default: str = "zone_only") -> str:
+        """The one canonical answer for "how private is this path"."""
+        vis = None
+        for root_path, root_vis in self.path_visibility.items():
+            if path == root_path or path.is_relative_to(root_path):
+                vis = root_vis if vis is None else _more_restrictive(vis, root_vis)
+        return default if vis is None else vis
+
+
+def ensure_index(projects: dict[str, dict[str, Any]]) -> ProjectIndex:
+    """Wrap a plain ``{id: row}`` dict (legacy callers, tests) as a ProjectIndex. A ProjectIndex is returned as is."""
+    if isinstance(projects, ProjectIndex):
+        return projects
+    idx = ProjectIndex(projects)
+    for row in projects.values():
+        vis, _invalid = _row_visibility(row.get("visibility"))
+        path = Path(row["path"])
+        idx.path_visibility[path] = _more_restrictive(idx.path_visibility.get(path, vis), vis)
+    for pid, row in projects.items():
+        idx[pid] = dict(row, visibility=idx.effective_visibility(Path(row["path"])))
+    return idx
 
 
 def _row_visibility(raw_vis: Any) -> tuple[str, bool]:
@@ -252,63 +301,110 @@ def _row_visibility(raw_vis: Any) -> tuple[str, bool]:
 def parse_projects_index(data: Any, root: Path) -> ProjectIndex:
     """Validate an already-read projects.json document (one read -> one consistent snapshot).
 
-    One bad row never takes down the registry: a malformed row is dropped and counted, never named.
-    An ID that matches a forbidden pattern is kept only if the project is effectively local-only
-    (it is never exported; outbound writers withhold it), and is dropped otherwise.
+    Pass 1 records the path restriction of every row with a usable path, whatever its ID. Pass 2
+    decides which IDs resolve: a malformed ID is dropped and counted (never named), a duplicated ID
+    drops every row that shares it, and an ID that matches a forbidden pattern resolves only when its
+    path is effectively local-only. Kept rows carry their effective (pass-1) visibility.
     """
     if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
         raise TypeError("Expected projects.json with a projects list")
+    idx = ProjectIndex()
     withheld = 0
-    cands: list[tuple[str, Path, str, bool, dict[str, Any]]] = []
+    cands: list[tuple[Any, Path, bool, dict[str, Any]]] = []
+    # Pass 1: restrictions from every row with a usable path.
     for row in data["projects"]:
         if not isinstance(row, dict):
             withheld += 1
             continue
-        name = str(row.get("id") or "").strip().lower()
         raw = row.get("path")
-        if not REPO_ID_RE.fullmatch(name) or WINDOWS_RESERVED_RE.fullmatch(name) \
-                or not isinstance(raw, str) or not raw.strip():
+        if not isinstance(raw, str) or not raw.strip():
             withheld += 1
             continue
+        path = (root / raw.strip()).resolve()
         vis, invalid = _row_visibility(row.get("visibility"))
-        cands.append((name, (root / raw.strip()).resolve(), vis, invalid, row))
-    # Local-only roots come from every well-formed row, dropped or not, so nothing widens.
-    local_roots = [path for _n, path, vis, _i, _r in cands if vis == "local_only"]
-
-    def _eff_local(path: Path) -> bool:
-        return any(path == lr or path.is_relative_to(lr) for lr in local_roots)
-
+        idx.path_visibility[path] = _more_restrictive(idx.path_visibility.get(path, vis), vis)
+        cands.append((row.get("id"), path, invalid, row))
+    # Structural conflict, checked before anything is dropped: a private checkout inside a public one.
+    public = [p for p, v in idx.path_visibility.items() if v == "public"]
+    for path, vis in idx.path_visibility.items():
+        if vis in ("private", "commercial") and any(path != pub and path.is_relative_to(pub) for pub in public):
+            raise ValueError("A private project is nested inside a public checkout in projects.json")
+    # Pass 2: which IDs resolve. The original value is validated before it is normalized.
+    names: list[str | None] = []
+    for raw_id, _path, _inv, _row in cands:
+        ok = isinstance(raw_id, str) and _identifier_is_clean_or_reserved(raw_id)
+        name = raw_id.strip().lower() if ok else None
+        if name is not None and (not REPO_ID_RE.fullmatch(name) or WINDOWS_RESERVED_RE.fullmatch(name)):
+            name = None
+        names.append(name)
     counts: dict[str, int] = {}
-    for name, *_rest in cands:
-        counts[name] = counts.get(name, 0) + 1
-    blocked = frozenset(n for n, c in counts.items() if c > 1)
-    projects = ProjectIndex()
-    paths: dict[Path, str] = {}
-    for name, path, vis, invalid, row in cands:
-        if name in blocked:
-            continue
-        if not _identifier_is_clean(name) and not _eff_local(path):
+    for name in names:
+        if name is not None:
+            counts[name] = counts.get(name, 0) + 1
+    idx.blocked_ids = frozenset(n for n, c in counts.items() if c > 1)
+    for name, (raw_id, path, invalid, row) in zip(names, cands, strict=True):
+        if name is None:
             withheld += 1
             continue
-        if path in paths and paths[path] != vis:
-            raise ValueError("Conflicting visibility for the same project path in projects.json")
-        paths[path] = vis
-        projects[name] = dict(row, path=str(path), visibility=vis)
+        if name in idx.blocked_ids:
+            continue
+        eff = idx.effective_visibility(path)
+        reserved = not (_identifier_is_clean(raw_id) and _identifier_is_clean(name))
+        if reserved and eff != "local_only":
+            withheld += 1
+            continue
+        idx[name] = dict(row, path=str(path), visibility=eff,
+                         declared_visibility=_row_visibility(row.get("visibility"))[0])
         if invalid:
-            projects[name]["visibility_invalid"] = True
-        if not _identifier_is_clean(name):
-            projects[name]["id_outbound_withheld"] = True
-    public = [p for p, v in paths.items() if v == "public"]
-    for row in projects.values():
-        if row["visibility"] in ("private", "commercial") and any(
-            Path(row["path"]).is_relative_to(parent) for parent in public
-        ):
-            raise ValueError("A private project is nested inside a public checkout in projects.json")
-    projects.withheld_count = withheld
-    projects.blocked_ids = blocked
-    projects.restricted_paths = tuple(lr for lr in local_roots
-                                      if not any(Path(r["path"]) == lr for r in projects.values()))
-    return projects
+            idx[name]["visibility_invalid"] = True
+        if reserved:
+            idx[name]["id_outbound_withheld"] = True
+    idx.withheld_count = withheld
+    return idx
+
+
+def _identifier_is_clean_or_reserved(raw_id: str) -> bool:
+    """A registry ID may match only the reserved-word pattern (local_private), never a secret or path."""
+    folded = fold_separator_escapes(raw_id.replace("-", "_"))
+    return not any(pat.search(folded) or pat.search(fold_separator_escapes(raw_id))
+                   for pat, label in FORBIDDEN_PATTERNS if label != "local_private path reference")
+
+
+def forbidden_label(text: str, *, allow_local_paths: bool = False) -> str | None:
+    """The first forbidden class found in ``text`` (escape-folded to a fixed point), or None."""
+    folded = fold_separator_escapes(text)
+    for pat, label in FORBIDDEN_PATTERNS:
+        if allow_local_paths and label in _LOCAL_PATH_LABELS:
+            continue
+        if pat.search(folded):
+            return label
+    return None
+
+
+def outbound_gate(value: Any, kind: str, *, allow_local_paths: bool = False) -> None:
+    """The final gate on a fully assembled outbound object (envelope, bus record, flag file, HUD row).
+
+    The whole object is serialized and checked, so every field is covered, including fields added
+    later. Raises ValueError naming only the kind and the class, never the content.
+    """
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    label = forbidden_label(text, allow_local_paths=allow_local_paths)
+    if label is not None:
+        raise ValueError(f"Refusing outbound {kind}: it contains {label}.")
+
+
+def refuse_forbidden_inputs(fields: dict[str, Any], *, allow_local_paths: bool = False) -> None:
+    """Validate original caller values before anything is normalized, truncated or composed from them.
+
+    Lists are checked item by item. The refusal names the field, never the value.
+    """
+    for name, value in fields.items():
+        items = value if isinstance(value, (list, tuple)) else [value]
+        for item in items:
+            if item is None:
+                continue
+            if forbidden_label(str(item), allow_local_paths=allow_local_paths) is not None:
+                raise ValueError(f"Refusing {name}: it contains forbidden content.")
 
 
 def outbound_repo_id(repo_id: str) -> str:
@@ -319,10 +415,7 @@ def outbound_repo_id(repo_id: str) -> str:
 
 
 def is_local_only_path(path: Path, projects: dict[str, dict[str, Any]]) -> bool:
-    if any(path.is_relative_to(p) for p in getattr(projects, "restricted_paths", ())):
-        return True
-    return any(row["visibility"] == "local_only" and path.is_relative_to(Path(row["path"]))
-               for row in projects.values())
+    return ensure_index(projects).effective_visibility(path) == "local_only"
 
 
 def resolve_repo(root: Path, repo_arg: str | None) -> tuple[str, Path, str]:
@@ -332,26 +425,30 @@ def resolve_repo(root: Path, repo_arg: str | None) -> tuple[str, Path, str]:
 
 
 def resolve_repo_in(root: Path, repo_arg: str | None, projects: dict[str, dict[str, Any]]) -> tuple[str, Path, str]:
-    """resolve_repo against an already-validated snapshot (no registry read). Visibility is effective:
-    anything inside a local-only project is local-only."""
+    """resolve_repo against an already-validated snapshot (no registry read). The visibility is the
+    canonical effective one (ProjectIndex.effective_visibility) for registered and unregistered paths."""
     if not repo_arg or repo_arg.strip().lower() == GLOBAL_REPO_ID:
         return GLOBAL_REPO_ID, root.resolve(), "zone_only"
+    idx = ensure_index(projects)
     key = repo_arg.strip().lower()
-    if key in getattr(projects, "blocked_ids", ()):
+    if key in idx.blocked_ids:
         raise ValueError("Ambiguous project ID: several projects.json rows share it. Fix the registry.")
     candidate = (root / repo_arg).resolve()
-    if key not in projects:
-        key = next((pid for pid, row in projects.items() if Path(row["path"]) == candidate), "")
+    if key not in idx:
+        key = next((pid for pid, row in idx.items() if Path(row["path"]) == candidate), "")
     if key:
-        row = projects[key]
-        path = Path(row["path"])
-        return key, path, "local_only" if is_local_only_path(path, projects) else row["visibility"]
+        path = Path(idx[key]["path"])
+        return key, path, idx.effective_visibility(path)
     if not candidate.is_dir():
-        raise ValueError(f"Unknown project {redact_secrets(repo_arg)!r}. Check --root and projects.json.")
+        raise ValueError("Unknown project. Check --root and projects.json.")  # never echo the input
     name = re.sub(r"[^a-z0-9._-]+", "-", candidate.name.lower()).strip("-.") or "workspace"
     digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
-    visibility = "local_only" if is_local_only_path(candidate, projects) else "zone_only"
-    # A derived ID is validated like a registered one before any run/channel/message ID is composed from it.
+    # An unregistered path is never less private than zone_only, nor than any registry row over it.
+    visibility = _more_restrictive(idx.effective_visibility(candidate), "zone_only")
+    if visibility in ("private", "commercial"):
+        visibility = "zone_only"  # unregistered: never in-repo storage, never evidence of a private checkout
+    if not _identifier_is_clean(candidate.name):
+        raise ValueError("Unregistered project path has a name that cannot be used as an ID.")
     return clean_repo_id(f"{name[:48]}-{digest}"), candidate, visibility
 
 

@@ -130,19 +130,11 @@ def load_registry_snapshot(root: Path) -> dict[str, dict[str, Any]] | None:
         return None
 
 
-def effective_snapshot(snapshot: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]] | None:
-    """Replace each row's registered visibility with its effective one: a project at or inside a
-    local-only project is local-only, whatever it declares. Unknown visibility was already mapped to
-    local_only by the parser. Every consumer in this module reads this view, never the raw rows."""
-    if snapshot is None:
-        return None
-    out: dict[str, dict[str, Any]] = {}
-    for pid, row in snapshot.items():
-        vis = row.get("visibility")
-        if vis not in hzm_paths.VALID_VISIBILITIES or hzm_paths.is_local_only_path(Path(row["path"]), snapshot):
-            vis = "local_only"
-        out[pid] = dict(row, visibility=vis)
-    return out
+def effective_snapshot(snapshot: dict[str, dict[str, Any]] | None) -> hzm_paths.ProjectIndex | None:
+    """The typed snapshot every consumer in this module reads. Rows already carry their effective
+    visibility and the index keeps every path restriction (dropped rows included); a plain dict
+    from a legacy caller is wrapped, never the other way round."""
+    return None if snapshot is None else hzm_paths.ensure_index(snapshot)
 
 
 def _snapshot_rows(snapshot: dict[str, dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -205,6 +197,7 @@ def _allowlisted_packet(packet: dict[str, Any], snapshot: dict[str, dict[str, An
         }
     cmd_repo = pid if pid not in ("<unregistered>", hzm_paths.GLOBAL_REPO_ID) and not pid.startswith("<") else "<ID>"
     cmd_seat = seat or "SEAT"
+    reserved = tuple(pid_ for pid_, row in snapshot.items() if row.get("id_outbound_withheld"))
     return _withhold_forbidden({
         "schema_version": packet["schema_version"],
         "workspace_root": ".",
@@ -249,18 +242,21 @@ def _allowlisted_packet(packet: dict[str, Any], snapshot: dict[str, dict[str, An
             "stop": f'hzm-flag stop --seat {cmd_seat} --repo {cmd_repo} --run-id RUN_ID --knows "..." --last-action "..."',
             "find": f"hzm-where find WORDS --project {cmd_repo}",
         },
-    })
+    }, reserved)
 
 
-def _withhold_forbidden(value: Any) -> Any:
-    """Final outbound guard on the allowlisted packet: a list entry that matches a forbidden pattern
-    is dropped, any other such string becomes "<withheld>". Unreachable if the sources above hold."""
+def _withhold_forbidden(value: Any, reserved: tuple[str, ...] = ()) -> Any:
+    """Final outbound gate on the allowlisted packet: a list entry that matches a forbidden pattern or
+    names a reserved local-only project ID is dropped; any other such string becomes "<withheld>"."""
+    def bad(text: str) -> bool:
+        low = text.lower()
+        return hzm_paths.has_forbidden_text(text) or any(r in low for r in reserved)
+
     if isinstance(value, dict):
-        return {k: _withhold_forbidden(v) for k, v in value.items()}
+        return {k: _withhold_forbidden(v, reserved) for k, v in value.items()}
     if isinstance(value, list):
-        return [_withhold_forbidden(v) for v in value
-                if not (isinstance(v, str) and hzm_paths.has_forbidden_text(v))]
-    if isinstance(value, str) and hzm_paths.has_forbidden_text(value):
+        return [_withhold_forbidden(v, reserved) for v in value if not (isinstance(v, str) and bad(v))]
+    if isinstance(value, str) and bad(value):
         return "<withheld>"
     return value
 
@@ -421,18 +417,16 @@ def discover_agents_hierarchy(
 
 def _restricted_project_paths(
     root: Path,
-    projects: list[dict[str, Any]],
+    index: hzm_paths.ProjectIndex | None,
     visibility: str | None,
     policy: privacy_policy.PrivacyPolicy,
 ) -> list[Path]:
+    """Paths to hide, from the pass-1 restriction table (every registry row with a path, whatever its ID)."""
     public_target = str(visibility or "").lower() == "public"
     out: list[Path] = []
-    for p in projects:
-        vis = str(p.get("visibility") or "zone_only").lower().replace("-", "_")
+    for path, vis in (index.path_visibility.items() if index is not None else ()):
         if vis == "local_only" or (public_target and vis != "public"):
-            path = _resolve_project_dir(root, p, policy)
-            if path is not None:
-                out.append(path)
+            out.append(path)  # hard-banned paths are blocked separately; hiding them too is harmless
     return out
 
 
@@ -445,6 +439,7 @@ def discover_core_dirs(
     projects: list[dict[str, Any]] | None = None,
     visibility: str | None = None,
     registry_ok: bool = True,
+    index: hzm_paths.ProjectIndex | None = None,
 ) -> dict[str, Any]:
     """Return compact workspace core directories and target project's top-level layout.
 
@@ -453,10 +448,13 @@ def discover_core_dirs(
     """
     pol = policy or privacy_policy.load_policy(root)
     root_res = root.resolve()
+    if index is None and projects:
+        # Legacy list of raw rows: parse them like a registry (paths relative to the root).
+        index = hzm_paths.parse_projects_index({"projects": list(projects)}, root.resolve())
     if not registry_ok:
         # Visibility is unknown, so no directory name can be shown safely.
         return {"workspace": [], "project": [], "project_entry_files": [], "withheld": "registry_unreadable"}
-    hidden = _restricted_project_paths(root_res, projects or [], visibility, pol)
+    hidden = _restricted_project_paths(root_res, index, visibility, pol)
 
     def _hidden(path: Path) -> bool:
         try:
@@ -725,6 +723,7 @@ def build_cold_boot_packet(
         projects=projects,
         visibility=str((proj_rec or {}).get("visibility") or ""),
         registry_ok=registry is not None,
+        index=registry,
     )
     live_delta: dict[str, Any] = {}
     if include_pickup:

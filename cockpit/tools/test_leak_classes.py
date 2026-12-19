@@ -361,3 +361,239 @@ def test_local_only_reserved_id_never_appears_outbound(tmp_path: Path) -> None:
     for blob in (json.dumps(run_status.list_runs(ws)), (d / "status.json").read_text(encoding="utf-8"),
                  *(json.dumps(p) for p in pkts), json.dumps(hud)):
         assert "local-private" not in blob and "local_private" not in blob
+
+
+# === Round 5 ===================================================================================
+
+def _cloud_peer(ws: Path, tmp_path: Path, seat: str = "cloudy") -> None:
+    script = tmp_path / f"mock_{seat}.py"
+    script.write_text("import sys\nsys.stdin.read()\nprint('{\"result\": \"ok\"}')\n", encoding="utf-8")
+    cross_invoke.register_adapter(ws, cross_invoke.AdapterSpec(
+        seat=seat, driver="command", hosting="cloud", model_family="openai",
+        cmd_template=["{python}", str(script)], enforceable_read_only=True))
+
+
+def _pub_with_restricted_child(tmp_path: Path, child_rows: list[dict]) -> Path:
+    ws = _ws(tmp_path / "ws", [{"id": "pub", "path": "pub", "visibility": "public", "status": "active"}])
+    (ws / "pub" / "pkg").mkdir()
+    (ws / "pub" / "secretchild").mkdir()
+    rows = json.loads((ws / "projects.json").read_text(encoding="utf-8"))["projects"] + child_rows
+    (ws / "projects.json").write_text(json.dumps({"projects": rows}), encoding="utf-8")
+    return ws
+
+
+# A1: a local-only child whose ID is malformed still restricts its path.
+def test_malformed_id_local_only_child_stays_hidden_and_local(tmp_path: Path) -> None:
+    ws = _pub_with_restricted_child(tmp_path, [{"id": "Bad ID!", "path": "pub/secretchild",
+                                                "visibility": "local_only"}])
+    snap = hzm_paths.load_projects_index(ws)
+    assert snap.withheld_count == 1
+    pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="pub", include_pickup=False, rel_paths=True)
+    assert "secretchild/" not in pkt["core_dirs"]["project"] and "pkg/" in pkt["core_dirs"]["project"]
+    assert hzm_paths.resolve_repo(ws, "pub/secretchild")[2] == "local_only"
+    _cloud_peer(ws, tmp_path)
+    with pytest.raises(cross_invoke.PolicyRefusalError):
+        cross_invoke.invoke_seat(ws, from_seat="neon", to_seat="cloudy", repo_arg="pub/secretchild",
+                                 prompt="go", authorized_by="colin", dry_run=True, ignore_alloc=True)
+
+
+# A2 + A3: a duplicated ID over a local-only child, and a public alias at the same path.
+def test_duplicate_id_and_public_alias_cannot_widen_a_restricted_path(tmp_path: Path) -> None:
+    ws = _pub_with_restricted_child(tmp_path, [
+        {"id": "twin", "path": "pub/secretchild", "visibility": "local_only"},
+        {"id": "twin", "path": "elsewhere", "visibility": "public"},
+        {"id": "alias", "path": "pub/secretchild", "visibility": "public"},
+    ])
+    snap = hzm_paths.load_projects_index(ws)
+    assert "twin" not in snap and snap["alias"]["visibility"] == "local_only"
+    assert hzm_paths.resolve_repo(ws, "alias")[2] == "local_only"
+    pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="pub", include_pickup=False, rel_paths=True)
+    assert "secretchild/" not in json.dumps(pkt)
+
+
+# A4: a dropped local-only parent with a private child: every resolver and placement agrees.
+def test_dropped_local_only_parent_governs_private_child_everywhere(tmp_path: Path) -> None:
+    import seat_flag
+
+    ws = _ws(tmp_path / "ws", [
+        {"id": "Not Valid", "path": "vault", "visibility": "local_only"},
+        {"id": "child", "path": "vault/child", "visibility": "private"},
+    ])
+    canon = hzm_paths.resolve_repo(ws, "child")
+    flags = seat_flag.resolve_repo(ws, "child")
+    assert canon[2] == flags[2] == "local_only"
+    assert hzm_paths.hzm_state_dir(ws, *canon)[1] == seat_flag.hzm_state_dir(ws, *flags)[1] == "zone_private"
+
+
+# A5: the cold-boot projection keeps the typed snapshot and its restrictions.
+def test_effective_snapshot_keeps_the_typed_index(tmp_path: Path) -> None:
+    ws = _pub_with_restricted_child(tmp_path, [{"id": "Bad ID!", "path": "pub/secretchild",
+                                                "visibility": "local_only"}])
+    snap = cold_boot.effective_snapshot(hzm_paths.load_projects_index(ws))
+    assert isinstance(snap, hzm_paths.ProjectIndex)
+    assert snap.effective_visibility(ws / "pub" / "secretchild") == "local_only"
+
+
+# B1-B4: identifiers checked in their original form; refusals never echo the value.
+@pytest.mark.parametrize("field", ["swarm_id", "authorized_by", "owned_files", "parent_run_id", "session_id"])
+def test_call_refuses_forbidden_original_values_without_echo(tmp_path: Path, field: str) -> None:
+    ws = _ws(tmp_path / "ws", [{"id": "pub", "path": "pub", "visibility": "public"}])
+    _cloud_peer(ws, tmp_path)
+    bad = {"swarm_id": f"s-{GHP}", "authorized_by": GHP, "owned_files": [HOME + "\\x.py"],
+           "parent_run_id": f"run_{GHP}", "session_id": GHP}[field]
+    with pytest.raises(ValueError) as exc:
+        cross_invoke.invoke_seat(ws, from_seat="neon", to_seat="cloudy", repo_arg="pub", prompt="go",
+                                 channel="room--ok", post_to_bus=False, dry_run=True, ignore_alloc=True,
+                                 **({"authorized_by": "colin"} if field != "authorized_by" else {}),
+                                 **{field: bad})
+    msg = str(exc.value)
+    assert GHP not in msg and "bobsecret" not in msg
+    assert field in msg or "pattern" in msg
+
+
+def test_authorized_by_from_environment_is_checked_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = _ws(tmp_path / "ws", [{"id": "pub", "path": "pub", "visibility": "public"}])
+    monkeypatch.setenv("HZM_AUTHORIZED_BY", GHP)
+    with pytest.raises(ValueError):
+        cross_invoke.invoke_seat(ws, from_seat="neon", to_seat="mira", repo_arg="pub", prompt="go",
+                                 dry_run=True, ignore_alloc=True)
+
+
+def test_owned_files_must_be_repository_relative(tmp_path: Path) -> None:
+    ws = _ws(tmp_path / "ws", [{"id": "pub", "path": "pub", "visibility": "public"}])
+    with pytest.raises(ValueError, match="repository-relative"):
+        cross_invoke.invoke_seat(ws, from_seat="neon", to_seat="mira", repo_arg="pub", prompt="go",
+                                 owned_files=["D:/elsewhere/x.py"], dry_run=True, ignore_alloc=True)
+
+
+def test_unregistered_token_shaped_project_is_not_echoed(tmp_path: Path) -> None:
+    ws = _ws(tmp_path / "ws", [{"id": "pub", "path": "pub", "visibility": "public"}])
+    for arg in (f"Team{GHP}", f"x{AIZ}"):
+        with pytest.raises(ValueError) as exc:
+            cross_invoke.invoke_seat(ws, from_seat="neon", to_seat="mira", repo_arg=arg, prompt="go",
+                                     dry_run=True, ignore_alloc=True)
+        assert GHP not in str(exc.value) and AIZ not in str(exc.value)
+        with pytest.raises(ValueError) as exc2:
+            hzm_paths.resolve_repo(ws, arg)
+        assert arg not in str(exc2.value)
+
+
+# B5: a mixed-case key as a registry ID is checked before lowercasing.
+def test_registry_checks_the_original_id_before_lowercasing(tmp_path: Path) -> None:
+    ws = _ws(tmp_path, [{"id": AIZ[:40], "path": "p", "visibility": "local_only"},
+                        {"id": "ok", "path": "ok", "visibility": "public"}])
+    snap = hzm_paths.load_projects_index(ws)
+    assert list(snap) == ["ok"] and snap.withheld_count == 1
+
+
+# B6: seat_flag has no separate patterns; a prefixed token as a seat name never reaches a filename.
+def test_seat_flag_uses_the_shared_patterns(tmp_path: Path) -> None:
+    import seat_flag
+
+    assert not hasattr(seat_flag, "FORBIDDEN_PATTERNS")
+    with pytest.raises(ValueError) as exc:
+        seat_flag._seat(f"team_{GHP}".lower())
+    assert GHP.lower() not in str(exc.value).lower()
+    with pytest.raises(ValueError):
+        seat_flag._check_safe_text([json.dumps({"note": "-I/home/bob/include"})])
+
+
+# B7: parent_run_id carrying a token never reaches a bus record.
+def test_bus_refuses_token_in_parent_run_id(tmp_path: Path) -> None:
+    import seat_bus
+
+    ws = _ws(tmp_path / "ws", [{"id": "pub", "path": "pub", "visibility": "public"}])
+    with pytest.raises(ValueError) as exc:
+        seat_bus.send_message(ws, repo_arg="pub", from_seat="neon", to_seats=["mira"], subject="s", body="b",
+                              parent_run_id=f"run_{GHP}")
+    assert GHP not in str(exc.value)
+    assert not [p for p in ws.rglob("*.json") if "channels" in p.parts]
+
+
+# C1-C3: glued lowercase sk-, nested JSON escapes, a home path glued to a flag.
+def test_redaction_handles_glued_nested_and_flag_attached_values(tmp_path: Path) -> None:
+    import seat_bus
+
+    sk_glued = "team" + "s" + "k-" + "abcdefghij0123456789xyz"
+    nested = json.dumps(json.dumps({"k": GHP.replace("_", "\\u005f")}))
+    flag_path = "-I/home/bobsecret/include"
+    for text in (sk_glued, nested, flag_path):
+        assert hzm_paths.has_forbidden_text(text), text
+        assert not hzm_paths.has_forbidden_text(cross_invoke._bus_safe(text, "public"))
+    ws = _ws(tmp_path / "ws", [{"id": "pub", "path": "pub", "visibility": "public"}])
+    for text in (sk_glued, nested, flag_path):
+        with pytest.raises(ValueError):
+            seat_bus.send_message(ws, repo_arg="pub", from_seat="neon", to_seats=["mira"], subject="s", body=text)
+
+
+# D: the bus uses the caller's resolution and ties the local-path permission to it.
+def test_bus_uses_the_callers_resolution_and_never_re_resolves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import seat_bus
+
+    ws = _ws(tmp_path / "ws", [{"id": "lp", "path": "lp", "visibility": "local_only"},
+                               {"id": "pub", "path": "pub", "visibility": "public"}])
+    resolved = hzm_paths.resolve_repo(ws, "lp")
+    monkeypatch.setattr(seat_bus, "resolve_repo",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not re-resolve")))
+    sent = seat_bus.send_message(ws, repo_arg="pub", from_seat="neon", to_seats=["mira"], subject="s",
+                                 body=f"see {HOME}\\file", allow_local_paths=True, resolved=resolved)
+    assert sent["message"]["placement"] != "in_repo"
+    # A non-local resolution never gets the local-path permission, whatever the caller asks.
+    with pytest.raises(ValueError):
+        seat_bus.send_message(ws, repo_arg="lp", from_seat="neon", to_seats=["mira"], subject="s",
+                              body=f"see {HOME}\\file", allow_local_paths=True,
+                              resolved=hzm_paths.resolve_repo(ws, "pub"))
+
+
+# E: locked, terminal-final writes.
+def test_terminal_status_never_changes_state_even_under_interleaving(tmp_path: Path) -> None:
+    import threading
+
+    path = tmp_path / "status.json"
+    assert run_status.write_status(path, {"state": "working"})
+    assert run_status.write_status(path, {"state": "done"})
+    assert not run_status.write_status(path, {"state": "working"})
+    assert not run_status.write_status(path, {"state": "failed"})  # terminal -> other terminal
+    assert run_status.write_status(path, {"state": "done", "reply_msg_id": "m_1"})
+
+    path2 = tmp_path / "status2.json"
+    run_status.write_status(path2, {"state": "working"})
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.is_set():
+            run_status.write_status(path2, {"state": "working"})
+
+    threads = [threading.Thread(target=beat) for _ in range(3)]
+    for t in threads:
+        t.start()
+    run_status.write_status(path2, {"state": "timeout"})
+    stop.set()
+    for t in threads:
+        t.join()
+    assert json.loads(path2.read_text(encoding="utf-8"))["state"] == "timeout"
+
+
+# F: numeric overflow drops the key; reads never raise.
+def test_huge_numbers_drop_their_key_and_reads_survive(tmp_path: Path) -> None:
+    doc = run_status.sanitize_status({"state": "working", "elapsed_sec": 10**350, "heartbeat_sec": -1,
+                                      "timeout_sec": 10**30, "pid": 7})
+    assert doc == {"state": "working", "pid": 7}
+    d = hzm_paths.runs_dir(tmp_path) / "run_20261218T000000Z_neon_to_mira_aaaaaaaa"
+    d.mkdir(parents=True)
+    (d / "status.json").write_text('{"state": "working", "elapsed_sec": 1' + "0" * 350 + "}", encoding="utf-8")
+    row, status = run_status.read_status(tmp_path, d.name)
+    assert row["state"] in run_status.SUMMARY_STATES and "elapsed_sec" not in (status or {})
+
+
+# G: a reserved local-only project's ID never leaks through delta_doc, terse or Markdown output.
+def test_reserved_local_only_id_never_leaks_through_the_boot_packet(tmp_path: Path) -> None:
+    ws = _ws(tmp_path / "ws", [{"id": "local-private", "path": "local_private", "visibility": "local-only",
+                                "status": "active"}])
+    state, _ = hzm_paths.hzm_state_dir(ws, *hzm_paths.resolve_repo(ws, "local-private"))
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "PROJECT_DELTA.md").write_text("# delta\n", encoding="utf-8")
+    pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="local-private", seat="neon", include_pickup=True,
+                                           rel_paths=True)
+    for blob in (json.dumps(pkt), pkt["terse_block"], pkt["markdown"]):
+        assert "local-private" not in blob and "local_private" not in blob
