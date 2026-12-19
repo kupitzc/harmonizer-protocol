@@ -197,37 +197,18 @@ def discover_root(explicit: str | None = None) -> Path:
 
 
 def load_projects_index(root: Path) -> dict[str, dict]:
+    """The canonical registry parser (bad rows dropped, never named) plus seat_flag's extra checks."""
+    import hzm_paths
+
     registry = root / "projects.json"
     if not registry.is_file():
         return {}
-    data = json.loads(registry.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
-        raise TypeError("Expected projects.json with a projects list")
-    projects = {}
-    paths = {}
-    for row in data["projects"]:
-        if not isinstance(row, dict):
-            raise TypeError("Invalid project entry")
-        name = str(row.get("id") or "").strip().lower()
-        raw = row.get("path")
-        if (
-            not REPO_ID_RE.fullmatch(name)
-            or name in projects
-            or bool(re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", name))
-        ):
-            raise ValueError(f"Invalid or duplicate project ID: {name!r}")
-        if not isinstance(raw, str) or not raw.strip():
-            raise ValueError(f"{name}: missing path in workspace projects.json")
-        path = (root / raw.strip()).resolve()
-        if ".human-ai-cockpit" in path.as_posix().lower().split("/"):
+    projects = hzm_paths.parse_projects_index(json.loads(registry.read_text(encoding="utf-8-sig")), root)
+    for row in projects.values():
+        if ".human-ai-cockpit" in Path(row["path"]).as_posix().lower().split("/"):
             raise ValueError("Personal notebooks cannot be projects")
-        visibility = str(row.get("visibility") or "zone_only").strip().lower()
-        if path in paths and paths[path] != visibility:
-            raise ValueError(f"{name}: conflicting visibility for the same project path")
-        paths[path] = visibility
-        projects[name] = dict(row, path=str(path), visibility=visibility)
     # A private child inside a public or unclassified checkout cannot safely commit its own flags.
-    public = [p for p, v in paths.items() if v not in ("private", "commercial")]
+    public = [Path(r["path"]) for r in projects.values() if r["visibility"] not in ("private", "commercial")]
     for key, row in projects.items():
         if row["visibility"] in ("private", "commercial") and any(
             Path(row["path"]).is_relative_to(parent) for parent in public
@@ -239,6 +220,8 @@ def load_projects_index(root: Path) -> dict[str, dict]:
 def resolve_repo(root: Path, repo_arg: str) -> tuple[str, Path, str]:
     projects = load_projects_index(root)
     key = repo_arg.strip().lower()
+    if key in getattr(projects, "blocked_ids", ()):
+        raise ValueError("Ambiguous project ID: several projects.json rows share it. Fix the registry.")
     candidate = (root / repo_arg).resolve()
     if ".human-ai-cockpit" in candidate.as_posix().lower().split("/"):
         raise ValueError("Personal notebooks cannot be projects")

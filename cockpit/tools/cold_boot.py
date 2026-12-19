@@ -176,6 +176,7 @@ def _allowlisted_packet(packet: dict[str, Any], snapshot: dict[str, dict[str, An
     """
     proj = packet["project"]
     pid = proj["id"] if (proj["id"] in snapshot or proj["id"] == hzm_paths.GLOBAL_REPO_ID) else "<unregistered>"
+    pid = hzm_paths.outbound_repo_id(pid) if pid != "<unregistered>" else pid
     vis = str(proj.get("visibility") or "")
     vis = vis if vis in ("public", "private", "commercial", "zone_only", "local_only", "local-only", "workspace") else "unknown"
     seat = packet.get("seat")
@@ -202,7 +203,7 @@ def _allowlisted_packet(packet: dict[str, Any], snapshot: dict[str, dict[str, An
             "unread_bus": int(delta.get("unread_bus") or 0),
             "delta_doc": delta.get("delta_doc"),  # Computed by _safe_rel or a fixed placeholder.
         }
-    cmd_repo = pid if pid not in ("<unregistered>", hzm_paths.GLOBAL_REPO_ID) else "<ID>"
+    cmd_repo = pid if pid not in ("<unregistered>", hzm_paths.GLOBAL_REPO_ID) and not pid.startswith("<") else "<ID>"
     cmd_seat = seat or "SEAT"
     return _withhold_forbidden({
         "schema_version": packet["schema_version"],
@@ -238,7 +239,8 @@ def _allowlisted_packet(packet: dict[str, Any], snapshot: dict[str, dict[str, An
         "live_delta": safe_delta,
         "active_projects": [
             {"id": p["id"], "visibility": p.get("visibility"), "path": p.get("path")}
-            for p in packet.get("active_projects") or [] if p.get("id") in snapshot
+            for p in packet.get("active_projects") or []
+            if p.get("id") in snapshot and hzm_paths.outbound_repo_id(p["id"]) == p["id"]
         ],
         "commands": {
             "boot": f"hzm-boot --repo {cmd_repo} --seat {cmd_seat}",

@@ -74,6 +74,7 @@ from hzm_paths import (
     discover_root,
     is_local_only_path,
     load_projects_index,
+    outbound_repo_id,
     redact_clip,
     redact_secrets,
     runs_dir,
@@ -170,6 +171,8 @@ def _resolve_repo_cached(
     if not repo_arg or repo_arg.strip().lower() == GLOBAL_REPO_ID:
         return GLOBAL_REPO_ID, root.resolve(), "zone_only"
     key = repo_arg.strip().lower()
+    if key in getattr(projects, "blocked_ids", ()):
+        raise ValueError("Ambiguous project ID: several projects.json rows share it. Fix the registry.")
     candidate = (root / repo_arg).resolve()
     if key not in projects:
         key = next((pid for pid, row in projects.items() if Path(row["path"]) == candidate), "")
@@ -1130,7 +1133,7 @@ def build_prompt_envelope(
     """Compact structured header wrapping the task prompt so any interface/CLI gets exact context."""
     lines = [
         "[HARMONIZER CROSS-INVOKE ENVELOPE]",
-        f"from={from_seat} | to={to_seat} | role={role} | mode={mode} | repo={repo_id}",
+        f"from={from_seat} | to={to_seat} | role={role} | mode={mode} | repo={outbound_repo_id(repo_id)}",
         f"authorized_by={authorized_by} | channel={channel} | depth={depth}/{max_depth} | max_nested={max_nested}",
     ]
     if boot_context_lines:
@@ -1710,8 +1713,11 @@ def invoke_seat(
     # 1. Resolve repo visibility & privacy boundaries (load projects.json at most once)
     projects_idx = projects if projects is not None else load_projects_index(root)
     repo_id, repo_path, vis = _resolve_repo_cached(root, repo_arg, projects_idx)
-    if repo_id != GLOBAL_REPO_ID:
-        repo_id = clean_repo_id(repo_id)  # refuse before any ID, path or message is composed from it
+    if repo_id != GLOBAL_REPO_ID and not (vis == "local_only" and repo_id in projects_idx):
+        # Refuse before any ID, path or message is composed from it. A registered local-only
+        # project may carry a reserved-word ID: it never leaves the machine, and outbound
+        # writers (status, bus, envelope) withhold it.
+        repo_id = clean_repo_id(repo_id)
     eff_cwd = cwd_override.resolve() if cwd_override else repo_path
     if not eff_cwd.is_dir():
         raise ValueError(f"Working directory does not exist: {eff_cwd}")

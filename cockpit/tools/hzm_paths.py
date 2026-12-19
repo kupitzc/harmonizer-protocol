@@ -227,46 +227,100 @@ def load_projects_index(root: Path) -> dict[str, dict[str, Any]]:
     return parse_projects_index(json.loads(registry.read_text(encoding="utf-8-sig")), root)
 
 
-def parse_projects_index(data: Any, root: Path) -> dict[str, dict[str, Any]]:
-    """Validate an already-read projects.json document (one read -> one consistent snapshot)."""
+class ProjectIndex(dict):
+    """A validated registry snapshot: ``{project_id: row}`` plus what was left out.
+
+    ``withheld_count``: rows dropped for a malformed ID or path (never named anywhere).
+    ``blocked_ids``: IDs shared by two or more rows; all of those rows are dropped and resolving
+    the ID raises. ``restricted_paths``: local-only paths of dropped rows, so dropping a row can
+    never make anything under it look less private.
+    """
+
+    withheld_count: int = 0
+    blocked_ids: frozenset[str] = frozenset()
+    restricted_paths: tuple[Path, ...] = ()
+
+
+def _row_visibility(raw_vis: Any) -> tuple[str, bool]:
+    vis = (raw_vis.strip().lower().replace("-", "_") if isinstance(raw_vis, str) and raw_vis.strip()
+           else "zone_only" if raw_vis is None else "")
+    if vis not in VALID_VISIBILITIES:
+        return "local_only", True  # Unknown visibility is never trusted: most restrictive class.
+    return vis, False
+
+
+def parse_projects_index(data: Any, root: Path) -> ProjectIndex:
+    """Validate an already-read projects.json document (one read -> one consistent snapshot).
+
+    One bad row never takes down the registry: a malformed row is dropped and counted, never named.
+    An ID that matches a forbidden pattern is kept only if the project is effectively local-only
+    (it is never exported; outbound writers withhold it), and is dropped otherwise.
+    """
     if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
         raise TypeError("Expected projects.json with a projects list")
-    projects: dict[str, dict[str, Any]] = {}
-    paths: dict[Path, str] = {}
+    withheld = 0
+    cands: list[tuple[str, Path, str, bool, dict[str, Any]]] = []
     for row in data["projects"]:
         if not isinstance(row, dict):
-            raise TypeError("Invalid project entry")
+            withheld += 1
+            continue
         name = str(row.get("id") or "").strip().lower()
         raw = row.get("path")
-        if (not REPO_ID_RE.fullmatch(name) or name in projects or WINDOWS_RESERVED_RE.fullmatch(name)
-                or not _identifier_is_clean(name)):
-            raise ValueError(f"Invalid or duplicate project ID: {name!r}")
-        if not isinstance(raw, str) or not raw.strip():
-            raise ValueError(f"{name}: missing path in workspace projects.json")
-        path = (root / raw.strip()).resolve()
-        raw_vis = row.get("visibility")
-        visibility = (raw_vis.strip().lower().replace("-", "_") if isinstance(raw_vis, str) and raw_vis.strip()
-                      else "zone_only" if raw_vis is None else "")
-        invalid_visibility = visibility not in VALID_VISIBILITIES
-        if invalid_visibility:
-            # Unknown visibility is never trusted: treat it as the most restrictive class.
-            visibility = "local_only"
-        if path in paths and paths[path] != visibility:
-            raise ValueError(f"{name}: conflicting visibility for the same project path")
-        paths[path] = visibility
-        projects[name] = dict(row, path=str(path), visibility=visibility)
-        if invalid_visibility:
+        if not REPO_ID_RE.fullmatch(name) or WINDOWS_RESERVED_RE.fullmatch(name) \
+                or not isinstance(raw, str) or not raw.strip():
+            withheld += 1
+            continue
+        vis, invalid = _row_visibility(row.get("visibility"))
+        cands.append((name, (root / raw.strip()).resolve(), vis, invalid, row))
+    # Local-only roots come from every well-formed row, dropped or not, so nothing widens.
+    local_roots = [path for _n, path, vis, _i, _r in cands if vis == "local_only"]
+
+    def _eff_local(path: Path) -> bool:
+        return any(path == lr or path.is_relative_to(lr) for lr in local_roots)
+
+    counts: dict[str, int] = {}
+    for name, *_rest in cands:
+        counts[name] = counts.get(name, 0) + 1
+    blocked = frozenset(n for n, c in counts.items() if c > 1)
+    projects = ProjectIndex()
+    paths: dict[Path, str] = {}
+    for name, path, vis, invalid, row in cands:
+        if name in blocked:
+            continue
+        if not _identifier_is_clean(name) and not _eff_local(path):
+            withheld += 1
+            continue
+        if path in paths and paths[path] != vis:
+            raise ValueError("Conflicting visibility for the same project path in projects.json")
+        paths[path] = vis
+        projects[name] = dict(row, path=str(path), visibility=vis)
+        if invalid:
             projects[name]["visibility_invalid"] = True
+        if not _identifier_is_clean(name):
+            projects[name]["id_outbound_withheld"] = True
     public = [p for p, v in paths.items() if v == "public"]
-    for key, row in projects.items():
+    for row in projects.values():
         if row["visibility"] in ("private", "commercial") and any(
             Path(row["path"]).is_relative_to(parent) for parent in public
         ):
-            raise ValueError(f"{key}: private project nested inside a public checkout")
+            raise ValueError("A private project is nested inside a public checkout in projects.json")
+    projects.withheld_count = withheld
+    projects.blocked_ids = blocked
+    projects.restricted_paths = tuple(lr for lr in local_roots
+                                      if not any(Path(r["path"]) == lr for r in projects.values()))
     return projects
 
 
+def outbound_repo_id(repo_id: str) -> str:
+    """A repo ID as it may appear in anything that leaves the local machine or a git-tracked store."""
+    if _identifier_is_clean(repo_id):
+        return repo_id
+    return "<withheld:" + hashlib.sha256(repo_id.encode("utf-8")).hexdigest()[:12] + ">"
+
+
 def is_local_only_path(path: Path, projects: dict[str, dict[str, Any]]) -> bool:
+    if any(path.is_relative_to(p) for p in getattr(projects, "restricted_paths", ())):
+        return True
     return any(row["visibility"] == "local_only" and path.is_relative_to(Path(row["path"]))
                for row in projects.values())
 
@@ -283,6 +337,8 @@ def resolve_repo_in(root: Path, repo_arg: str | None, projects: dict[str, dict[s
     if not repo_arg or repo_arg.strip().lower() == GLOBAL_REPO_ID:
         return GLOBAL_REPO_ID, root.resolve(), "zone_only"
     key = repo_arg.strip().lower()
+    if key in getattr(projects, "blocked_ids", ()):
+        raise ValueError("Ambiguous project ID: several projects.json rows share it. Fix the registry.")
     candidate = (root / repo_arg).resolve()
     if key not in projects:
         key = next((pid for pid, row in projects.items() if Path(row["path"]) == candidate), "")

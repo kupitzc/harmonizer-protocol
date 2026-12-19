@@ -321,7 +321,7 @@ def _scan_seat_flags(root: Path) -> list[dict[str, Any]]:
             flags.append(
                 {
                     "seat": str(data.get("seat")),
-                    "repo_id": str(data.get("repo_id") or repo_id),
+                    "repo_id": hzm_paths.outbound_repo_id(str(data.get("repo_id") or repo_id)),
                     "phase": str(data.get("phase") or "checkpoint"),
                     "mode": str(data.get("mode") or ""),
                     "role": str(data.get("role") or ""),
@@ -440,7 +440,7 @@ def _scan_campaigns(root: Path) -> dict[str, Any]:
             board_items.append(
                 {
                     "id": str(data.get("id") or p.stem),
-                    "repo": pid,
+                    "repo": hzm_paths.outbound_repo_id(pid),
                     "title": str(data.get("title") or data.get("summary") or p.stem)[:120],
                     "status": status,
                     "lane": str(data.get("lane") or "").strip().lower() or None,
@@ -719,7 +719,7 @@ def _scan_bus_interchange(root: Path, now: datetime) -> dict[str, Any]:
                 hdr["id"] = str(raw.get("id") or mp.stem)[:40]
                 hdr["from"] = str(raw.get("from") or raw.get("sender") or fallback_from)[:24]
                 hdr["channel"] = str(raw.get("channel") or raw.get("to") or cname)[:40]
-                hdr["repo"] = str(raw.get("repo_id") or raw.get("repo") or "")[:32]
+                hdr["repo"] = hzm_paths.outbound_repo_id(str(raw.get("repo_id") or raw.get("repo") or ""))[:32]
                 hdr["kind"] = str(raw.get("kind") or "note")[:20]
                 hdr["priority"] = str(raw.get("priority") or "normal")[:12]
                 subj = str(raw.get("subject") or "").strip()
@@ -873,7 +873,7 @@ def _build_orchestration_triad(
                 {
                     "id": f"seat-blocked-{s.get('seat')}-{s.get('repo_id')}",
                     "kind": "seat_blocked",
-                    "repo": str(s.get("repo_id") or ""),
+                    "repo": hzm_paths.outbound_repo_id(str(s.get("repo_id") or "")),
                     "title": f"Blocked seat {s.get('seat')} @ {s.get('repo_id')}: {s.get('task') or s.get('knows_up_to') or 'needs unblock'}",
                     "status": "blocked",
                     "owner": str(s.get("seat") or ""),
@@ -1036,7 +1036,7 @@ def _build_signal_graph(
     )[:7]
 
     for s in sorted_seats:
-        repo_id = str(s.get("repo_id") or "workspace")
+        repo_id = hzm_paths.outbound_repo_id(str(s.get("repo_id") or "workspace"))
         bslug, blabel = _semantic_boundary_for_repo(repo_id)
         bnd = _ensure_boundary(bslug, blabel)
         phase = str(s.get("phase") or "idle")

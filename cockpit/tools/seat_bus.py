@@ -48,6 +48,7 @@ from hzm_paths import (
     dm_channel,
     file_lock,
     inbox_channel,
+    outbound_repo_id,
     resolve_repo,
     room_channel,
     swarm_channel,
@@ -380,7 +381,7 @@ def send_message(
         "schema_version": MSG_SCHEMA,
         "id": msg_id,
         "channel": ch_name,
-        "repo_id": repo_id,
+        "repo_id": outbound_repo_id(repo_id),  # a local-only reserved-word ID is never written as is
         "placement": placement,
         "created_utc": now_iso,
         "from_seat": sender,

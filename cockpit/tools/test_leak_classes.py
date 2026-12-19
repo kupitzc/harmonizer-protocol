@@ -67,10 +67,11 @@ def test_mixed_case_token_seat_is_refused_before_lowercasing() -> None:
         hzm_paths.clean_seat(AIZ[:40])
 
 
-def test_registry_refuses_token_shaped_project_ids(tmp_path: Path) -> None:
-    ws = _ws(tmp_path, [{"id": f"team_{GHP}".lower(), "path": "p", "visibility": "public"}])
-    with pytest.raises(ValueError):
-        hzm_paths.load_projects_index(ws)
+def test_registry_drops_a_token_shaped_project_id_without_naming_it(tmp_path: Path) -> None:
+    ws = _ws(tmp_path, [{"id": f"team_{GHP}".lower(), "path": "p", "visibility": "public"},
+                        {"id": "ok", "path": "ok", "visibility": "public"}])
+    snap = hzm_paths.load_projects_index(ws)
+    assert list(snap) == ["ok"] and snap.withheld_count == 1
 
 
 def test_token_as_caller_seat_is_refused_before_any_run_or_message_id(tmp_path: Path) -> None:
@@ -282,3 +283,81 @@ def test_registry_is_read_once_on_every_boot_path(tmp_path: Path, monkeypatch: p
     cold_boot.build_cold_boot_packet(ws, repo_arg=repo, cwd=ws / "pub", seat=seat, include_pickup=True,
                                      rel_paths=rel)
     assert len(reads) == 1, reads
+
+
+# --- Registry robustness (live regression: a legitimate local-only "local-private" row) -------
+
+# Same shape as a real workspace registry (generic names): public and private rows plus two
+# local-only rows, one of them with an ID that matches the reserved local_private pattern.
+_REAL_SHAPE = [
+    *({"id": f"pub-{i}", "path": f"projects/pub-{i}", "visibility": "public", "status": "active"} for i in range(6)),
+    *({"id": f"priv-{i}", "path": f"projects/priv-{i}", "visibility": "private", "status": "active"} for i in range(8)),
+    {"id": "local-private", "path": "local_private", "visibility": "local-only", "status": "active"},
+    {"id": "case-files", "path": "case_files", "visibility": "local-only", "status": "active"},
+]
+
+
+def test_real_registry_shape_parses_and_local_only_reserved_id_resolves_locally(tmp_path: Path) -> None:
+    import seat_flag
+
+    ws = _ws(tmp_path, [dict(r) for r in _REAL_SHAPE])
+    snap = hzm_paths.load_projects_index(ws)
+    assert len(snap) == len(_REAL_SHAPE) and snap.withheld_count == 0
+    assert snap["local-private"]["visibility"] == "local_only"
+    assert hzm_paths.resolve_repo(ws, "local-private")[2] == "local_only"
+    assert len(seat_flag.load_projects_index(ws)) == len(_REAL_SHAPE)
+    assert seat_flag.resolve_repo(ws, "local-private")[0] == "local-private"
+    rid = cross_invoke._resolve_repo_cached(ws, "local-private", snap)[0]
+    assert rid == "local-private" and hzm_paths.outbound_repo_id(rid).startswith("<withheld:")
+
+
+def test_reserved_id_on_a_non_local_project_is_dropped_but_the_registry_survives(tmp_path: Path) -> None:
+    ws = _ws(tmp_path, [{"id": "local-private", "path": "lp", "visibility": "public"},
+                        {"id": "fine", "path": "fine", "visibility": "public"}])
+    snap = hzm_paths.load_projects_index(ws)
+    assert list(snap) == ["fine"] and snap.withheld_count == 1
+
+
+def test_reserved_id_inside_a_local_only_parent_is_kept_as_local_only(tmp_path: Path) -> None:
+    ws = _ws(tmp_path, [{"id": "vault", "path": "vault", "visibility": "local_only"},
+                        {"id": "local-private", "path": "vault/inner", "visibility": "public"}])
+    snap = hzm_paths.load_projects_index(ws)
+    assert "local-private" in snap
+    assert hzm_paths.resolve_repo(ws, "local-private")[2] == "local_only"
+
+
+def test_duplicate_ids_drop_every_row_and_cannot_widen_visibility(tmp_path: Path) -> None:
+    ws = _ws(tmp_path, [{"id": "twin", "path": "secret", "visibility": "local_only"},
+                        {"id": "twin", "path": "open", "visibility": "public"},
+                        {"id": "fine", "path": "fine", "visibility": "public"}])
+    snap = hzm_paths.load_projects_index(ws)
+    assert list(snap) == ["fine"] and snap.blocked_ids == {"twin"}
+    with pytest.raises(ValueError, match="Ambiguous"):
+        hzm_paths.resolve_repo(ws, "twin")
+    with pytest.raises(ValueError, match="Ambiguous"):
+        cross_invoke._resolve_repo_cached(ws, "twin", snap)
+    # The dropped local-only row still makes its path local-only.
+    assert hzm_paths.resolve_repo(ws, "secret")[2] == "local_only"
+    assert hzm_paths.is_local_only_path(ws / "secret" / "x", snap)
+
+
+def test_local_only_reserved_id_never_appears_outbound(tmp_path: Path) -> None:
+    import cockpit_hud
+    import seat_bus
+
+    ws = _ws(tmp_path, [dict(r) for r in _REAL_SHAPE])
+    # Bus record (local-only store) carries the withheld form.
+    sent = seat_bus.send_message(ws, repo_arg="local-private", from_seat="neon", to_seats=["mira"],
+                                 subject="hi", body="hello", allow_local_paths=True)
+    assert sent["message"]["repo_id"].startswith("<withheld:")
+    # Status file and run listing drop it.
+    d = hzm_paths.runs_dir(ws) / "run_20261218T000000Z_neon_to_mira_aaaaaaaa"
+    d.mkdir(parents=True)
+    run_status.write_status(d / "status.json", {"state": "working", "repo_id": "local-private"})
+    # Cold boot rel-path envelope for the global workspace and for the project itself.
+    pkts = [cold_boot.build_cold_boot_packet(ws, repo_arg=r, seat="neon", include_pickup=True, rel_paths=True)
+            for r in ("_global", "local-private")]
+    hud = cockpit_hud._scan_live_calls(ws)
+    for blob in (json.dumps(run_status.list_runs(ws)), (d / "status.json").read_text(encoding="utf-8"),
+                 *(json.dumps(p) for p in pkts), json.dumps(hud)):
+        assert "local-private" not in blob and "local_private" not in blob
