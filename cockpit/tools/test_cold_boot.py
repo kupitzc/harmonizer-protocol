@@ -432,6 +432,22 @@ def test_local_boot_includes_routing_traps_and_dense_knowledge_map(tmp_path: Pat
     assert "Bayesian RT modeling" not in no_map["terse_block"]
 
 
+def test_nested_subagent_call_skips_knowledge_map_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _make_ws(tmp_path)
+    (ws / "audit_lane" / "KNOWLEDGE_CARD.md").write_text(
+        "<!-- HZM-BOOT-DENSE:START -->\n- EXPERT: Bayesian RT modeling\n<!-- HZM-BOOT-DENSE:END -->\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HZM_CALL_DEPTH", "1")
+    for seat in ("local", "pip", None, "neon"):
+        pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-priv", seat=seat, include_pickup=False)
+        assert "OPERATOR KNOWLEDGE MAP" not in pkt["terse_block"]
+        assert "Bayesian RT modeling" not in pkt["terse_block"]
+        assert "knowledge_map_note" not in pkt
+
+
 def test_dense_knowledge_map_never_truncates_silently(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     ws = _make_ws(tmp_path)
     long_lines = [f"- LINE_{i:03d}: " + ("x" * 90) for i in range(60)]

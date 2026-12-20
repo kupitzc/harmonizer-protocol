@@ -101,6 +101,15 @@ _DENSE_MAP_CANDIDATES: tuple[tuple[str, ...], ...] = (
 _DENSE_MAP_MAX_CHARS = 4096
 
 
+def _is_nested_subagent_call() -> bool:
+    """True when running inside a nested cross-seat/subagent CLI execution (`HZM_CALL_DEPTH > 0`)."""
+    raw = (os.environ.get("HZM_CALL_DEPTH") or "").strip()
+    try:
+        return int(raw) > 0
+    except ValueError:
+        return False
+
+
 def _has_symlink_on_chain(root: Path, rel_parts: tuple[str, ...]) -> bool:
     cur = root
     if cur.is_symlink():
@@ -1130,14 +1139,18 @@ def build_cold_boot_packet(
             packet["traps_summary"] = traps_line
         packet["routing_line"] = _build_routing_line(eff_repo)
         seat_low = (seat or "").strip().lower()
-        want_map = (seat_low not in _AUTO_LOADED_MAP_SEATS) if include_knowledge_map is None else bool(include_knowledge_map)
+        nested_call = _is_nested_subagent_call()
+        if include_knowledge_map is None:
+            want_map = (not nested_call) and (seat_low not in _AUTO_LOADED_MAP_SEATS)
+        else:
+            want_map = bool(include_knowledge_map)
         if want_map:
             kmap, truncated = load_dense_knowledge_map(root_res)
             if kmap:
                 packet["knowledge_map"] = kmap
                 if truncated:
                     packet["knowledge_map_truncated"] = True
-        elif include_knowledge_map is None and seat_low in _AUTO_LOADED_MAP_SEATS:
+        elif include_knowledge_map is None and (not nested_call) and seat_low in _AUTO_LOADED_MAP_SEATS:
             packet["knowledge_map_note"] = f"preloaded by {seat_low} baseline config (pass --map to print inline)"
     packet["terse_block"] = render_cold_boot_card(packet, terse=True)
     packet["markdown"] = render_cold_boot_card(packet, terse=False)
