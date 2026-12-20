@@ -368,3 +368,182 @@ def test_call_envelope_reuses_the_callers_registry_snapshot(tmp_path: Path, monk
                                                         projects=snapshot)
     text = "\n".join(lines)
     assert "pkg/" in text and "scratch_local" not in text
+
+
+# --- Triad dense knowledge-map, routing scripts, fail-traps & privacy boundary tests ---
+
+
+def test_local_boot_includes_routing_traps_and_dense_knowledge_map(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path)
+    card = ws / "audit_lane" / "KNOWLEDGE_CARD.md"
+    card.write_text(
+        "# Operator Map\n\n"
+        "<!-- HZM-BOOT-DENSE:START -->\n"
+        "- EXPERT: Bayesian RT modeling\n"
+        "- EDGE: GPU driver internals\n"
+        "<!-- HZM-BOOT-DENSE:END -->\n",
+        encoding="utf-8",
+    )
+    (ws / "audit_lane" / "fail_traps.jsonl").write_text(
+        json.dumps(
+            {
+                "defect_class": "demo_trap",
+                "repo": "demo-priv",
+                "audience": "local_only",
+                "triggers": ["demo"],
+                "root_cause": "test",
+                "guard": "check demo",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Local / pip / seatless boots receive the dense map inline by default.
+    for seat in ("local", "pip", None):
+        pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-priv", seat=seat, include_pickup=False)
+        assert "ROUTING:" in pkt["terse_block"]
+        assert "hzm-web focus" in pkt["terse_block"] and "--repo demo-priv" in pkt["terse_block"]
+        assert "TRAPS:" in pkt["terse_block"] and "demo_trap" in pkt["terse_block"]
+        assert "OPERATOR KNOWLEDGE MAP" in pkt["terse_block"]
+        assert "Bayesian RT modeling" in pkt["terse_block"]
+        assert "GPU driver internals" in pkt["terse_block"]
+
+    # Frontier seats (neon/mira/claude) already preload the card in baseline config: omit duplicate by default.
+    for seat in ("neon", "mira", "claude"):
+        pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-priv", seat=seat, include_pickup=False)
+        assert "ROUTING:" in pkt["terse_block"]
+        assert "OPERATOR KNOWLEDGE MAP" not in pkt["terse_block"]
+        assert "Bayesian RT modeling" not in pkt["terse_block"]
+        assert f"preloaded by {seat} baseline config" in pkt["terse_block"]
+        # Explicit --map (include_knowledge_map=True) forces inline print.
+        forced = cold_boot.build_cold_boot_packet(
+            ws, repo_arg="demo-priv", seat=seat, include_pickup=False, include_knowledge_map=True
+        )
+        assert "OPERATOR KNOWLEDGE MAP" in forced["terse_block"]
+        assert "Bayesian RT modeling" in forced["terse_block"]
+
+    # Opt-out via include_knowledge_map=False (--no-map) keeps routing but omits map even for local seat.
+    no_map = cold_boot.build_cold_boot_packet(
+        ws, repo_arg="demo-priv", seat="local", include_pickup=False, include_knowledge_map=False
+    )
+    assert "ROUTING:" in no_map["terse_block"]
+    assert "OPERATOR KNOWLEDGE MAP" not in no_map["terse_block"]
+    assert "Bayesian RT modeling" not in no_map["terse_block"]
+
+
+def test_dense_knowledge_map_never_truncates_silently(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ws = _make_ws(tmp_path)
+    long_lines = [f"- LINE_{i:03d}: " + ("x" * 90) for i in range(60)]
+    (ws / "audit_lane" / "KNOWLEDGE_CARD.md").write_text(
+        "<!-- HZM-BOOT-DENSE:START -->\n" + "\n".join(long_lines) + "\n<!-- HZM-BOOT-DENSE:END -->\n",
+        encoding="utf-8",
+    )
+    text, truncated = cold_boot.load_dense_knowledge_map(ws)
+    assert text is not None and truncated is True
+    assert "[TRUNCATED:" in text
+    assert "dense map truncated" in capsys.readouterr().err
+    pkt = cold_boot.build_cold_boot_packet(ws, repo_arg="demo-priv", seat="local", include_pickup=False)
+    assert pkt.get("knowledge_map_truncated") is True
+    assert "[TRUNCATED:" in pkt["terse_block"]
+
+
+def test_envelope_and_rel_paths_never_leak_knowledge_map_or_traps(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path)
+    (ws / "audit_lane" / "KNOWLEDGE_CARD.md").write_text(
+        "<!-- HZM-BOOT-DENSE:START -->\n- PRIVATE_MARKER_DO_NOT_LEAK\n<!-- HZM-BOOT-DENSE:END -->\n",
+        encoding="utf-8",
+    )
+    (ws / "audit_lane" / "fail_traps.jsonl").write_text(
+        json.dumps(
+            {
+                "defect_class": "secret_trap_class",
+                "repo": "demo-priv",
+                "audience": "local_only",
+                "triggers": ["secret"],
+                "root_cause": "test",
+                "guard": "keep local",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for kwargs in (
+        {"rel_paths": True, "for_envelope": False},
+        {"rel_paths": False, "for_envelope": True},
+        {"rel_paths": True, "for_envelope": True},
+    ):
+        for repo in ("demo-priv", "demo-pub", "_global"):
+            for seat in ("mira", "local"):
+                pkt = cold_boot.build_cold_boot_packet(
+                    ws, repo_arg=repo, seat=seat, include_pickup=False, include_knowledge_map=True, **kwargs
+                )
+                dumped = json.dumps(pkt)
+                assert "PRIVATE_MARKER_DO_NOT_LEAK" not in dumped
+                assert "secret_trap_class" not in dumped
+                assert "knowledge_map" not in pkt
+                assert "knowledge_map_note" not in pkt
+                assert "traps_summary" not in pkt
+                assert "OPERATOR KNOWLEDGE MAP" not in pkt["terse_block"]
+
+
+def test_dense_knowledge_map_refuses_symlinks_and_secrets(tmp_path: Path) -> None:
+    ws = _make_ws(tmp_path / "ws")
+    # Secret pattern inside KNOWLEDGE_CARD.md must fail closed.
+    card = ws / "audit_lane" / "KNOWLEDGE_CARD.md"
+    fake_tok = "ghp" + "_" + ("1234567890" * 3)
+    card.write_text(
+        f"<!-- HZM-BOOT-DENSE:START -->\n- token {fake_tok}\n<!-- HZM-BOOT-DENSE:END -->\n",
+        encoding="utf-8",
+    )
+    assert cold_boot.load_dense_knowledge_map(ws) == (None, False)
+    card.unlink()
+
+    # Symlinked card pointing outside workspace must be ignored.
+    outside = tmp_path / "outside_secret.md"
+    outside.write_text(
+        "<!-- HZM-BOOT-DENSE:START -->\n- OUTSIDE_LEAK\n<!-- HZM-BOOT-DENSE:END -->\n", encoding="utf-8"
+    )
+    try:
+        os.symlink(outside, card)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this host")
+    assert cold_boot.load_dense_knowledge_map(ws) == (None, False)
+
+
+def test_cold_boot_source_contains_no_personal_knowledge_map_data() -> None:
+    src = Path(cold_boot.__file__).read_text(encoding="utf-8").lower()
+    for needle in ("aphantasia", "uci phd", "wiener diffusion", "delegated sota"):
+        assert needle not in src, needle
+
+
+def test_live_workspace_knowledge_card_fits_without_truncation() -> None:
+    ws_root = Path(__file__).resolve().parent.parent
+    card = ws_root / "audit_lane" / "KNOWLEDGE_CARD.md"
+    if not card.is_file():
+        pytest.skip("No workspace KNOWLEDGE_CARD.md present in this checkout")
+    text, truncated = cold_boot.load_dense_knowledge_map(ws_root)
+    assert text is not None and truncated is False
+    assert len(text) <= cold_boot._DENSE_MAP_MAX_CHARS - 256
+
+
+def test_git_quick_status_single_porcelain_v2_call(tmp_path: Path) -> None:
+    import subprocess
+
+    repo = tmp_path / "g"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    (repo / "dirty.txt").write_text("x\n", encoding="utf-8")
+
+    st = cold_boot._git_quick_status(repo)
+    assert st["is_git"] is True
+    assert st["branch"] == "main"
+    assert len(st["head"]) == 7
+    assert st["dirty_count"] == 1
+

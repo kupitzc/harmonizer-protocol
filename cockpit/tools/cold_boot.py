@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -89,6 +90,130 @@ _KEY_ENTRY_FILES = (
 )
 
 _SIBLING_AGENT_FILES = ("START_HERE.md", "CLAUDE.md", "GEMINI.md", "COLD_START.md")
+_AUTO_LOADED_MAP_SEATS = frozenset({"neon", "mira", "claude"})
+_DENSE_MAP_START = "<!-- HZM-BOOT-DENSE:START -->"
+_DENSE_MAP_END = "<!-- HZM-BOOT-DENSE:END -->"
+_DENSE_MAP_CANDIDATES: tuple[tuple[str, ...], ...] = (
+    ("audit_lane", "KNOWLEDGE_CARD.md"),
+    (".agents", "skills", "knowledge-map", "SKILL.md"),
+    (".claude", "skills", "knowledge-map", "SKILL.md"),
+)
+_DENSE_MAP_MAX_CHARS = 4096
+
+
+def _has_symlink_on_chain(root: Path, rel_parts: tuple[str, ...]) -> bool:
+    cur = root
+    if cur.is_symlink():
+        return True
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def load_dense_knowledge_map(root: Path) -> tuple[str | None, bool]:
+    """Load the compact local operator knowledge-map block (strictly local non-envelope boots).
+
+    Returns ``(text, truncated)``. Generic by construction: reads no hardcoded personal data,
+    refuses symlinks or escapes outside ``root``, drops text matching ``has_forbidden_text``,
+    and NEVER truncates silently (appends an explicit warning + stderr notice on overflow).
+    """
+    root_res = root.resolve()
+    for rel_parts in _DENSE_MAP_CANDIDATES:
+        if _has_symlink_on_chain(root_res, rel_parts):
+            continue
+        cand = root_res.joinpath(*rel_parts)
+        if not cand.is_file():
+            continue
+        try:
+            cand_res = cand.resolve()
+            if not cand_res.is_relative_to(root_res):
+                continue
+            raw = cand_res.read_bytes()[:32768].decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        body = ""
+        s_idx = raw.find(_DENSE_MAP_START)
+        e_idx = raw.find(_DENSE_MAP_END, s_idx + len(_DENSE_MAP_START)) if s_idx != -1 else -1
+        if s_idx != -1 and e_idx != -1:
+            body = raw[s_idx + len(_DENSE_MAP_START) : e_idx].strip()
+        elif rel_parts[-1] == "KNOWLEDGE_CARD.md":
+            body = "\n".join(
+                ln for ln in raw.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+            ).strip()
+        if not body:
+            continue
+        if hzm_paths.has_forbidden_text(body):
+            continue
+        truncated = False
+        if len(body) > _DENSE_MAP_MAX_CHARS:
+            warn_line = f"[TRUNCATED: dense knowledge map exceeded {_DENSE_MAP_MAX_CHARS} chars; trim source card]"
+            budget = max(0, _DENSE_MAP_MAX_CHARS - len(warn_line) - 1)
+            kept: list[str] = []
+            used = 0
+            for ln in body.splitlines():
+                if used + len(ln) + 1 > budget:
+                    break
+                kept.append(ln)
+                used += len(ln) + 1
+            kept.append(warn_line)
+            body = "\n".join(kept).strip()
+            truncated = True
+            print(
+                f"cold_boot: dense map truncated at {_DENSE_MAP_MAX_CHARS} chars (trim source card)",
+                file=sys.stderr,
+            )
+        if not body:
+            continue
+        return body, truncated
+    return None, False
+
+
+def _build_routing_line(repo_id: str) -> str:
+    """Return a single ultra-compact routing-script cheat line scoped to `repo_id`."""
+    scoped = repo_id and repo_id not in (hzm_paths.GLOBAL_REPO_ID, "<unknown>", "<withheld>") and not repo_id.startswith("<")
+    repo_flag = f" --repo {repo_id}" if scoped else ""
+    return (
+        f'`hzm-web focus "Q"{repo_flag}` | `hzm-web impact FILE{repo_flag}` | '
+        f"`hzm-do list` | `hzm-trap check` | `hzm-batch` | `hzm-gate` | `hzm-relay` | "
+        f'`hzm-where find W` | `gw-recall "Q"`'
+    )
+
+
+def _load_local_traps_summary(root: Path, repo_id: str) -> str | None:
+    """Return a 1-line summary of local fail traps (strictly local non-envelope boots)."""
+    root_res = root.resolve()
+    rel_parts = ("audit_lane", "fail_traps.jsonl")
+    if _has_symlink_on_chain(root_res, rel_parts):
+        return None
+    p = root_res.joinpath(*rel_parts)
+    if not p.is_file():
+        return None
+    rows: list[dict[str, Any]] = []
+    try:
+        for line in p.read_bytes()[:65536].decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict) and obj.get("defect_class"):
+                    rows.append(obj)
+            except ValueError:
+                continue
+    except OSError:
+        return None
+    if not rows:
+        return None
+    scoped = repo_id and repo_id not in (hzm_paths.GLOBAL_REPO_ID, "<unknown>", "<withheld>") and not repo_id.startswith("<")
+    if scoped:
+        repo_rows = [r for r in rows if str(r.get("repo") or "").strip() == repo_id]
+        if repo_rows:
+            names = ", ".join(str(r.get("defect_class") or "") for r in repo_rows[:3] if r.get("defect_class"))
+            return f"{len(repo_rows)} repo [{names}] / {len(rows)} total (`hzm-trap match --repo {repo_id} --query \"...\"`)"
+        return f"{len(rows)} workspace traps active (`hzm-trap match --repo {repo_id} --query \"...\"`)"
+    return f"{len(rows)} active (`hzm-trap list` | `hzm-trap check <FILES>`)"
 
 
 def _note_skip(section: str, exc: BaseException) -> None:
@@ -560,10 +685,12 @@ def _apply_disclosure(packet: dict[str, Any], disc: _Disclosure, root_res: Path,
         delta["delta_doc"] = None
     freezes = []
     for f in delta.get("freezes") or []:
-        scopes = str(f).split(":", 1)[1] if ":" in str(f) else ""
-        paths = [sc.split(":", 1)[1] for sc in scopes.split(",") if sc.upper().startswith("FILE:")]
-        if all(ok(x) for x in paths):
-            freezes.append(f)
+        # Authorization precedes formatting; commas are legal inside a file name.
+        if not isinstance(f, dict) or not isinstance(f.get("scopes"), list):
+            continue
+        scopes = f["scopes"]
+        if all(isinstance(sc, str) and (not sc.upper().startswith("FILE:") or ok(sc[5:])) for sc in scopes):
+            freezes.append(f"{f.get('seat', '')}:{','.join(scopes[:3])}")
     if "freezes" in delta:
         delta["freezes"] = freezes
     return packet
@@ -672,38 +799,36 @@ def _git_quick_status(target_dir: Path | None) -> dict[str, Any]:
         return {"is_git": False}
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        head = subprocess.run(
-            ["git", "-C", str(target_dir), "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-            creationflags=flags,
-        )
-        if head.returncode != 0:
-            return {"is_git": False}
-        sha = subprocess.run(
-            ["git", "-C", str(target_dir), "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-            creationflags=flags,
-        )
+        # Single git process (porcelain=v2 --branch) returns branch, HEAD oid, and dirty count together.
         st = subprocess.run(
-            ["git", "-C", str(target_dir), "status", "--porcelain"],
+            ["git", "-C", str(target_dir), "status", "--porcelain=v2", "--branch"],
             capture_output=True,
             text=True,
             timeout=2,
             check=False,
             creationflags=flags,
         )
-        dirty_lines = [ln for ln in (st.stdout or "").splitlines() if ln.strip()]
+        if st.returncode != 0:
+            return {"is_git": False}
+        branch = "HEAD"
+        head = "unknown"
+        dirty_count = 0
+        for line in (st.stdout or "").splitlines():
+            if not line:
+                continue
+            if line.startswith("# branch.oid "):
+                oid = line[13:].strip()
+                head = "unborn" if oid == "(initial)" else (oid[:7] or "unknown")
+            elif line.startswith("# branch.head "):
+                bname = line[14:].strip()
+                branch = "HEAD" if (not bname or bname == "(detached)") else bname
+            elif not line.startswith("#"):
+                dirty_count += 1
         return {
             "is_git": True,
-            "branch": (head.stdout or "").strip() or "HEAD",
-            "head": (sha.stdout or "").strip() or "unknown",
-            "dirty_count": len(dirty_lines),
+            "branch": branch,
+            "head": head,
+            "dirty_count": dirty_count,
         }
     except (OSError, subprocess.SubprocessError):
         return {"is_git": False}
@@ -767,8 +892,9 @@ def collect_live_delta(
         active_leases, _ = matrix_freeze.load_leases(fdir, matrix_freeze.utc_now())
         for _, ls in (active_leases or [])[:6]:
             if isinstance(ls, dict):
-                scopes = ",".join(str(s) for s in (ls.get("scopes") or [])[:3])
-                delta["freezes"].append(f"{ls.get('seat')}:{scopes or ls.get('scope', '')}")
+                scopes = ls.get("scopes") or [ls.get("scope", "")]
+                if isinstance(scopes, list):
+                    delta["freezes"].append({"seat": ls.get("seat"), "scopes": list(scopes)})
     except Exception as exc:  # noqa: BLE001 - live delta is best-effort; say what was skipped.
         _note_skip("freezes", exc)
 
@@ -821,6 +947,41 @@ def _packet_disclosure(root_res: Path, registry: Any, repo_arg: str | None, cwd_
     return _Disclosure(root_res, registry, "team", own)
 
 
+@dataclass(frozen=True)
+class Target:
+    """The boot's one resolved target: canonical ID, path, effective visibility and registry row.
+    ``resolved`` is False for an unknown project (no path, nothing scoped to it is read)."""
+
+    id: str
+    path: Path | None
+    visibility: str
+    record: dict[str, Any] | None
+    resolved: bool
+
+
+def resolve_target(root_res: Path, repo_arg: str | None, cwd_path: Path | None, registry: Any,
+                   projects: list[dict[str, Any]], policy: privacy_policy.PrivacyPolicy) -> Target:
+    """Resolve the boot target once, through the canonical resolver (``resolve_repo_in``: case and
+    paths normalized, unregistered paths given a generated ID). No --repo: infer the deepest
+    registered project containing the cwd, else the workspace root."""
+    asked = (repo_arg or "").strip()
+    if not asked:
+        asked = (infer_repo_from_path(root_res, cwd_path, projects, policy=policy) if cwd_path else None) or ""
+    if not asked or asked.lower() == hzm_paths.GLOBAL_REPO_ID:
+        return Target(hzm_paths.GLOBAL_REPO_ID, root_res, "zone_only", None, True)
+    if registry is None:
+        return Target("<unknown>", None, "local_only", None, False)
+    try:
+        rid, rpath, rvis = hzm_paths.resolve_repo_in(root_res, asked, registry)
+    except ValueError as exc:
+        _note_skip("project not in registry", exc)
+        return Target("<unknown>", None, "local_only", None, False)
+    if policy.is_hard_banned_any_path(rpath) or not rpath.is_dir():
+        return Target("<unknown>", None, "local_only", None, False)
+    row = registry.get(rid)
+    return Target(rid, rpath.resolve(), rvis, dict(row) if isinstance(row, dict) else None, True)
+
+
 def build_cold_boot_packet(
     root: Path,
     *,
@@ -832,6 +993,7 @@ def build_cold_boot_packet(
     rel_paths: bool = False,
     registry_snapshot: dict[str, dict[str, Any]] | None = None,
     for_envelope: bool = False,
+    include_knowledge_map: bool | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete hierarchical cold-boot packet for a project or workspace.
 
@@ -845,32 +1007,13 @@ def build_cold_boot_packet(
     raw_registry = registry_snapshot if registry_snapshot is not None else load_registry_snapshot(root_res)
     registry = effective_snapshot(raw_registry)
     projects = _snapshot_rows(registry)
-    idx = _projects_index(projects)
-
-    explicit_global = (repo_arg or "").strip() == hzm_paths.GLOBAL_REPO_ID
-    eff_repo = (repo_arg or "").strip()
     cwd_path = Path(cwd).expanduser() if cwd else None
-    if not eff_repo:
-        inferred = infer_repo_from_path(root_res, cwd_path, projects, policy=policy) if cwd_path else None
-        eff_repo = inferred or hzm_paths.GLOBAL_REPO_ID
-
-    proj_rec = idx.get(eff_repo)
-    target_dir: Path | None = None
-    if explicit_global:
-        target_dir = root_res
-    elif proj_rec is not None:
-        target_dir = _resolve_project_dir(root_res, proj_rec, policy)
-    elif cwd_path is not None and not policy.is_hard_banned_any_path(cwd_path):
-        try:
-            c_res = cwd_path.resolve()
-            # Only adopt arbitrary cwd if it actually sits inside the workspace root!
-            c_res.relative_to(root_res)
-            if c_res.is_dir() and not _is_blocked(c_res, root_res, policy):
-                target_dir = c_res
-        except (OSError, ValueError):
-            target_dir = root_res
-    if target_dir is None:
-        target_dir = root_res
+    # ONE resolution at entry; everything below (pickup, seat flags, unread counts, the filter and
+    # rendering) uses this Target and nothing resolves the project again.
+    target = resolve_target(root_res, repo_arg, cwd_path, registry, projects, policy)
+    eff_repo = target.id
+    proj_rec = target.record
+    target_dir = target.path
 
     # If a subdirectory inside the project was passed via `cwd`, walk down to it so nested AGENTS.md files are found
     walk_target = target_dir
@@ -884,6 +1027,7 @@ def build_cold_boot_packet(
             pass
 
     disclosure = _packet_disclosure(root_res, registry, repo_arg, cwd_path, target_dir, proj_rec, for_envelope)
+    target_disclosed = target_dir is not None and disclosure.allows(target_dir)
     agents_chain = discover_agents_hierarchy(root_res, walk_target, policy=policy, rel_paths=rel_paths)
     core_dirs = discover_core_dirs(
         root_res,
@@ -895,25 +1039,11 @@ def build_cold_boot_packet(
         disclosure=disclosure,
     )
     live_delta: dict[str, Any] = {}
-    if include_pickup:
-        # Resolve against the same snapshot (no second registry read). Unknown project or unreadable
-        # registry: no repo-scoped pickup at all (fail closed), the global scope still works.
-        resolved: tuple[str, Path, str] | None = None
-        pickup_repo = eff_repo
-        if eff_repo == hzm_paths.GLOBAL_REPO_ID:
-            resolved = (hzm_paths.GLOBAL_REPO_ID, root_res, "zone_only")
-        elif registry is not None:
-            try:
-                resolved = hzm_paths.resolve_repo_in(root_res, eff_repo, registry)
-            except ValueError as exc:
-                _note_skip("pickup (project not in registry)", exc)
-        pickup_seat = seat
-        if resolved is None:
-            # Never substitute another scope's flags or inbox: git and freezes only.
-            pickup_repo, pickup_seat = hzm_paths.GLOBAL_REPO_ID, None
-            resolved = (hzm_paths.GLOBAL_REPO_ID, root_res, "zone_only")
-        live_delta = collect_live_delta(root_res, pickup_repo, target_dir, seat=pickup_seat, rel_paths=rel_paths,
-                                        resolved=resolved)
+    if include_pickup and target_disclosed and target_dir is not None:
+        # Pickup reads the SAME target: a hidden target has no pickup output at all.
+        live_delta = collect_live_delta(root_res, target.id, target_dir, seat=seat if target.resolved else None,
+                                        rel_paths=rel_paths,
+                                        resolved=(target.id, target_dir, target.visibility))
 
     visibility = str((proj_rec or {}).get("visibility") or "workspace")
     is_local_only = visibility.lower() in ("local-only", "local_only")
@@ -986,6 +1116,29 @@ def build_cold_boot_packet(
     if rel_paths:
         # Allowlist, not filter: only structurally safe fields survive (see _allowlisted_packet).
         packet = _allowlisted_packet(packet, registry or {})
+    elif not for_envelope:
+        try:
+            import hzm_web  # type: ignore[import-not-found]
+
+            ws = hzm_web.get_project_web_summary(root_res, eff_repo)
+            if ws:
+                packet["web_summary"] = ws
+        except Exception:
+            pass
+        traps_line = _load_local_traps_summary(root_res, eff_repo)
+        if traps_line:
+            packet["traps_summary"] = traps_line
+        packet["routing_line"] = _build_routing_line(eff_repo)
+        seat_low = (seat or "").strip().lower()
+        want_map = (seat_low not in _AUTO_LOADED_MAP_SEATS) if include_knowledge_map is None else bool(include_knowledge_map)
+        if want_map:
+            kmap, truncated = load_dense_knowledge_map(root_res)
+            if kmap:
+                packet["knowledge_map"] = kmap
+                if truncated:
+                    packet["knowledge_map_truncated"] = True
+        elif include_knowledge_map is None and seat_low in _AUTO_LOADED_MAP_SEATS:
+            packet["knowledge_map_note"] = f"preloaded by {seat_low} baseline config (pass --map to print inline)"
     packet["terse_block"] = render_cold_boot_card(packet, terse=True)
     packet["markdown"] = render_cold_boot_card(packet, terse=False)
     packet["bytes"] = len(packet["terse_block"].encode("utf-8"))
@@ -1034,6 +1187,10 @@ def render_cold_boot_card(packet: dict[str, Any], *, terse: bool = True) -> str:
         if proj_files:
             p_parts.append("files: " + ", ".join(proj_files))
         lines.append("CORE DIRS (project): " + " | ".join(p_parts))
+    if packet.get("web_summary"):
+        lines.append(f"WEB INDEX: {packet['web_summary']}")
+    if packet.get("traps_summary"):
+        lines.append(f"TRAPS: {packet['traps_summary']}")
 
     lines.append("AGENTS HIERARCHY (follow top -> down; root safety/privacy/ask-first rules cannot be weakened):")
     if chain:
@@ -1082,6 +1239,15 @@ def render_cold_boot_card(packet: dict[str, Any], *, terse: bool = True) -> str:
         lines.append(f"  pickup: `{cmds['pickup']}`")
         lines.append(f"  start:  `{cmds['start']}`")
         lines.append(f"  stop:   `{cmds['stop']}`")
+    if packet.get("routing_line"):
+        lines.append(f"ROUTING: {packet['routing_line']}")
+    if packet.get("knowledge_map"):
+        lines.append("OPERATOR KNOWLEDGE MAP (skip basics -> target gaps/assumptions; full: knowledge-map skill):")
+        for kline in str(packet["knowledge_map"]).splitlines():
+            if kline.strip():
+                lines.append(f"  {kline}")
+    elif packet.get("knowledge_map_note"):
+        lines.append(f"KNOWLEDGE MAP: {packet['knowledge_map_note']}")
     lines.append("[END HZM COLD BOOT]")
     return "\n".join(lines)
 
@@ -1096,6 +1262,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-pickup", action="store_true", help="Skip live git/flag/freeze/bus delta probes")
     ap.add_argument("--full", action="store_true", help="Emit expanded Markdown card instead of terse boot block")
     ap.add_argument("--rel-paths", action="store_true", help="Emit workspace-relative paths only (no personal/absolute paths)")
+    map_grp = ap.add_mutually_exclusive_group()
+    map_grp.add_argument("--map", dest="include_map", action="store_true", default=None, help="Force printing the dense local operator knowledge map inline")
+    map_grp.add_argument("--no-map", dest="include_map", action="store_false", help="Omit the dense local operator knowledge map block")
     ap.add_argument("--json", action="store_true", help="Emit structured JSON packet")
     args = ap.parse_args(argv)
 
@@ -1109,6 +1278,7 @@ def main(argv: list[str] | None = None) -> int:
         include_pickup=not args.no_pickup,
         terse=not args.full,
         rel_paths=args.rel_paths,
+        include_knowledge_map=args.include_map,
     )
     if args.json:
         print(json.dumps(packet, indent=2, ensure_ascii=False))
