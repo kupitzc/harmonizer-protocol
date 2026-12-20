@@ -227,3 +227,35 @@ def test_read_only_status_and_pickup_perform_zero_locks_and_zero_writes(
     assert not lock_guard.exists()
 
 
+def test_stale_notes_expire_on_auto_reset_and_live_alloc_is_pure_ascii(tmp_path: Path) -> None:
+    root = _make_workspace(tmp_path)
+    past_utc = (datetime.now(UTC) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    alloc_watch.set_anchor(
+        root,
+        platform="google",
+        remaining_pct=10.0,
+        reset_utc=past_utc,
+        note="10% left before reset — pause big runs",
+    )
+    alloc_watch.set_anchor(
+        root,
+        platform="anthropic",
+        remaining_pct=55.0,
+        note="Active budget note",
+    )
+    snap = alloc_watch.write_live_snapshot(root)
+    assert snap["status"] == "PASS"
+    st = alloc_watch.get_status(root, read_only=True)
+    # Expired reset window must clear the pre-reset warning note.
+    assert st["platforms"]["google"]["est_remaining_pct"] == 100.0
+    assert st["platforms"]["google"]["note"] == ""
+    # Unexpired manual note remains and carries a YYYY-MM-DD date stamp in LIVE_ALLOC.md.
+    assert st["platforms"]["anthropic"]["note"] == "Active budget note"
+    md = alloc_watch.live_alloc_doc_path(root).read_text(encoding="utf-8")
+    assert "10% left before reset" not in md
+    assert "Active budget note" in md
+    # Pure ASCII output guarantees zero UTF-8/cp1252 mojibake on Windows PowerShell.
+    md.encode("ascii")
+
+
+

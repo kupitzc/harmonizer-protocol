@@ -1165,13 +1165,14 @@ def test_pickup_packet_zero_alloc_mutation_and_platform_resolution(tmp_path, mon
     assert live_md.read_bytes() == before_live_bytes
     assert sorted(p.name for p in state_path.parent.iterdir()) == before_hzm_entries
 
-    # 3. Expired reset window evaluates to OK(~100.0%) in memory while keeping alloc_state.json byte-identical.
+    # 3. Expired reset window evaluates to OK(~100.0%) in memory, expires the stale pre-reset note,
+    #    and keeps alloc_state.json byte-identical.
     past_utc = (datetime.now(UTC) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     alloc_watch.set_anchor(tmp_path, platform="google", remaining_pct=0.0, reset_utc=past_utc)
     past_bytes = state_path.read_bytes()
     past_mtime = state_path.stat().st_mtime_ns
     c3, p3 = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "neon", "--packet"])
-    assert c3 == 0 and p3["alloc_summary"] == "google=OK(~100.0%) [steady]"
+    assert c3 == 0 and p3["alloc_summary"] == "google=OK(~100.0%)"
     assert state_path.read_bytes() == past_bytes
     assert state_path.stat().st_mtime_ns == past_mtime
 
@@ -1487,6 +1488,57 @@ def test_explicit_incursion_depth_persists_and_validates(tmp_path):
     c_corrupt, corrupt = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "mira", "--packet"])
     assert c_corrupt != 0
     assert "Invalid depth" in corrupt["error"]
+
+
+def test_pickup_packet_caps_huge_open_threads_and_flags_concurrent_active(tmp_path, monkeypatch):
+    _clear_role_env(monkeypatch)
+    monkeypatch.delenv("HZM_FREEZE_DIR", raising=False)
+    monkeypatch.delenv("HZM_ALLOC_FILE", raising=False)
+    _workspace(tmp_path, visibility="private")
+    (tmp_path / "audit_lane").mkdir(exist_ok=True)
+
+    # Seed two concurrently active peers, one with 80 long open_threads (mirrors real 15 KB bloat case).
+    huge_opens = [f"Thread #{i:03d}: " + ("detail " * 30) for i in range(80)]
+    c1, _ = _run(
+        tmp_path,
+        [
+            "start",
+            "--repo",
+            "sample",
+            "--seat",
+            "mira",
+            "--task",
+            "Large matrix sweep",
+            "--open",
+            *huge_opens,
+        ],
+    )
+    assert c1 == 0
+    c2, _ = _run(
+        tmp_path,
+        ["start", "--repo", "sample", "--seat", "claude-2", "--task", "Parallel edit"],
+    )
+    assert c2 == 0
+
+    c_pk, pkt = _run(tmp_path, ["pickup", "--repo", "sample", "--seat", "claude", "--packet"])
+    assert c_pk == 0
+    peers = {p["seat"]: p for p in pkt["active_peers"]}
+    assert len(peers["mira"]["open_threads"]) == sf._PACKET_MAX_OPEN_THREADS
+    assert peers["mira"]["open_threads_omitted"] == 80 - sf._PACKET_MAX_OPEN_THREADS
+    assert all(len(t) <= sf._PACKET_OPEN_THREAD_MAX_CHARS for t in peers["mira"]["open_threads"])
+    assert pkt.get("concurrent_active_seats") == ["claude-2", "mira"]
+
+    # Hard byte budget on both JSON and rendered text pickup packets.
+    json_bytes = len(json.dumps(pkt, ensure_ascii=False).encode("utf-8"))
+    assert json_bytes < 8192, f"pickup JSON bloated: {json_bytes} bytes"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert sf.main(["--root", str(tmp_path), "pickup", "--repo", "sample", "--seat", "claude", "--packet"]) == 0
+    text_out = buf.getvalue()
+    assert len(text_out.encode("utf-8")) < 4096
+    assert "(+77 more; full pickup)" in text_out
+    assert "[CONCURRENT ACTIVE]" in text_out
+
 
 
 

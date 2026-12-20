@@ -263,6 +263,7 @@ def _git_stdout(repo_path: Path | None, args: list[str]) -> str | None:
             text=True,
             timeout=5,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             return None
@@ -1078,17 +1079,8 @@ def _packet_alloc_summary(root: Path, seat: str, *, now: datetime) -> tuple[str 
             thresholds = {}
             entry = alloc_watch._default_platform_entry(plat)
 
-        # Evaluate expired reset windows in memory only; never mutate alloc_state.json on disk.
-        if not entry.get("unlimited"):
-            reset_dt = alloc_watch._parse_utc(entry.get("reset_utc"))
-            if reset_dt is not None and now >= reset_dt:
-                entry["anchor_pct"] = 100.0
-                entry["anchor_source"] = "auto_reset"
-                entry["reset_utc"] = None
-                entry["runs_since_anchor"] = 0
-                entry["throttled"] = False
-                entry["throttled_utc"] = None
-                entry["throttle_detail"] = None
+        # Evaluate expired reset windows and expired notes in memory only via canonical alloc_watch logic.
+        alloc_watch._apply_auto_resets({"platforms": {plat: entry}}, now)
 
         info = alloc_watch.evaluate_platform(entry, thresholds, now)
         status = info["status"]
@@ -1290,6 +1282,33 @@ def _packet_campaign_slice(
         return [], 0, [], 0, hzm_paths.cli_error_text(exc)
 
 
+_PACKET_MAX_OPEN_THREADS = 3
+_PACKET_OPEN_THREAD_MAX_CHARS = 120
+_PACKET_TASK_MAX_CHARS = 220
+
+
+def _cap_open_threads(
+    items: list[object] | None,
+    *,
+    max_items: int = _PACKET_MAX_OPEN_THREADS,
+    max_chars: int = _PACKET_OPEN_THREAD_MAX_CHARS,
+) -> tuple[list[str], int]:
+    """Bound open_threads in pickup packets so one verbose peer flag cannot blow up every boot."""
+    cleaned = [" ".join(str(x).split()) for x in (items or []) if str(x).strip()]
+    if not cleaned:
+        return [], 0
+    kept = [hzm_paths.redact_clip(x, max_chars, keep="head") for x in cleaned[:max_items]]
+    return kept, max(0, len(cleaned) - len(kept))
+
+
+def _format_open_threads_bracket(items: list[str] | None, omitted: int = 0) -> str:
+    if not items and not omitted:
+        return ""
+    body = "; ".join(str(x) for x in (items or []))
+    suffix = f" (+{omitted} more; full pickup)" if omitted else ""
+    return f" [open: {body}{suffix}]"
+
+
 def _build_pickup_packet(
     *,
     root: Path,
@@ -1322,15 +1341,19 @@ def _build_pickup_packet(
     """Assemble one deterministic, coarsest-exact single-call boot packet for (seat, repo)."""
     my_run: dict[str, object] | None = None
     if mine and mine.get("phase") in {"active", "blocked"}:
+        my_opens, my_opens_omitted = _cap_open_threads(mine.get("open_threads") or [])
+        my_task_raw = str(mine.get("task") or mine.get("last_action") or mine.get("knows_up_to") or "")
         my_run = {
             "run_id": mine.get("run_id"),
             "phase": mine.get("phase"),
-            "task": mine.get("task") or mine.get("last_action") or mine.get("knows_up_to") or "",
+            "task": hzm_paths.redact_clip(" ".join(my_task_raw.split()), _PACKET_TASK_MAX_CHARS, keep="head") if my_task_raw else "",
             "started_utc": mine.get("started_utc"),
             "repo_head": mine.get("repo_head"),
             "touched_coords": list(mine.get("touched_coords") or []),
-            "open_threads": list(mine.get("open_threads") or []),
+            "open_threads": my_opens,
         }
+        if my_opens_omitted:
+            my_run["open_threads_omitted"] = my_opens_omitted
         if mine.get("mode"):
             my_run["mode"] = mine["mode"]
         if mine.get("role"):
@@ -1348,15 +1371,19 @@ def _build_pickup_packet(
             or relevance.get(peer_seat)
         ):
             continue
+        peer_opens, peer_opens_omitted = _cap_open_threads(flag.get("open_threads") or [])
+        peer_task_raw = str(flag.get("task") or flag.get("last_action") or flag.get("knows_up_to") or "")
         peer_entry: dict[str, object] = {
             "seat": peer_seat,
             "phase": flag.get("phase"),
-            "task": flag.get("task") or flag.get("last_action") or flag.get("knows_up_to") or "",
+            "task": hzm_paths.redact_clip(" ".join(peer_task_raw.split()), _PACKET_TASK_MAX_CHARS, keep="head") if peer_task_raw else "",
             "repo_head": flag.get("repo_head"),
             "updated_utc": flag.get("updated_utc"),
             "touched_coords": list(flag.get("touched_coords") or []),
-            "open_threads": list(flag.get("open_threads") or []),
+            "open_threads": peer_opens,
         }
+        if peer_opens_omitted:
+            peer_entry["open_threads_omitted"] = peer_opens_omitted
         if flag.get("mode"):
             peer_entry["mode"] = flag["mode"]
         if flag.get("role"):
@@ -1455,6 +1482,14 @@ def _build_pickup_packet(
         core["my_items_omitted"] = my_items_omitted
     if reviews_omitted:
         core["eligible_reviews_omitted"] = reviews_omitted
+    concurrent_active = sorted(
+        {
+            *([seat] if (my_run and my_run.get("phase") == "active") else []),
+            *(str(p["seat"]) for p in active_peers if p.get("phase") == "active"),
+        }
+    )
+    if len(concurrent_active) >= 2:
+        core["concurrent_active_seats"] = concurrent_active
     typed_plats = _packet_typed_alloc_platforms(root, now)
     routing_hint = _alloc_routing_hint({"platforms": typed_plats} if typed_plats else None)
     if routing_hint:
@@ -1888,10 +1923,8 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
         my_run = payload.get("my_run")
         if my_run:
             tag = f" · {role_tag(my_run)}" if role_tag(my_run) else ""
-            opens = (
-                f" [open: {'; '.join(my_run['open_threads'])}]"
-                if my_run.get("open_threads")
-                else ""
+            opens = _format_open_threads_bracket(
+                my_run.get("open_threads"), int(my_run.get("open_threads_omitted") or 0)
             )
             print(
                 f"Your open run {my_run.get('run_id') or '-'} [{my_run.get('phase')}{tag}]: "
@@ -1915,15 +1948,16 @@ def _emit(payload: dict, as_json: bool, code: int) -> int:
                     if peer.get("touched_coords")
                     else ""
                 )
-                opens = (
-                    f" [open: {'; '.join(peer['open_threads'])}]"
-                    if peer.get("open_threads")
-                    else ""
+                opens = _format_open_threads_bracket(
+                    peer.get("open_threads"), int(peer.get("open_threads_omitted") or 0)
                 )
                 print(
                     f"  - {peer['seat']} [{peer.get('phase')}{tag}]"
                     f" ({peer.get('repo_head') or '-'}): {peer.get('task') or '-'}{coords}{opens}"
                 )
+        if payload.get("concurrent_active_seats"):
+            conc = ", ".join(str(s) for s in payload["concurrent_active_seats"])
+            print(f"[CONCURRENT ACTIVE] Multiple seats active on {payload['repo_id']}: {conc} (check freezes/scopes before editing)")
         for w in payload.get("role_warnings") or []:
             print(f"[ROLE CHECK] {w}")
         if freezes:

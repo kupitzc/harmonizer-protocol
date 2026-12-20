@@ -163,8 +163,8 @@ def render_live_alloc_markdown(state: dict[str, Any], now: datetime | None = Non
         "# Live Calibrated Allocations (`LIVE_ALLOC.md`)",
         "",
         (
-            f"Updated: `{state.get('updated_utc') or utc_now_str()}` · "
-            "Machine JSON: `audit_lane/alloc_state.json` · "
+            f"Updated: `{state.get('updated_utc') or utc_now_str()}` | "
+            "Machine JSON: `audit_lane/alloc_state.json` | "
             f"Thresholds: warn `<= {thresholds.get('warn_pct', DEFAULT_WARN_PCT):.0f}%`, "
             f"critical `<= {thresholds.get('critical_pct', DEFAULT_CRITICAL_PCT):.0f}%`, "
             f"floor `<= {floor_pct:.0f}%`"
@@ -180,18 +180,20 @@ def render_live_alloc_markdown(state: dict[str, Any], now: datetime | None = Non
         est = info.get("est_remaining_pct")
         burn = float(info.get("pct_per_run_est") or 0.0)
         if info.get("unlimited"):
-            rem_s = "∞"
-            runs_left_s = "∞"
+            rem_s = "inf"
+            runs_left_s = "inf"
         elif est is None:
-            rem_s = "—"
-            runs_left_s = "—"
+            rem_s = "--"
+            runs_left_s = "--"
         else:
             rem_s = f"{est:.1f}%"
-            runs_left_s = str(max(0, int((est - floor_pct) / burn))) if burn > 0 else "—"
-        rst = f"`{info['reset_utc']}`" if info.get("reset_utc") else "—"
+            runs_left_s = str(max(0, int((est - floor_pct) / burn))) if burn > 0 else "--"
+        rst = f"`{info['reset_utc']}`" if info.get("reset_utc") else "--"
         src = str(info.get("anchor_source") or "unanchored")
         note = str(info.get("note") or "").strip().replace("|", "/").replace("\n", " ")
-        src_col = f"`{src}`" + (f" · {note}" if note else "")
+        note_day = str(info.get("note_utc") or info.get("anchor_utc") or "")[:10]
+        note_tag = f" ({note_day})" if (note and note_day and note_day not in note) else ""
+        src_col = f"`{src}`" + (f" - {note}{note_tag}" if note else "")
         lines.append(
             f"| `{pid}` | {alias} | `{info['status']}` | {rem_s} | {runs_left_s} | "
             f"{info['runs_last_5h']} / {info['runs_last_24h']} | {info['pending_count']} | {rst} | {src_col} |"
@@ -228,7 +230,10 @@ def write_live_snapshot(root: Path) -> dict[str, Any]:
     path = alloc_state_path(root)
     with file_lock(path.with_suffix(".lock")):
         state = _load_state(path)
-        _apply_auto_resets(state, now)
+        changed = _apply_auto_resets(state, now)
+        if changed and path.is_file():
+            state["updated_utc"] = utc_now_str()
+            atomic_write_json(path, state)
         doc = _write_live_alloc_doc(root, state, now)
         text = doc.read_text(encoding="utf-8")
     return {
@@ -291,6 +296,8 @@ def _default_platform_entry(platform_id: str) -> dict[str, Any]:
         "throttled_utc": None,
         "throttle_detail": None,
         "note": "",
+        "note_utc": None,
+        "note_expires_utc": None,
     }
 
 
@@ -349,7 +356,26 @@ def _apply_auto_resets(state: dict[str, Any], now: datetime) -> bool:
             entry["throttled"] = False
             entry["throttled_utc"] = None
             entry["throttle_detail"] = None
+            if entry.get("note") or entry.get("note_utc") or entry.get("note_expires_utc"):
+                entry["note"] = ""
+                entry["note_utc"] = None
+                entry["note_expires_utc"] = None
             changed = True
+            continue
+        note_exp = _parse_utc(entry.get("note_expires_utc"))
+        if entry.get("note") and note_exp is not None and now >= note_exp:
+            entry["note"] = ""
+            entry["note_utc"] = None
+            entry["note_expires_utc"] = None
+            changed = True
+        elif entry.get("note") and entry.get("anchor_source") == "auto_reset":
+            note_dt = _parse_utc(entry.get("note_utc"))
+            anch_dt = _parse_utc(entry.get("anchor_utc"))
+            if note_dt is None or (anch_dt is not None and note_dt <= anch_dt):
+                entry["note"] = ""
+                entry["note_utc"] = None
+                entry["note_expires_utc"] = None
+                changed = True
     return changed
 
 
@@ -537,6 +563,7 @@ def set_anchor(
     window_hours: float | None = None,
     pct_per_run_est: float | None = None,
     note: str = "",
+    clear_note: bool = False,
     source: str = "manual_ui",
 ) -> dict[str, Any]:
     plat = normalize_platform(platform)
@@ -569,8 +596,14 @@ def set_anchor(
             entry["window_hours"] = float(window_hours)
         if pct_per_run_est is not None:
             entry["pct_per_run_est"] = float(pct_per_run_est)
-        if note:
+        if clear_note:
+            entry["note"] = ""
+            entry["note_utc"] = None
+            entry["note_expires_utc"] = None
+        elif note:
             entry["note"] = note.strip()
+            entry["note_utc"] = entry["anchor_utc"]
+            entry["note_expires_utc"] = entry.get("reset_utc")
         entry["throttled"] = remaining_pct <= 0.0
         if remaining_pct > 0.0:
             entry["throttled_utc"] = None
@@ -913,7 +946,8 @@ def build_parser() -> argparse.ArgumentParser:
     pset.add_argument("--reset-in-hours", type=float, help="Hours until window reset")
     pset.add_argument("--window-hours", type=float)
     pset.add_argument("--pct-per-run", type=float, help="Estimated percentage points consumed per run")
-    pset.add_argument("--note", default="")
+    pset.add_argument("--note", default="", help="Optional operator note (expires on window reset)")
+    pset.add_argument("--clear-note", action="store_true", help="Clear any existing operator note")
 
     pr = sub.add_parser("record-run", parents=[common], help="Record a local run or rate-limit hit")
     pr.add_argument("--platform", required=True)
@@ -960,6 +994,7 @@ def main(argv: list[str] | None = None) -> int:
                     window_hours=args.window_hours,
                     pct_per_run_est=args.pct_per_run,
                     note=args.note,
+                    clear_note=args.clear_note,
                 ),
                 args.json,
             )
