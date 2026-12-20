@@ -1540,6 +1540,31 @@ def test_pickup_packet_caps_huge_open_threads_and_flags_concurrent_active(tmp_pa
     assert "[CONCURRENT ACTIVE]" in text_out
 
 
+def test_delta_digest_preserves_rejected_hypotheses_bounded() -> None:
+    text = (
+        "# Project delta · sample\n"
+        "`schema_version: harmonizer.project_delta.v1`\n\n"
+        "## What changed\n"
+        "- Added v2 parser.\n"
+        "- Added smoke check.\n"
+        "- Older bullet omitted.\n\n"
+        "## Rejected\n"
+        "- Fixed 1% lapse on unanchored tau — biased beta and hit R-hat 1.53.\n"
+        "- Whitespace hypothesis — whitespace-only control passed.\n"
+        "- Third rejected hypothesis omitted from compact digest.\n\n"
+        "## Carry forward\n"
+        "Keep tests green.\n"
+    )
+    digest = sf._delta_digest(text, max_chars=800)
+    assert "## Rejected" in digest
+    assert "Fixed 1% lapse on unanchored tau" in digest
+    assert "Whitespace hypothesis" in digest
+    assert "Third rejected hypothesis" not in digest
+    assert "Keep tests green." in digest
+    assert len(digest) <= 800
+
+
+
 
 
 

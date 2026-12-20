@@ -675,13 +675,15 @@ def _delta_sha256(delta_path: Path) -> str | None:
 def _delta_digest(text: str, max_chars: int = 800) -> str:
     """Compact bounded digest of PROJECT_DELTA.md for new or behind seats in --brief mode.
 
-    Keeps the header/status lines, the Carry forward section, and up to 2 recent bullets from
-    What changed (or the leading lines if unstructured), strictly capped at max_chars.
+    Keeps the header/status lines, the Carry forward section, up to 2 recent bullets from
+    What changed, and up to 2 bullets from Rejected (dead-end hypotheses + evidence so a
+    cold seat doesn't retry them), strictly capped at max_chars.
     """
     lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").splitlines()]
     out: list[str] = []
     section = "head"
     changed_bullets = 0
+    rejected_bullets = 0
     for ln in lines:
         s = ln.strip()
         if s.startswith("## "):
@@ -691,6 +693,9 @@ def _delta_digest(text: str, max_chars: int = 800) -> str:
                 out.append(ln)
             elif "what changed" in hdr:
                 section = "changed"
+                out.append(ln)
+            elif "rejected" in hdr:
+                section = "rejected"
                 out.append(ln)
             else:
                 section = "other"
@@ -705,6 +710,9 @@ def _delta_digest(text: str, max_chars: int = 800) -> str:
         elif section == "changed" and s.startswith("- ") and changed_bullets < 2:
             out.append(ln if len(ln) <= 220 else hzm_paths.redact_clip(ln, 217, keep="head").rstrip() + "...")
             changed_bullets += 1
+        elif section == "rejected" and s.startswith("- ") and rejected_bullets < 2:
+            out.append(ln if len(ln) <= 180 else hzm_paths.redact_clip(ln, 177, keep="head").rstrip() + "...")
+            rejected_bullets += 1
     digest = "\n".join(out).strip()
     if not digest:
         digest = text.strip()
